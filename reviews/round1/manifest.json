@@ -1,0 +1,232 @@
+{
+  "source": "I:/Projects/PwdMngr/feature_concept.md",
+  "sha256": "1e7677c2f7e77e5774c48a8269390a512d8a73428c2206044ae75bfd6eed31e5",
+  "expected": {
+    "D": "design",
+    "Z": "zoom-out",
+    "I": "implementation-readiness",
+    "C": "codebase-details",
+    "U": "comprehension",
+    "S": "structural"
+  },
+  "reports": {
+    "D": {
+      "status": "completed",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "api_calls": "7",
+      "batch": "deleg_94c88754",
+      "path": "reviews/round1/D.md",
+      "sha256": "fc024a0708ebe740448d5a6b4636c5dfd12d531cf073d0b829037902ab3406f9",
+      "seconds": "90.4"
+    },
+    "Z": {
+      "status": "completed",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "api_calls": "8",
+      "batch": "deleg_94c88754",
+      "path": "reviews/round1/Z.md",
+      "sha256": "103ba3201f268d9f4e65dc4789d6791e64e8afc5d080316d5d291758354242b2",
+      "seconds": "115.83"
+    },
+    "I": {
+      "status": "completed",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "api_calls": "7",
+      "batch": "deleg_94c88754",
+      "path": "reviews/round1/I.md",
+      "sha256": "549865d6467cf300b72413b0c814a361e4bc43c910409e9d64c5b9561da75dc2",
+      "seconds": "75.93"
+    },
+    "C": {
+      "status": "completed",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "api_calls": "5",
+      "batch": "deleg_488bd88c",
+      "path": "reviews/round1/C.md",
+      "sha256": "6a40acbccce5ee279a7b1de5b20bdec78c84bac82949d89564616f85c79ed0b3",
+      "seconds": "50.69"
+    },
+    "U": {
+      "status": "completed",
+      "model": "gpt-6-luna",
+      "reasoning_effort": "max",
+      "api_calls": "3",
+      "batch": "deleg_488bd88c",
+      "path": "reviews/round1/U.md",
+      "sha256": "2a4d8bcb39d923c568487d425169b3c9d4e6210f140d5ed7b31abbbe1af63625",
+      "seconds": "143.09"
+    },
+    "S": {
+      "status": "completed",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "api_calls": "3",
+      "batch": "deleg_488bd88c",
+      "path": "reviews/round1/S.md",
+      "sha256": "33086b828825c960baea105502cd4dabef4878cf85169c3f665ce15ac3ed8f8c",
+      "seconds": "38.94"
+    }
+  },
+  "findings": {
+    "D1": "Blocker",
+    "D2": "Blocker",
+    "D3": "Major",
+    "D4": "Major",
+    "D5": "Major",
+    "D6": "Major",
+    "D7": "Major",
+    "Z1": "Major",
+    "Z2": "Major",
+    "Z3": "Major",
+    "Z4": "Major",
+    "Z5": "Major",
+    "Z6": "Nit",
+    "I1": "Blocker",
+    "I2": "Blocker",
+    "I3": "Blocker",
+    "I4": "Major",
+    "I5": "Major",
+    "I6": "Major",
+    "C1": "Blocker",
+    "C2": "Blocker",
+    "C3": "Major",
+    "C4": "Major",
+    "C5": "Major",
+    "C6": "Nit",
+    "U1": "Major",
+    "U2": "Major",
+    "U3": "Major",
+    "U4": "Major",
+    "U5": "Major",
+    "U6": "Major",
+    "U7": "Major",
+    "U8": "Nit",
+    "U9": "Nit",
+    "S1": "Blocker",
+    "S2": "Major",
+    "S3": "Major",
+    "S4": "Major",
+    "S5": "Major",
+    "S6": "Major",
+    "S7": "Nit"
+  },
+  "groups": {
+    "R1": {
+      "severity": "Blocker",
+      "ids": [
+        "D1",
+        "I1",
+        "C2",
+        "S1",
+        "U6"
+      ]
+    },
+    "R2": {
+      "severity": "Blocker",
+      "ids": [
+        "D2",
+        "Z4",
+        "I5",
+        "S2",
+        "U1",
+        "U5"
+      ]
+    },
+    "R3": {
+      "severity": "Blocker",
+      "ids": [
+        "I2",
+        "D3",
+        "Z3",
+        "S3"
+      ]
+    },
+    "R4": {
+      "severity": "Blocker",
+      "ids": [
+        "I3",
+        "S4"
+      ]
+    },
+    "R5": {
+      "severity": "Blocker",
+      "ids": [
+        "C1"
+      ]
+    },
+    "R6": {
+      "severity": "Major",
+      "ids": [
+        "D5",
+        "Z2",
+        "I6",
+        "S5",
+        "D4"
+      ]
+    },
+    "R7": {
+      "severity": "Major",
+      "ids": [
+        "D6",
+        "S6",
+        "U7"
+      ]
+    },
+    "R8": {
+      "severity": "Major",
+      "ids": [
+        "I4",
+        "S4",
+        "Z3",
+        "U9",
+        "C4"
+      ]
+    },
+    "R9": {
+      "severity": "Major",
+      "ids": [
+        "D7",
+        "Z5",
+        "C6"
+      ]
+    },
+    "R10": {
+      "severity": "Major",
+      "ids": [
+        "U2",
+        "U3",
+        "U4",
+        "U8",
+        "Z6",
+        "S7"
+      ]
+    },
+    "R11": {
+      "severity": "Major",
+      "ids": [
+        "C3",
+        "C4",
+        "C5"
+      ]
+    },
+    "R12": {
+      "severity": "Major",
+      "ids": [
+        "Z1"
+      ]
+    }
+  },
+  "raw_counts": {
+    "Blocker": 8,
+    "Major": 28,
+    "Nit": 5
+  },
+  "merged_counts": {
+    "Blocker": 5,
+    "Major": 7
+  }
+}
