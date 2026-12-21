@@ -83,7 +83,8 @@ def check_profile_in_use(
 
 
 def fetch_json(url: str, timeout: float = 5.0) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    req = urllib.request.Request(url, headers={"user-agent": "PwdMngr-E2E/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -91,7 +92,7 @@ def post_json(url: str, payload: dict[str, Any], timeout: float = 5.0) -> Any:
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"content-type": "application/json"},
+        headers={"content-type": "application/json", "user-agent": "PwdMngr-E2E/1.0"},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:

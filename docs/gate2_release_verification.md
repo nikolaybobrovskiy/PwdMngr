@@ -4,7 +4,7 @@
 * **App Version:** `0.2.0-gate2`
 * **Pinned AK0 Compiler:** `I:\Projects\AgentKernelLab` commit `5fb98193629f16ab8ba47d452d0e76aa57b0934a` (`AK0/0.4`)
 * **Cloudflare Staging D1:** `pwdmngr-staging-db` (`154685b3-77b4-44d6-be50-e87d479755a6`, schema `0001_init.sql` applied remotely on account `55c8a1be9de8059bfcb30676fc8ca21c`)
-* **Target Staging URL:** `https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev` *(pending one-time local `wrangler login` + `wrangler secret put TICKET_HMAC_KEY --env staging` + `wrangler deploy --env staging`)*
+* **Live Staging URL:** `https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev` *(deployed & verified live on Cloudflare Workers + remote D1)*
 * **Test Data Policy:** Synthetic fictional records only; zero real family credentials or vault data.
 
 ---
@@ -18,9 +18,9 @@
 | Gate 2 Offline Bilingual Card OCR Benchmark | `npm run bench:ocr` | **PASS** (100% synthetic precision, `3.36 ms` p50, `3.46 MiB` peak, `4.3 kB` gz) |
 | A23 Capacity & R5 Log-Hygiene Benchmark | `npm run bench:a23` | **PASS** (D1 reads `0.255%`, writes `4.1%`, Worker p99 `5.69 ms`, `0` canary leaks across 612 logs) |
 | Production PWA Build + SW Precache Injection | `npm --prefix web run build` | **PASS** (`12` precached offline assets incl. `ClientCore.wasm` `154.7 kB` gz, `ak0_wasm_kdf.wasm` `16.4 kB` gz, `ocrWorker` `4.3 kB` gz, icons) |
-| Cloudflare `workerd` Dry-Run & Staging Smoke | `npm --prefix worker run deploy:staging:dry` + `node scripts/staging-smoke.ts` | **PASS** (`201.55 KiB` raw / `58.37 KiB` gz, strict CSP + `_headers` verified, two-device sync + A17/A22 cancel + gen 2 restore passed on real `workerd` + D1) |
-| Real **Windows Chrome** E2E on `workerd` (`I:\temp\ChromeHermes`) | `npm run test:e2e:chrome:workerd` | **PASS** (`Chrome/158.0.8127.38`, `Argon2id 37 ms`, OCR `20.1 ms`, true CDP Airplane Mode SW cold reload + WebAuthn PRF offline unlock/export) |
-| Real **Windows Edge** E2E on `workerd` (isolated temp profile) | `npm run test:e2e:edge:workerd` | **PASS** (`Edg/159.0.4402.72`, `Argon2id 50 ms`, OCR `22.2 ms`, true CDP Airplane Mode SW cold reload + WebAuthn PRF offline unlock/export) |
+| **Live Cloudflare Staging** Smoke (`pwdmngr-staging.nikolay-bobrovskiy.workers.dev`) | `npm run smoke:staging -- https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev` | **PASS** (`WorkerCore.wasm` `2f88171a3888`, strict CSP + `_headers`, SW precache, two-device sync + A17/A22 cancel + gen 2 restore on real Cloudflare D1) |
+| Real **Windows Chrome** E2E on **Live Cloudflare Staging** (`I:\temp\ChromeHermes`) | `python tests/pwa_e2e_chrome.py --browser chrome --url https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev` | **PASS** (`Chrome/158.0.8127.38`, `Argon2id 38 ms`, OCR `23 ms`, true CDP Airplane Mode SW cold reload + WebAuthn PRF offline unlock/export) |
+| Real **Windows Edge** E2E on **Live Cloudflare Staging** (isolated temp profile) | `python tests/pwa_e2e_chrome.py --browser edge --url https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev` | **PASS** (`Edg/159.0.4402.72`, `Argon2id 40 ms`, OCR `22 ms`, true CDP Airplane Mode SW cold reload + WebAuthn PRF offline unlock/export) |
 
 ---
 
@@ -47,8 +47,8 @@
 
 | Platform | Environment | Exact Version Tested | Core PWA + Airplane Mode SW Launch | Offline Card OCR | WebAuthn PRF Device Auth (A14/A15) | Gate 2 Enrollment Default |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Windows** | Chrome (Desktop / Headless CDP Virtual CTAP2.1 PRF on `workerd`) | `Chrome/158.0.8127.38` | **Verified** (`12` SW cached assets, offline reload PASS) | **Verified** (`20.1 ms` canvas PNG) | **Verified** (cold Airplane Mode unlock + export + disable) | Allowed when platform UV+PRF probe passes |
-| **Windows** | Edge (Desktop / Headless CDP Virtual CTAP2.1 PRF on `workerd`) | `Edg/159.0.4402.72` | **Verified** (`12` SW cached assets, offline reload PASS) | **Verified** (`22.2 ms` canvas PNG) | **Verified** (cold Airplane Mode unlock + export + disable) | Allowed when platform UV+PRF probe passes |
+| **Windows** | Chrome (Desktop / Headless CDP Virtual CTAP2.1 PRF on **Live Cloudflare Staging**) | `Chrome/158.0.8127.38` | **Verified** (`12` SW cached assets, HTTPS offline reload PASS) | **Verified** (`23 ms` canvas PNG) | **Verified** (cold Airplane Mode unlock + export + disable) | Allowed when platform UV+PRF probe passes |
+| **Windows** | Edge (Desktop / Headless CDP Virtual CTAP2.1 PRF on **Live Cloudflare Staging**) | `Edg/159.0.4402.72` | **Verified** (`12` SW cached assets, HTTPS offline reload PASS) | **Verified** (`22 ms` canvas PNG) | **Verified** (cold Airplane Mode unlock + export + disable) | Allowed when platform UV+PRF probe passes |
 | **Android** | Chrome & Installed PWA | *Pending physical Android pass* | *Test via staging HTTPS URL in Airplane Mode* | *Benchmark weakest phone RAM/latency* | *Verify Android Biometric + PRF offline restart* | Allowed when platform UV+PRF probe passes |
 | **macOS** | Chrome | *Pending physical macOS pass* | *Test via staging HTTPS URL* | *Verify canvas/camera* | *Verify Touch ID + PRF offline restart* | Allowed when platform UV+PRF probe passes |
 | **macOS** | Safari | *Pending physical macOS pass* | *Verify Safari Web Worker + IDB* | *Verify Safari canvas/camera* | *Verify Safari PRF offline restart* | **Disabled (fail-closed) until verified** |
