@@ -184,11 +184,13 @@ header.append(headerTop, statusLine, bannerEl);
 
 // Connection / Lock bar
 const connectCard = el("section", { className: "card" });
-const defaultApiUrl =
-  typeof window !== "undefined" && window.location.origin.startsWith("http") && window.location.port !== "5173"
+const apiBaseUrl = (
+  typeof window !== "undefined" &&
+  window.location.origin.startsWith("http") &&
+  window.location.port !== "5173"
     ? window.location.origin
-    : "http://127.0.0.1:8787";
-const apiInput = el("input", { value: defaultApiUrl, placeholder: i18n.t("apiUrlPlaceholder") });
+    : "http://127.0.0.1:8787"
+).replace(/\/+$/, "");
 const passInput = el("input", {
   type: "password",
   value: "SyntheticЁMaster#2026!",
@@ -222,7 +224,7 @@ connectRow.append(
   diagBtn,
   signOutBtn,
 );
-connectCard.append(apiInput, passInput, connectRow);
+connectCard.append(passInput, connectRow);
 
 // Multi-device Online Sign-In & Invite Registration panel (kept inside <details> so existing quick controls stay uncluttered)
 const onlineAuthDetails = document.createElement("details");
@@ -242,9 +244,8 @@ connectCard.append(onlineAuthDetails);
 onlineSignInBtn.addEventListener("click", async () => {
   if (authInFlight) return;
   bannerEl.textContent = "";
-  const apiBaseUrl = apiInput.value.trim().replace(/\/+$/, "");
   const username = authUserInput.value.trim();
-  if (!apiBaseUrl || !username || !passInput.value) {
+  if (!username || !passInput.value) {
     bannerEl.textContent = i18n.t("err_invalid_login_body");
     return;
   }
@@ -269,10 +270,9 @@ onlineSignInBtn.addEventListener("click", async () => {
 registerInviteBtn.addEventListener("click", async () => {
   if (authInFlight) return;
   bannerEl.textContent = "";
-  const apiBaseUrl = apiInput.value.trim().replace(/\/+$/, "");
   const inviteToken = authInviteInput.value.trim();
   const username = authUserInput.value.trim();
-  if (!apiBaseUrl || !inviteToken || !username || !passInput.value) {
+  if (!inviteToken || !username || !passInput.value) {
     bannerEl.textContent = i18n.t("err_invalid_register_body");
     return;
   }
@@ -355,7 +355,6 @@ function populateLocalizedChrome(): void {
   if (!workerInitialized) {
     statusLine.textContent = i18n.t("notConnected");
   }
-  apiInput.placeholder = i18n.t("apiUrlPlaceholder");
   passInput.placeholder = i18n.t("masterPassPlaceholder");
   onlineAuthSummary.textContent = i18n.t("onlineAuthSummary");
   authUserInput.placeholder = i18n.t("usernamePlaceholder");
@@ -543,7 +542,6 @@ newEntryBtn.addEventListener("click", () => {
 
 bootstrapBtn.addEventListener("click", async () => {
   bannerEl.textContent = "";
-  const apiBaseUrl = apiInput.value.trim().replace(/\/+$/, "");
   const resp = await fetch(`${apiBaseUrl}/api/test/bootstrap`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -701,15 +699,13 @@ function syncControlVisibility(): void {
   const canEdit = isUnlocked && currentMode === "Unlocked";
   const showDisconnected = !hasAccount && !isWiping && !initializingProfile;
 
-  const hasApi = apiInput.value.trim().length > 0;
   const hasPass = passInput.value.length > 0;
   const hasUser = authUserInput.value.trim().length > 0;
   const hasInvite = authInviteInput.value.trim().length > 0;
 
-  apiInput.hidden = !showDisconnected;
   passInput.hidden = !(showDisconnected || canUnlock || canOnlineReSignIn);
 
-  bootstrapBtn.hidden = !(showDisconnected && hasApi);
+  bootstrapBtn.hidden = !showDisconnected;
   unlockBtn.hidden = !(canUnlock && hasPass);
   unlockDeviceAuthBtn.hidden = !(
     canUnlock &&
@@ -729,8 +725,8 @@ function syncControlVisibility(): void {
   const showOnlineAuth = showDisconnected || canOnlineReSignIn;
   onlineAuthDetails.hidden = !showOnlineAuth;
   authInviteInput.hidden = !showDisconnected;
-  onlineSignInBtn.hidden = !(showOnlineAuth && hasApi && hasUser && hasPass);
-  registerInviteBtn.hidden = !(showDisconnected && hasApi && hasUser && hasInvite && hasPass);
+  onlineSignInBtn.hidden = !(showOnlineAuth && hasUser && hasPass);
+  registerInviteBtn.hidden = !(showDisconnected && hasUser && hasInvite && hasPass);
   if (canOnlineReSignIn) {
     onlineAuthDetails.open = true;
   }
@@ -740,7 +736,7 @@ function syncControlVisibility(): void {
   activeBackupHandle?.setCanRestoreOnline(isOnline && currentMode === "Unlocked");
 }
 
-for (const inp of [apiInput, passInput, authUserInput, authInviteInput] as const) {
+for (const inp of [passInput, authUserInput, authInviteInput] as const) {
   inp.addEventListener("input", syncControlVisibility);
 }
 
@@ -1462,7 +1458,6 @@ const existingLocalProfile = profileGuard.getActiveProfile();
 if (existingLocalProfile) {
   initializingProfile = true;
   syncControlVisibility();
-  apiInput.value = existingLocalProfile.apiBaseUrl;
   send({
     type: "init",
     apiBaseUrl: existingLocalProfile.apiBaseUrl,

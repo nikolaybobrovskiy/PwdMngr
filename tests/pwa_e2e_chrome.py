@@ -505,12 +505,10 @@ async def run_e2e(
 
             # 7. Bootstrap synthetic account & verify Worker + ClientCore.wasm initialize to Mode: Locked
             await cdp.eval_js(
-                f"""(() => {{
-                    const inputs = [...document.querySelectorAll('section.card input')];
-                    inputs[0].value = {json.dumps(app_url)};
+                """(() => {
                     const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Bootstrap Synthetic Account');
                     btn.click();
-                }})()"""
+                })()"""
             )
             boot_status = await wait_until(
                 cdp,
