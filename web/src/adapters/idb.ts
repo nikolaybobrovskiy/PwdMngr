@@ -7,6 +7,7 @@ import type {
   protocol_SyncPushOp,
   vault_domain_LockTimerPolicy,
 } from "../../../generated/ak0/ClientCore/ClientCore.ts";
+import type { StoredDeviceAuthEnrollment } from "./deviceAuth.ts";
 
 export interface StoredEntryRecord {
   readonly entryId: string;
@@ -65,6 +66,7 @@ export interface PersistedMeta {
   readonly pendingOp: SignedPendingOp | null;
   readonly lockPolicy?: vault_domain_LockTimerPolicy;
   readonly backupMeta?: BackupReminderMeta;
+  readonly deviceAuthEnrollment?: StoredDeviceAuthEnrollment | null;
 }
 
 export interface LocalSaveGuardOptions {
@@ -111,6 +113,8 @@ export interface AccountStore {
   setLockPolicy(policy: vault_domain_LockTimerPolicy): Promise<void>;
   getBackupReminderMeta(): Promise<BackupReminderMeta>;
   updateBackupReminderMeta(patch: Partial<BackupReminderMeta>): Promise<BackupReminderMeta>;
+  getDeviceAuthEnrollment(): Promise<StoredDeviceAuthEnrollment | null>;
+  setDeviceAuthEnrollment(enrollment: StoredDeviceAuthEnrollment | null): Promise<void>;
   getMeta(): Promise<PersistedMeta>;
   wipeAccount(): Promise<void>;
 }
@@ -445,6 +449,19 @@ export class IdbAccountStore implements AccountStore {
     });
   }
 
+  async getDeviceAuthEnrollment(): Promise<StoredDeviceAuthEnrollment | null> {
+    const meta = await this.getMeta();
+    return meta.deviceAuthEnrollment ?? null;
+  }
+
+  async setDeviceAuthEnrollment(enrollment: StoredDeviceAuthEnrollment | null): Promise<void> {
+    const db = await this.getDb();
+    await transact(db, ["meta"], "readwrite", async (tx) => {
+      const meta = await this.readMetaInTx(tx);
+      await this.writeMetaInTx(tx, { ...meta, deviceAuthEnrollment: enrollment });
+    });
+  }
+
   async getMeta(): Promise<PersistedMeta> {
     const db = await this.getDb();
     return transact(db, ["meta"], "readonly", async (tx) => this.readMetaInTx(tx));
@@ -625,6 +642,14 @@ export class InMemoryAccountStore implements AccountStore {
     const next: BackupReminderMeta = { ...(this.meta.backupMeta ?? DEFAULT_BACKUP_META), ...patch };
     this.meta = { ...this.meta, backupMeta: next };
     return { ...next };
+  }
+
+  async getDeviceAuthEnrollment(): Promise<StoredDeviceAuthEnrollment | null> {
+    return this.meta.deviceAuthEnrollment ?? null;
+  }
+
+  async setDeviceAuthEnrollment(enrollment: StoredDeviceAuthEnrollment | null): Promise<void> {
+    this.meta = { ...this.meta, deviceAuthEnrollment: enrollment };
   }
 
   async getMeta(): Promise<PersistedMeta> {

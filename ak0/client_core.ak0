@@ -4,9 +4,21 @@ import protocol;
 import crypto_format;
 import vault_domain;
 import backup_format;
+import card_ocr;
 
-/// Synchronous emit/receive client vault state machine (A1, A3, A5, A7, A10, A12, A17, A20-A24, A42-A43, §5).
+/// Synchronous emit/receive client vault state machine (A1, A3, A5, A7, A10, A12, A14-A15, A17, A20-A24, A42-A43, B12, §5).
 /// Runs inside a browser Web Worker; zero native AK0 async.
+
+@json(string_enum)
+export enum DeviceAuthAction {
+    UnlockOffline,
+    ExportBackup,
+    OnlineSignIn,
+    OnlineRestore,
+    PasswordChange,
+    RevokeDevice,
+    DeleteMember,
+}
 
 @json(string_enum)
 export enum ClientMode {
@@ -40,6 +52,10 @@ export struct ClientState {
     outbox_count: i64,
     outbox_max_seq: i64,
     next_op_seq: i64,
+    active_ocr_op_id: Option<i64>,
+    active_device_auth_enroll_op_id: Option<i64>,
+    device_auth_enrolled: Option<bool>,
+    device_auth_pw_version: Option<i64>,
 }
 
 @json(tagged_enum, camel_case, omit_null)
@@ -113,6 +129,16 @@ export enum ClientEvent {
         vault_key: Bytes,
         now_utc: Instant,
     ),
+    CardOcrRequested,
+    CardOcrCompleted(op_id: i64, epoch: i64),
+    CardOcrCancelled,
+    DeviceAuthEnrollRequested(
+        environment_verified: bool,
+        fresh_master_pw_verified: bool,
+        pin_risk_disclosed: bool,
+    ),
+    DeviceAuthEnrollCompleted(op_id: i64, epoch: i64, ok: bool),
+    DeviceAuthDisableRequested,
 }
 
 @json(tagged_enum, camel_case, omit_null)
@@ -140,6 +166,10 @@ export enum HostEffect {
     ResolvePendingOp(op_id: i64, epoch: i64, ticket: protocol.OpTicket),
     ResetDeviceAuthEnrollment,
     SyncBackupCoverage(op_id: i64, epoch: i64, generation: i64, covered_server_seq: i64, confirmed_at: Instant),
+    RunCardOcr(op_id: i64, epoch: i64),
+    AcceptCardOcrResult(op_id: i64, epoch: i64),
+    DiscardCardOcrResult,
+    RunDeviceAuthEnroll(op_id: i64, epoch: i64),
     NotifyUser(code: string),
 }
 
@@ -164,9 +194,17 @@ fn can_sync_entries(mode: ClientMode) -> bool {
 }
 
 fn cancel_active_sync(st: ClientState) -> List<HostEffect> {
-    match st.active_sync_op_id {
+    let e0: List<HostEffect> = match st.active_sync_op_id {
         Option::Some(op_id) => [HostEffect::CancelOp(op_id)],
         Option::None => [],
+    };
+    let e1 = match st.active_ocr_op_id {
+        Option::Some(ocr_id) => list_concat(e0, [HostEffect::CancelOp(ocr_id), HostEffect::DiscardCardOcrResult]),
+        Option::None => e0,
+    };
+    match st.active_device_auth_enroll_op_id {
+        Option::Some(da_id) => list_push(e1, HostEffect::CancelOp(da_id)),
+        Option::None => e1,
     }
 }
 
@@ -192,6 +230,8 @@ fn apply_generation_switch(st: ClientState, new_gen: i64, pull_after_wipe: bool)
         outbox_max_seq: 0,
         pending_op: Option::None,
         active_sync_op_id: if pull_after_wipe { Option::Some(op_pull) } else { Option::None },
+        active_ocr_op_id: Option::None,
+        active_device_auth_enroll_op_id: Option::None,
         next_op_seq: if pull_after_wipe { st.next_op_seq + 2 } else { st.next_op_seq + 1 },
     };
     let effs = if pull_after_wipe {
@@ -240,6 +280,10 @@ fn handle_status_snapshot(st: ClientState, snap: protocol.StatusSnapshot) -> Ste
                     mode: ClientMode::Wiping,
                     session_epoch: new_epoch,
                     pending_op: Option::None,
+                    active_ocr_op_id: Option::None,
+                    active_device_auth_enroll_op_id: Option::None,
+                    device_auth_enrolled: Option::Some(false),
+                    device_auth_pw_version: Option::None,
                     next_op_seq: op_id + 1,
                 },
                 effects: effs,
@@ -260,6 +304,8 @@ fn handle_status_snapshot(st: ClientState, snap: protocol.StatusSnapshot) -> Ste
                 next_state: base_st with {
                     mode: ClientMode::DisabledLocked,
                     session_epoch: new_epoch,
+                    active_ocr_op_id: Option::None,
+                    active_device_auth_enroll_op_id: Option::None,
                     next_op_seq: p_op + 1,
                 },
                 effects: effs,
@@ -304,6 +350,10 @@ fn handle_status_snapshot(st: ClientState, snap: protocol.StatusSnapshot) -> Ste
                             mode: ClientMode::RequiresOnlineSignIn,
                             session_epoch: new_epoch,
                             pending_op: Option::None,
+                            active_ocr_op_id: Option::None,
+                            active_device_auth_enroll_op_id: Option::None,
+                            device_auth_enrolled: Option::Some(false),
+                            device_auth_pw_version: Option::None,
                             next_op_seq: p_op + 1,
                         },
                         effects: effs,
@@ -486,6 +536,8 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
                     mode: next_mode,
                     session_epoch: new_epoch,
                     active_sync_op_id: Option::None,
+                    active_ocr_op_id: Option::None,
+                    active_device_auth_enroll_op_id: Option::None,
                 },
                 effects: effs,
             }
@@ -771,6 +823,9 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
                     next_state: st with {
                         password_version: pv,
                         pending_op: Option::None,
+                        active_device_auth_enroll_op_id: Option::None,
+                        device_auth_enrolled: Option::Some(false),
+                        device_auth_pw_version: Option::None,
                         next_op_seq: p_op + 1,
                     },
                     effects: [
@@ -792,6 +847,8 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
             },
             protocol.OpOutcomeKind::StillUnknown => {
                 // A43: Lock IMMEDIATELY, preserve encrypted data/drafts/outbox, persist lock across restarts!
+                // Hold device_auth_enrolled intact (blocked while PasswordChangeUnknown) so if server later
+                // resolves DefinitivelyNotCommitted we lift the block without destroying enrollment!
                 let new_epoch = st.session_epoch + 1;
                 let p_op = st.next_op_seq;
                 let effs = list_concat(
@@ -807,6 +864,8 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
                         mode: ClientMode::PasswordChangeUnknown,
                         session_epoch: new_epoch,
                         active_sync_op_id: Option::None,
+                        active_ocr_op_id: Option::None,
+                        active_device_auth_enroll_op_id: Option::None,
                         next_op_seq: p_op + 1,
                     },
                     effects: effs,
@@ -820,12 +879,19 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
                         session_epoch: new_epoch,
                         pending_op: Option::None,
                         active_sync_op_id: Option::None,
+                        active_ocr_op_id: Option::None,
+                        active_device_auth_enroll_op_id: Option::None,
+                        device_auth_enrolled: Option::Some(false),
+                        device_auth_pw_version: Option::None,
                     },
-                    effects: [
-                        HostEffect::ClearVaultMemory,
-                        HostEffect::ResetDeviceAuthEnrollment,
-                        HostEffect::NotifyUser("password_changed_sign_in_required"),
-                    ],
+                    effects: list_concat(
+                        cancel_active_sync(st),
+                        [
+                            HostEffect::ClearVaultMemory,
+                            HostEffect::ResetDeviceAuthEnrollment,
+                            HostEffect::NotifyUser("password_changed_sign_in_required"),
+                        ],
+                    ),
                 }
             },
         },
@@ -850,6 +916,8 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
                                         mode: ClientMode::Locked,
                                         password_version: pv,
                                         pending_op: Option::None,
+                                        device_auth_enrolled: Option::Some(false),
+                                        device_auth_pw_version: Option::None,
                                         next_op_seq: p_op + 1,
                                     },
                                     effects: [
@@ -879,6 +947,8 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
                                     next_state: base with {
                                         mode: ClientMode::RequiresOnlineSignIn,
                                         pending_op: Option::None,
+                                        device_auth_enrolled: Option::Some(false),
+                                        device_auth_pw_version: Option::None,
                                         next_op_seq: p_op + 1,
                                     },
                                     effects: [
@@ -972,6 +1042,10 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
                         session_epoch: new_epoch,
                         pending_op: Option::None,
                         active_sync_op_id: Option::None,
+                        active_ocr_op_id: Option::None,
+                        active_device_auth_enroll_op_id: Option::None,
+                        device_auth_enrolled: Option::Some(false),
+                        device_auth_pw_version: Option::None,
                         outbox_count: 0,
                         outbox_max_seq: 0,
                         next_op_seq: op_id + 1,
@@ -1080,6 +1154,132 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
                         },
                     }
                 },
+            }
+        },
+
+        ClientEvent::CardOcrRequested => {
+            if !can_mutate_entries(st.mode) {
+                StepOutput { next_state: st, effects: [HostEffect::NotifyUser("edits_blocked")] }
+            } else {
+                let op_id = st.next_op_seq;
+                let cancel_prev: List<HostEffect> = match st.active_ocr_op_id {
+                    Option::Some(prev_id) => [HostEffect::CancelOp(prev_id)],
+                    Option::None => [],
+                };
+                StepOutput {
+                    next_state: st with {
+                        active_ocr_op_id: Option::Some(op_id),
+                        next_op_seq: op_id + 1,
+                    },
+                    effects: list_push(cancel_prev, HostEffect::RunCardOcr(op_id, st.session_epoch)),
+                }
+            }
+        },
+
+        ClientEvent::CardOcrCompleted(op_id, epoch) => {
+            // B12/R7: Accept OCR/photo result ONLY if vault stayed unlocked on the exact same session epoch & op_id!
+            if epoch == st.session_epoch && st.active_ocr_op_id == Option::Some(op_id) && can_mutate_entries(st.mode) {
+                StepOutput {
+                    next_state: st with { active_ocr_op_id: Option::None },
+                    effects: [HostEffect::AcceptCardOcrResult(op_id, epoch)],
+                }
+            } else {
+                StepOutput {
+                    next_state: st,
+                    effects: [HostEffect::DiscardCardOcrResult],
+                }
+            }
+        },
+
+        ClientEvent::CardOcrCancelled => {
+            let cancel_effs: List<HostEffect> = match st.active_ocr_op_id {
+                Option::Some(prev_id) => [HostEffect::CancelOp(prev_id), HostEffect::DiscardCardOcrResult],
+                Option::None => [HostEffect::DiscardCardOcrResult],
+            };
+            StepOutput {
+                next_state: st with { active_ocr_op_id: Option::None },
+                effects: cancel_effs,
+            }
+        },
+
+        ClientEvent::DeviceAuthEnrollRequested(env_verified, fresh_pw_ok, pin_disclosed) => {
+            if !can_mutate_entries(st.mode) {
+                StepOutput { next_state: st, effects: [HostEffect::NotifyUser("device_auth_requires_unlocked")] }
+            } else if !env_verified {
+                StepOutput { next_state: st, effects: [HostEffect::NotifyUser("device_auth_unverified_environment")] }
+            } else if !fresh_pw_ok {
+                StepOutput { next_state: st, effects: [HostEffect::NotifyUser("fresh_auth_failed")] }
+            } else if !pin_disclosed {
+                StepOutput { next_state: st, effects: [HostEffect::NotifyUser("device_auth_pin_disclosure_required")] }
+            } else {
+                let op_id = st.next_op_seq;
+                let cancel_prev: List<HostEffect> = match st.active_device_auth_enroll_op_id {
+                    Option::Some(prev_id) => [HostEffect::CancelOp(prev_id)],
+                    Option::None => [],
+                };
+                StepOutput {
+                    next_state: st with {
+                        active_device_auth_enroll_op_id: Option::Some(op_id),
+                        next_op_seq: op_id + 1,
+                    },
+                    effects: list_push(cancel_prev, HostEffect::RunDeviceAuthEnroll(op_id, st.session_epoch)),
+                }
+            }
+        },
+
+        ClientEvent::DeviceAuthEnrollCompleted(op_id, epoch, ok) => {
+            // A15: Cancelled OS check or late arrival after lock/switch MUST NEVER enroll!
+            if epoch == st.session_epoch
+                && st.active_device_auth_enroll_op_id == Option::Some(op_id)
+                && can_mutate_entries(st.mode)
+                && ok
+            {
+                StepOutput {
+                    next_state: st with {
+                        active_device_auth_enroll_op_id: Option::None,
+                        device_auth_enrolled: Option::Some(true),
+                        device_auth_pw_version: Option::Some(st.password_version),
+                    },
+                    effects: [HostEffect::NotifyUser("device_auth_enrolled")],
+                }
+            } else {
+                let cleared = if st.active_device_auth_enroll_op_id == Option::Some(op_id) {
+                    st with { active_device_auth_enroll_op_id: Option::None }
+                } else {
+                    st
+                };
+                StepOutput {
+                    next_state: cleared,
+                    effects: [HostEffect::NotifyUser("device_auth_enroll_cancelled")],
+                }
+            }
+        },
+
+        ClientEvent::DeviceAuthDisableRequested => {
+            // A15: Disabling while unlocked requires NO extra master-password or OS check!
+            let can_disable = match st.mode {
+                ClientMode::Unlocked => true,
+                ClientMode::RestoreReadOnly => true,
+                _ => false,
+            };
+            if !can_disable {
+                StepOutput { next_state: st, effects: [HostEffect::NotifyUser("vault_locked")] }
+            } else {
+                let cancel_prev: List<HostEffect> = match st.active_device_auth_enroll_op_id {
+                    Option::Some(prev_id) => [HostEffect::CancelOp(prev_id)],
+                    Option::None => [],
+                };
+                StepOutput {
+                    next_state: st with {
+                        active_device_auth_enroll_op_id: Option::None,
+                        device_auth_enrolled: Option::Some(false),
+                        device_auth_pw_version: Option::None,
+                    },
+                    effects: list_concat(
+                        cancel_prev,
+                        [HostEffect::ResetDeviceAuthEnrollment, HostEffect::NotifyUser("device_auth_disabled")],
+                    ),
+                }
             }
         },
     }
@@ -1402,4 +1602,96 @@ export fn evaluate_vault_backup_reminder(
     now_utc: Instant,
 ) -> backup_format.BackupReminderDecision {
     backup_format.evaluate_backup_reminder(rem, now_utc)
+}
+
+// --- Gate 2 Exports (Offline Bilingual Card OCR & A14/A15 Optional Device Auth) ---
+
+/// A13/A14/A15/A27/A42/A43/B8: Central AK0 policy check for optional device authentication.
+export fn evaluate_device_auth_action(
+    st: ClientState,
+    action: DeviceAuthAction,
+    environment_verified: bool,
+) -> Result<bool, string> {
+    let action_permitted = match action {
+        DeviceAuthAction::UnlockOffline => true,
+        DeviceAuthAction::ExportBackup => true,
+        _ => false,
+    };
+    if !action_permitted {
+        Result::Err("device_auth_not_allowed_for_action")
+    } else if !environment_verified {
+        Result::Err("device_auth_unverified_environment")
+    } else if !option_or(st.device_auth_enrolled, false) {
+        Result::Err("device_auth_not_enrolled")
+    } else if st.device_auth_pw_version != Option::Some(st.password_version) {
+        Result::Err("device_auth_password_version_mismatch")
+    } else {
+        match action {
+            DeviceAuthAction::UnlockOffline => match st.mode {
+                ClientMode::Locked => Result::Ok(true),
+                ClientMode::PasswordChangeUnknown => Result::Err("password_change_unknown_locked"),
+                ClientMode::DisabledLocked => Result::Err("account_disabled"),
+                ClientMode::RequiresOnlineSignIn => Result::Err("password_changed_sign_in_required"),
+                _ => Result::Err("unlock_blocked_by_mode"),
+            },
+            DeviceAuthAction::ExportBackup => match st.mode {
+                ClientMode::Unlocked => Result::Ok(true),
+                ClientMode::RestoreReadOnly => Result::Ok(true),
+                _ => Result::Err("vault_locked"),
+            },
+            _ => Result::Err("device_auth_not_allowed_for_action"),
+        }
+    }
+}
+
+export fn wrap_device_auth_vault_key(
+    prf_output: Bytes,
+    account_id: Uuid,
+    device_auth_id: Uuid,
+    password_version: i64,
+    vault_key: Bytes,
+) -> Result<protocol.EncryptedEnvelope, CryptoError> {
+    let boxed = crypto_format.wrap_vault_key_for_device_auth(
+        prf_output,
+        account_id,
+        device_auth_id,
+        password_version,
+        vault_key,
+    )?;
+    Result::Ok(protocol.EncryptedEnvelope { nonce: boxed.nonce, ciphertext: boxed.ciphertext })
+}
+
+export fn unwrap_device_auth_vault_key(
+    prf_output: Bytes,
+    account_id: Uuid,
+    device_auth_id: Uuid,
+    password_version: i64,
+    env: protocol.EncryptedEnvelope,
+) -> Result<Bytes, CryptoError> {
+    crypto_format.unwrap_vault_key_for_device_auth(
+        prf_output,
+        account_id,
+        device_auth_id,
+        password_version,
+        env.nonce,
+        env.ciphertext,
+    )
+}
+
+export fn parse_card_ocr_suggestions(
+    raw: card_ocr.CardOcrRawInput,
+    banks: List<vault_domain.IndexedBank>,
+) -> card_ocr.CardOcrSuggestion {
+    card_ocr.parse_card_ocr_suggestions(raw, banks)
+}
+
+export fn merge_card_ocr_suggestions(
+    prev: card_ocr.CardOcrSuggestion,
+    next: card_ocr.CardOcrSuggestion,
+) -> card_ocr.CardOcrSuggestion {
+    card_ocr.merge_card_ocr_suggestions(prev, next)
+}
+
+export fn check_card_luhn(digits: string) -> bool {
+    card_ocr.is_valid_luhn(digits)
 }

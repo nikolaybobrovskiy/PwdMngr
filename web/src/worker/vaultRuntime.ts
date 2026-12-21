@@ -6,11 +6,13 @@ import {
   type backup_format_BackupReminderDecision,
   type backup_format_ValidatedBackup,
   type Base64Bytes,
+  type card_ocr_CardOcrSuggestion,
   type ClientCore,
   type ClientEvent,
   type ClientState,
   type crypto_format_GeneratedPassword,
   type crypto_format_PasswordGenOptions,
+  type DeviceAuthAction,
   type HostEffect,
   type protocol_BackupWatermark,
   type protocol_EncryptedEnvelope,
@@ -46,6 +48,13 @@ import {
   type SignedPendingOp,
   type StoredDraftRecord,
 } from "../adapters/idb.ts";
+import {
+  InProcessOfflineCardOcrEngine,
+  type CardOcrEngine,
+  type CardOcrEngineResult,
+  type CardOcrImageBuffer,
+} from "../adapters/cardOcr.ts";
+import type { StoredDeviceAuthEnrollment } from "../adapters/deviceAuth.ts";
 import { deriveArgon2idDisposable, type KdfParams } from "../adapters/kdf.ts";
 
 export interface DiagnosticsSnapshot {
@@ -93,8 +102,14 @@ export interface VaultRuntimeConfig {
   readonly initialPendingSignature?: string | null;
   readonly fetchFn?: FetchLike;
   readonly now?: () => Date;
+  readonly ocrEngine?: CardOcrEngine;
   readonly onNotify?: (code: string) => void;
   readonly onStateChange?: (state: ClientState) => void;
+  readonly onOcrSuggestion?: (
+    suggestion: card_ocr_CardOcrSuggestion | null,
+    metrics?: { readonly inferenceMs: number; readonly peakWorkingBytes: number; readonly engineName: string },
+  ) => void;
+  readonly onDeviceAuthEnrollRequested?: (opId: number, epoch: number) => void;
 }
 
 export interface RestoreStageInput {
@@ -125,8 +140,14 @@ export class VaultRuntime {
   private bearerToken: string;
   private readonly fetchFn: FetchLike;
   private readonly now: () => Date;
+  private readonly ocrEngine: CardOcrEngine;
   private readonly onNotify?: (code: string) => void;
   private readonly onStateChange?: (state: ClientState) => void;
+  private readonly onOcrSuggestion?: (
+    suggestion: card_ocr_CardOcrSuggestion | null,
+    metrics?: { readonly inferenceMs: number; readonly peakWorkingBytes: number; readonly engineName: string },
+  ) => void;
+  private readonly onDeviceAuthEnrollRequested?: (opId: number, epoch: number) => void;
 
   private state: ClientState;
   private vaultKeyB64: Base64Bytes | null = null;
@@ -172,11 +193,18 @@ export class VaultRuntime {
     readonly expectedCount: number;
     readonly sourceBackupCreatedAt: string;
   } | null = null;
-  private readonly appVersion = "0.1.0-slice1c";
+  private readonly appVersion = "0.2.0-gate2";
   private lastSyncAt: string | null = null;
   private lastErrorCode: string | null = null;
   private serviceWasmSha256: string | null = null;
   private pendingWipeIncomplete = false;
+
+  // Gate 2 transient OCR state (strictly volatile in-memory; wiped on lock/hide/cancel/sign-out)
+  private queuedOcrInput: { readonly image: CardOcrImageBuffer; readonly sideHint?: "front" | "back" } | null = null;
+  private readonly pendingRawOcrByOp = new Map<number, CardOcrEngineResult>();
+  private pendingCardOcrSuggestion: card_ocr_CardOcrSuggestion | null = null;
+  private lastOcrMetrics: { readonly inferenceMs: number; readonly peakWorkingBytes: number; readonly engineName: string } | null = null;
+  private pendingDeviceAuthEnrollOp: { readonly opId: number; readonly epoch: number } | null = null;
 
   constructor(config: VaultRuntimeConfig) {
     this.core = config.core;
@@ -185,9 +213,13 @@ export class VaultRuntime {
     this.bearerToken = config.bearerToken;
     this.fetchFn = config.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.now = config.now ?? (() => new Date());
+    this.ocrEngine = config.ocrEngine ?? new InProcessOfflineCardOcrEngine();
     this.onNotify = config.onNotify;
     this.onStateChange = config.onStateChange;
+    this.onOcrSuggestion = config.onOcrSuggestion;
+    this.onDeviceAuthEnrollRequested = config.onDeviceAuthEnrollRequested;
     this.state = config.initialState;
+    this.deviceAuthEnrolled = config.initialState.deviceAuthEnrolled === true;
     this.pendingSignature = config.initialPendingSignature ?? null;
     this.lastUserActivityMs = this.now().getTime();
   }
@@ -201,6 +233,17 @@ export class VaultRuntime {
     return c;
   }
 
+  private discardTransientOcrState(): void {
+    if (this.queuedOcrInput) {
+      this.queuedOcrInput.image.rgba.fill(0);
+      this.queuedOcrInput = null;
+    }
+    this.pendingRawOcrByOp.clear();
+    this.pendingCardOcrSuggestion = null;
+    this.lastOcrMetrics = null;
+    this.ocrEngine.terminate();
+  }
+
   private clearInMemorySecrets(): void {
     this.vaultKeyB64 = null;
     this.decryptedEntries.clear();
@@ -209,6 +252,9 @@ export class VaultRuntime {
     this.recentEntryIds.length = 0;
     this.lastGeneratedPasswordPreview = null;
     this.pendingExportConfirmation = null;
+    this.pendingDeviceAuthEnrollOp = null;
+    this.discardTransientOcrState();
+    this.onOcrSuggestion?.(null);
     this.hiddenSinceMs = null;
     this.privacyHidden = false;
   }
@@ -222,11 +268,16 @@ export class VaultRuntime {
   }
 
   isDeviceAuthEnrolled(): boolean {
-    return this.deviceAuthEnrolled;
+    return this.deviceAuthEnrolled || this.state.deviceAuthEnrolled === true;
   }
 
   setDeviceAuthEnrolled(v: boolean): void {
     this.deviceAuthEnrolled = v;
+    this.state = {
+      ...this.state,
+      deviceAuthEnrolled: v,
+      deviceAuthPwVersion: v ? this.state.passwordVersion : null,
+    };
   }
 
   setOnline(online: boolean): void {
@@ -1018,10 +1069,16 @@ export class VaultRuntime {
     this.lastUserActivityMs = nowMs ?? this.now().getTime();
   }
 
-  /** B12/R7: Immediately hide secrets and discard transient generator previews on app switch. */
+  /** B12/R7: Immediately hide secrets and discard transient generator previews / active OCR on app switch. */
   onVisibilityHidden(nowMs?: number): vault_domain_LockTimerAction {
     const t = nowMs ?? this.now().getTime();
     this.lastGeneratedPasswordPreview = null;
+    if (this.state.activeOcrOpId !== null && this.state.activeOcrOpId !== undefined) {
+      this.dispatch({ kind: "CardOcrCancelled" });
+    } else {
+      this.discardTransientOcrState();
+      this.onOcrSuggestion?.(null);
+    }
     if (!this.vaultKeyB64) {
       this.privacyHidden = false;
       this.hiddenSinceMs = null;
@@ -1749,6 +1806,264 @@ export class VaultRuntime {
     };
   }
 
+  // --- Gate 2: Offline Bilingual Card OCR (A1/A3/A16/B12/R7) ---
+
+  /** Submit a transient RGBA card image (front or back) for offline Latin+Cyrillic OCR via emit/receive. */
+  startCardOcrScan(image: CardOcrImageBuffer, sideHint?: "front" | "back"): void {
+    if (this.queuedOcrInput) {
+      this.queuedOcrInput.image.rgba.fill(0);
+    }
+    this.queuedOcrInput = { image, sideHint };
+    this.dispatch({ kind: "CardOcrRequested" });
+    // If AK0 rejected the request (e.g. locked or read-only), wipe the transient image immediately!
+    if (this.queuedOcrInput) {
+      this.queuedOcrInput.image.rgba.fill(0);
+      this.queuedOcrInput = null;
+    }
+  }
+
+  /** Cancel any in-flight OCR worker and discard unconfirmed suggestions immediately (B12/R7). */
+  cancelCardOcrScan(): void {
+    this.dispatch({ kind: "CardOcrCancelled" });
+  }
+
+  /** Discard unconfirmed OCR suggestions without cancelling vault edits. */
+  clearCardOcrSuggestion(): void {
+    this.pendingCardOcrSuggestion = null;
+    this.lastOcrMetrics = null;
+    this.onOcrSuggestion?.(null);
+  }
+
+  getPendingCardOcrSuggestion(): card_ocr_CardOcrSuggestion | null {
+    return this.vaultKeyB64 ? this.pendingCardOcrSuggestion : null;
+  }
+
+  getLastOcrMetrics(): {
+    readonly inferenceMs: number;
+    readonly peakWorkingBytes: number;
+    readonly engineName: string;
+  } | null {
+    return this.lastOcrMetrics;
+  }
+
+  // --- Gate 2: Optional Device Authentication (A13/A14/A15/A27/A42/A43/B8) ---
+
+  /** Hydrate persisted A14/A15 device-auth enrollment state from account-scoped IDB (offline safe). */
+  async hydrateDeviceAuthState(): Promise<StoredDeviceAuthEnrollment | null> {
+    const rec = await this.store.getDeviceAuthEnrollment();
+    const validForDevice =
+      rec !== null && rec.deviceAuthId === this.state.deviceAuthId;
+    this.deviceAuthEnrolled = validForDevice;
+    this.state = {
+      ...this.state,
+      deviceAuthEnrolled: validForDevice,
+      deviceAuthPwVersion: validForDevice ? rec!.passwordVersion : null,
+    };
+    return validForDevice ? rec : null;
+  }
+
+  /** Central AK0 policy check for any device-auth action (blocks restore/pw-change/revoke/delete/sign-in). */
+  canUseDeviceAuthForAction(
+    action: DeviceAuthAction,
+    environmentVerified: boolean,
+  ): { readonly ok: true } | { readonly ok: false; readonly code: string } {
+    const res = this.core.evaluateDeviceAuthAction(this.state, action, environmentVerified);
+    return res.ok ? { ok: true } : { ok: false, code: res.error };
+  }
+
+  /**
+   * A14/A15 Step 1: Begin device-auth enrollment (requires unlocked vault, verified environment,
+   * fresh master password, and OS PIN risk disclosure). Returns an epoch-fenced opId + random PRF salt.
+   */
+  async requestDeviceAuthEnroll(opts: {
+    readonly environmentVerified: boolean;
+    readonly pinRiskDisclosed: boolean;
+    readonly freshMasterPwVerified?: boolean;
+    readonly masterPassword?: string;
+    readonly kdfWasmSource?: BufferSource | WebAssembly.Module;
+  }): Promise<
+    | { readonly ok: true; readonly opId: number; readonly epoch: number; readonly prfSaltB64: Base64Bytes }
+    | { readonly ok: false; readonly code: string }
+  > {
+    let pwOk = opts.freshMasterPwVerified === true;
+    if (opts.masterPassword !== undefined) {
+      if (!opts.kdfWasmSource) return { ok: false, code: "kdf_wasm_required" };
+      pwOk = await this.verifyFreshMasterPasswordOffline({
+        password: opts.masterPassword,
+        kdfWasmSource: opts.kdfWasmSource,
+      });
+    }
+    this.pendingDeviceAuthEnrollOp = null;
+    const prevNotifLen = this.notifications.length;
+    this.dispatch({
+      kind: "DeviceAuthEnrollRequested",
+      environmentVerified: opts.environmentVerified,
+      freshMasterPwVerified: pwOk,
+      pinRiskDisclosed: opts.pinRiskDisclosed,
+    });
+    const op = this.pendingDeviceAuthEnrollOp as { readonly opId: number; readonly epoch: number } | null;
+    if (!op) {
+      const errCode = this.notifications[prevNotifLen] ?? "device_auth_enroll_rejected";
+      return { ok: false, code: errCode };
+    }
+    const saltRes = this.core.generateNewVaultKey(); // 32 random bytes for WebAuthn PRF salt
+    if (!saltRes.ok) {
+      this.dispatch({ kind: "DeviceAuthEnrollCompleted", opId: op.opId, epoch: op.epoch, ok: false });
+      return { ok: false, code: "rng_failed" };
+    }
+    return { ok: true, opId: op.opId, epoch: op.epoch, prfSaltB64: saltRes.value };
+  }
+
+  /**
+   * A15 Step 2: Finalize device-auth enrollment after OS WebAuthn check returns.
+   * Epoch-fenced in AK0: cancelled checks or late results arriving after lock/switch NEVER enroll!
+   */
+  async completeDeviceAuthEnroll(opts: {
+    readonly opId: number;
+    readonly epoch: number;
+    readonly ok: boolean;
+    readonly credentialIdB64?: Base64Bytes;
+    readonly prfSaltB64?: Base64Bytes;
+    readonly prfOutputB64?: Base64Bytes;
+    readonly environmentId?: string;
+  }): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string }> {
+    const canWrap =
+      opts.ok &&
+      Boolean(this.vaultKeyB64) &&
+      Boolean(opts.credentialIdB64) &&
+      Boolean(opts.prfSaltB64) &&
+      Boolean(opts.prfOutputB64);
+
+    this.dispatch({
+      kind: "DeviceAuthEnrollCompleted",
+      opId: opts.opId,
+      epoch: opts.epoch,
+      ok: canWrap,
+    });
+
+    if (
+      !canWrap ||
+      this.state.deviceAuthEnrolled !== true ||
+      this.state.sessionEpoch !== opts.epoch ||
+      !this.vaultKeyB64
+    ) {
+      return { ok: false, code: "device_auth_enroll_cancelled" };
+    }
+
+    const wrapped = this.core.wrapDeviceAuthVaultKey(
+      opts.prfOutputB64!,
+      this.state.accountId,
+      this.state.deviceAuthId,
+      this.state.passwordVersion,
+      this.vaultKeyB64,
+    );
+    if (!wrapped.ok) {
+      this.dispatch({ kind: "DeviceAuthDisableRequested" });
+      await this.whenIdle();
+      return { ok: false, code: `device_auth_wrap_${wrapped.error}` };
+    }
+
+    const record: StoredDeviceAuthEnrollment = {
+      credentialIdB64: opts.credentialIdB64!,
+      prfSaltB64: opts.prfSaltB64!,
+      wrappedVaultKey: wrapped.value,
+      passwordVersion: this.state.passwordVersion,
+      deviceAuthId: this.state.deviceAuthId,
+      enrolledAt: this.isoNow(),
+      environmentId: opts.environmentId ?? "verified-browser",
+    };
+    this.deviceAuthEnrolled = true;
+    await this.enqueueStorage(async () => {
+      await this.store.setDeviceAuthEnrollment(record);
+    });
+    return { ok: true };
+  }
+
+  /** A15: Disable device authentication while unlocked (no extra password or OS check required). */
+  async disableDeviceAuth(): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string }> {
+    const prevLen = this.notifications.length;
+    this.dispatch({ kind: "DeviceAuthDisableRequested" });
+    await this.whenIdle();
+    if (this.state.deviceAuthEnrolled === true) {
+      return { ok: false, code: this.notifications[prevLen] ?? "vault_locked" };
+    }
+    return { ok: true };
+  }
+
+  /** Return public WebAuthn credentialId + PRF salt ONLY if AK0 permits the requested device-auth action. */
+  async getDeviceAuthChallenge(
+    action: DeviceAuthAction,
+    environmentVerified: boolean,
+  ): Promise<
+    | { readonly ok: true; readonly credentialIdB64: Base64Bytes; readonly prfSaltB64: Base64Bytes }
+    | { readonly ok: false; readonly code: string }
+  > {
+    const rec = await this.hydrateDeviceAuthState();
+    const gate = this.canUseDeviceAuthForAction(action, environmentVerified);
+    if (!gate.ok) return gate;
+    if (!rec) return { ok: false, code: "device_auth_not_enrolled" };
+    return { ok: true, credentialIdB64: rec.credentialIdB64, prfSaltB64: rec.prfSaltB64 };
+  }
+
+  /**
+   * A14/A15: Unlock locally offline using OS-gated WebAuthn PRF output.
+   * Strictly blocked by AK0 in PasswordChangeUnknown (A43), DisabledLocked (B8),
+   * RequiresOnlineSignIn (A42), Wiping (A20/A21), unverified env, or stale password_version.
+   */
+  async unlockWithDeviceAuth(opts: {
+    readonly prfOutputB64: Base64Bytes;
+    readonly environmentVerified: boolean;
+  }): Promise<{ readonly ok: true; readonly state: ClientState } | { readonly ok: false; readonly code: string }> {
+    const rec = await this.hydrateDeviceAuthState();
+    const gate = this.canUseDeviceAuthForAction("UnlockOffline", opts.environmentVerified);
+    if (!gate.ok) return gate;
+    if (!rec) return { ok: false, code: "device_auth_not_enrolled" };
+
+    const unwrapped = this.core.unwrapDeviceAuthVaultKey(
+      opts.prfOutputB64,
+      this.state.accountId,
+      this.state.deviceAuthId,
+      this.state.passwordVersion,
+      rec.wrappedVaultKey,
+    );
+    if (!unwrapped.ok) {
+      return { ok: false, code: "device_auth_unwrap_failed" };
+    }
+    const nextState = this.unlockWithVaultKey(unwrapped.value);
+    if (nextState.mode !== "Unlocked" && nextState.mode !== "RestoreReadOnly") {
+      return { ok: false, code: "unlock_blocked_by_mode" };
+    }
+    await this.hydrateUnlockedCache();
+    return { ok: true, state: nextState };
+  }
+
+  /**
+   * A13/A14: Verify fresh OS device authentication offline for backup export authorization
+   * (allowed in Unlocked AND A17 RestoreReadOnly; strictly forbidden for restore/pw-change/revoke/delete).
+   */
+  async verifyDeviceAuthForExport(opts: {
+    readonly prfOutputB64: Base64Bytes;
+    readonly environmentVerified: boolean;
+  }): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string }> {
+    if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
+    const rec = await this.hydrateDeviceAuthState();
+    const gate = this.canUseDeviceAuthForAction("ExportBackup", opts.environmentVerified);
+    if (!gate.ok) return gate;
+    if (!rec) return { ok: false, code: "device_auth_not_enrolled" };
+
+    const unwrapped = this.core.unwrapDeviceAuthVaultKey(
+      opts.prfOutputB64,
+      this.state.accountId,
+      this.state.deviceAuthId,
+      this.state.passwordVersion,
+      rec.wrappedVaultKey,
+    );
+    if (!unwrapped.ok || unwrapped.value !== this.vaultKeyB64) {
+      return { ok: false, code: "device_auth_verify_failed" };
+    }
+    return { ok: true };
+  }
+
   dispatch(ev: ClientEvent): void {
     this.eventQueue.push(ev);
     if (!this.draining) {
@@ -1817,7 +2132,88 @@ export class VaultRuntime {
 
       case "ResetDeviceAuthEnrollment":
         this.deviceAuthEnrolled = false;
+        this.pendingDeviceAuthEnrollOp = null;
+        this.enqueueStorage(async () => {
+          await this.store.setDeviceAuthEnrollment(null);
+        });
         return;
+
+      case "RunCardOcr": {
+        const input = this.queuedOcrInput;
+        this.queuedOcrInput = null;
+        if (!input) {
+          this.dispatch({ kind: "CardOcrCancelled" });
+          return;
+        }
+        const ac = new AbortController();
+        this.activeOps.set(eff.opId, () => {
+          ac.abort();
+          this.ocrEngine.terminate();
+          input.image.rgba.fill(0);
+        });
+        this.track(
+          (async () => {
+            try {
+              const res = await this.ocrEngine.recognize(input.image, {
+                sideHint: input.sideHint,
+                signal: ac.signal,
+              });
+              this.activeOps.delete(eff.opId);
+              if (ac.signal.aborted) return;
+              this.pendingRawOcrByOp.set(eff.opId, res);
+              this.dispatch({
+                kind: "CardOcrCompleted",
+                opId: eff.opId,
+                epoch: eff.epoch,
+              });
+            } catch {
+              this.activeOps.delete(eff.opId);
+              this.pendingRawOcrByOp.delete(eff.opId);
+            } finally {
+              input.image.rgba.fill(0);
+            }
+          })(),
+        );
+        return;
+      }
+
+      case "AcceptCardOcrResult": {
+        const res = this.pendingRawOcrByOp.get(eff.opId);
+        this.pendingRawOcrByOp.delete(eff.opId);
+        if (!res || !this.vaultKeyB64) {
+          this.discardTransientOcrState();
+          this.onOcrSuggestion?.(null);
+          return;
+        }
+        const parsed = this.core.parseCardOcrSuggestions(res.raw, [...this.decryptedBanks.values()]);
+        const merged = this.pendingCardOcrSuggestion
+          ? this.core.mergeCardOcrSuggestions(this.pendingCardOcrSuggestion, parsed)
+          : parsed;
+        this.pendingCardOcrSuggestion = merged;
+        this.lastOcrMetrics = {
+          inferenceMs: res.inferenceMs,
+          peakWorkingBytes: res.peakWorkingBytes,
+          engineName: res.engineName,
+        };
+        this.onOcrSuggestion?.(merged, this.lastOcrMetrics);
+        return;
+      }
+
+      case "DiscardCardOcrResult":
+        this.discardTransientOcrState();
+        this.onOcrSuggestion?.(null);
+        return;
+
+      case "RunDeviceAuthEnroll": {
+        this.pendingDeviceAuthEnrollOp = { opId: eff.opId, epoch: eff.epoch };
+        this.activeOps.set(eff.opId, () => {
+          if (this.pendingDeviceAuthEnrollOp?.opId === eff.opId) {
+            this.pendingDeviceAuthEnrollOp = null;
+          }
+        });
+        this.onDeviceAuthEnrollRequested?.(eff.opId, eff.epoch);
+        return;
+      }
 
       case "NotifyUser":
         this.notifications.push(eff.code);

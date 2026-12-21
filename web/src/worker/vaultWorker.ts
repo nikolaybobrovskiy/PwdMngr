@@ -5,6 +5,8 @@ import {
   type backup_format_BackupHeaderInfo,
   type backup_format_BackupReminderDecision,
   type backup_format_ValidatedBackup,
+  type Base64Bytes,
+  type card_ocr_CardOcrSuggestion,
   type ClientCore,
   type ClientState,
   type crypto_format_GeneratedPassword,
@@ -87,13 +89,17 @@ export type WorkerCommand =
   | { readonly type: "check_backup_password"; readonly password: string; readonly confirmPassword: string }
   | {
       readonly type: "export_backup_encrypted";
-      readonly masterPassword: string;
+      readonly masterPassword?: string;
+      readonly deviceAuthPrfOutputB64?: Base64Bytes;
+      readonly environmentVerified?: boolean;
       readonly filePassword: string;
       readonly confirmFilePassword: string;
     }
   | {
       readonly type: "export_backup_plaintext";
-      readonly masterPassword: string;
+      readonly masterPassword?: string;
+      readonly deviceAuthPrfOutputB64?: Base64Bytes;
+      readonly environmentVerified?: boolean;
       readonly plaintextWarningAccepted: boolean;
     }
   | { readonly type: "confirm_backup_saved" }
@@ -112,7 +118,44 @@ export type WorkerCommand =
     }
   | { readonly type: "cancel_restore" }
   | { readonly type: "snooze_backup_reminder" }
-  | { readonly type: "get_diagnostics" };
+  | { readonly type: "get_diagnostics" }
+  | {
+      readonly type: "card_ocr_scan";
+      readonly width: number;
+      readonly height: number;
+      readonly rgbaBuffer: ArrayBuffer;
+      readonly sideHint?: "front" | "back";
+    }
+  | { readonly type: "card_ocr_cancel" }
+  | { readonly type: "card_ocr_clear_suggestion" }
+  | {
+      readonly type: "device_auth_start_enroll";
+      readonly masterPassword: string;
+      readonly environmentVerified: boolean;
+      readonly pinRiskDisclosed: boolean;
+    }
+  | {
+      readonly type: "device_auth_finish_enroll";
+      readonly opId: number;
+      readonly epoch: number;
+      readonly ok: boolean;
+      readonly credentialIdB64?: Base64Bytes;
+      readonly prfSaltB64?: Base64Bytes;
+      readonly prfOutputB64?: Base64Bytes;
+      readonly environmentId?: string;
+    }
+  | { readonly type: "device_auth_disable" }
+  | { readonly type: "device_auth_unlock_begin"; readonly environmentVerified: boolean }
+  | {
+      readonly type: "device_auth_unlock_complete";
+      readonly prfOutputB64: Base64Bytes;
+      readonly environmentVerified: boolean;
+    }
+  | {
+      readonly type: "device_auth_export_begin";
+      readonly environmentVerified: boolean;
+      readonly mode: "encrypted" | "plaintext";
+    };
 
 export type WorkerMessage =
   | {
@@ -129,6 +172,7 @@ export type WorkerMessage =
       readonly backupReminder: backup_format_BackupReminderDecision;
       readonly backupMeta: BackupReminderMeta;
       readonly hasPendingExportConfirm: boolean;
+      readonly deviceAuthEnrolled: boolean;
       readonly kdfMs?: number;
       readonly kdfPeakMiB?: number;
       readonly items?: readonly vault_domain_EntryListItem[];
@@ -214,6 +258,40 @@ export type WorkerMessage =
       readonly snapshot: DiagnosticsSnapshot;
     }
   | {
+      readonly type: "card_ocr_suggestion";
+      readonly suggestion: card_ocr_CardOcrSuggestion | null;
+      readonly metrics?: { readonly inferenceMs: number; readonly peakWorkingBytes: number; readonly engineName: string };
+    }
+  | {
+      readonly type: "device_auth_enroll_challenge";
+      readonly ok: boolean;
+      readonly opId?: number;
+      readonly epoch?: number;
+      readonly prfSaltB64?: Base64Bytes;
+      readonly accountId?: string;
+      readonly code?: string;
+    }
+  | {
+      readonly type: "device_auth_enroll_result";
+      readonly ok: boolean;
+      readonly code?: string;
+    }
+  | {
+      readonly type: "device_auth_unlock_challenge";
+      readonly ok: boolean;
+      readonly credentialIdB64?: Base64Bytes;
+      readonly prfSaltB64?: Base64Bytes;
+      readonly code?: string;
+    }
+  | {
+      readonly type: "device_auth_export_challenge";
+      readonly ok: boolean;
+      readonly mode: "encrypted" | "plaintext";
+      readonly credentialIdB64?: Base64Bytes;
+      readonly prfSaltB64?: Base64Bytes;
+      readonly code?: string;
+    }
+  | {
       readonly type: "error";
       readonly code: string;
     };
@@ -292,6 +370,7 @@ function postSnapshot(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>
     backupReminder: runtime.evaluateBackupReminder(),
     backupMeta: runtime.getBackupMeta(),
     hasPendingExportConfirm: runtime.getPendingExportConfirmation() !== null,
+    deviceAuthEnrolled: runtime.isDeviceAuthEnrolled(),
     ...extra,
   };
   self.postMessage(msg);
@@ -368,8 +447,16 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         initialPendingSignature: meta.pendingOp?.signature ?? null,
         onStateChange: () => postSnapshot(),
         onNotify: () => postSnapshot(),
+        onOcrSuggestion: (suggestion, metrics) => {
+          self.postMessage({
+            type: "card_ocr_suggestion",
+            suggestion,
+            ...(metrics ? { metrics } : {}),
+          } satisfies WorkerMessage);
+        },
       });
       await runtime.setLockPolicy(await store.getLockPolicy());
+      await runtime.hydrateDeviceAuthState();
       postSnapshot({ ready: true });
       return;
     }
@@ -663,10 +750,19 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "export_backup_encrypted": {
-        const authOk = await runtime.verifyFreshMasterPasswordOffline({
-          password: cmd.masterPassword,
-          kdfWasmSource: kdfBytes,
-        });
+        let authOk = false;
+        if (cmd.deviceAuthPrfOutputB64) {
+          const daRes = await runtime.verifyDeviceAuthForExport({
+            prfOutputB64: cmd.deviceAuthPrfOutputB64,
+            environmentVerified: cmd.environmentVerified === true,
+          });
+          authOk = daRes.ok;
+        } else if (cmd.masterPassword !== undefined) {
+          authOk = await runtime.verifyFreshMasterPasswordOffline({
+            password: cmd.masterPassword,
+            kdfWasmSource: kdfBytes,
+          });
+        }
         if (!authOk) {
           self.postMessage({
             type: "backup_exported",
@@ -703,10 +799,19 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "export_backup_plaintext": {
-        const authOk = await runtime.verifyFreshMasterPasswordOffline({
-          password: cmd.masterPassword,
-          kdfWasmSource: kdfBytes,
-        });
+        let authOk = false;
+        if (cmd.deviceAuthPrfOutputB64) {
+          const daRes = await runtime.verifyDeviceAuthForExport({
+            prfOutputB64: cmd.deviceAuthPrfOutputB64,
+            environmentVerified: cmd.environmentVerified === true,
+          });
+          authOk = daRes.ok;
+        } else if (cmd.masterPassword !== undefined) {
+          authOk = await runtime.verifyFreshMasterPasswordOffline({
+            password: cmd.masterPassword,
+            kdfWasmSource: kdfBytes,
+          });
+        }
         if (!authOk) {
           self.postMessage({
             type: "backup_exported",
@@ -818,6 +923,134 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         await runtime.syncBackupMetaFromServer();
         const snapshot = await runtime.getDiagnosticsSnapshot();
         self.postMessage({ type: "diagnostics", snapshot } satisfies WorkerMessage);
+        return;
+      }
+
+      case "card_ocr_scan": {
+        const rgba = new Uint8ClampedArray(cmd.rgbaBuffer);
+        runtime.startCardOcrScan({ width: cmd.width, height: cmd.height, rgba }, cmd.sideHint);
+        await runtime.whenIdle();
+        return;
+      }
+
+      case "card_ocr_cancel": {
+        runtime.cancelCardOcrScan();
+        await runtime.whenIdle();
+        return;
+      }
+
+      case "card_ocr_clear_suggestion": {
+        runtime.clearCardOcrSuggestion();
+        return;
+      }
+
+      case "device_auth_start_enroll": {
+        const res = await runtime.requestDeviceAuthEnroll({
+          masterPassword: cmd.masterPassword,
+          kdfWasmSource: kdfBytes,
+          environmentVerified: cmd.environmentVerified,
+          pinRiskDisclosed: cmd.pinRiskDisclosed,
+        });
+        if (res.ok) {
+          self.postMessage({
+            type: "device_auth_enroll_challenge",
+            ok: true,
+            opId: res.opId,
+            epoch: res.epoch,
+            prfSaltB64: res.prfSaltB64,
+            accountId: currentAccountId,
+          } satisfies WorkerMessage);
+        } else {
+          self.postMessage({
+            type: "device_auth_enroll_challenge",
+            ok: false,
+            code: res.code,
+          } satisfies WorkerMessage);
+        }
+        return;
+      }
+
+      case "device_auth_finish_enroll": {
+        const res = await runtime.completeDeviceAuthEnroll({
+          opId: cmd.opId,
+          epoch: cmd.epoch,
+          ok: cmd.ok,
+          credentialIdB64: cmd.credentialIdB64,
+          prfSaltB64: cmd.prfSaltB64,
+          prfOutputB64: cmd.prfOutputB64,
+          environmentId: cmd.environmentId,
+        });
+        self.postMessage({
+          type: "device_auth_enroll_result",
+          ok: res.ok,
+          ...(!res.ok ? { code: res.code } : {}),
+        } satisfies WorkerMessage);
+        await postFullView();
+        return;
+      }
+
+      case "device_auth_disable": {
+        await runtime.disableDeviceAuth();
+        await postFullView();
+        return;
+      }
+
+      case "device_auth_unlock_begin": {
+        const res = await runtime.getDeviceAuthChallenge("UnlockOffline", cmd.environmentVerified);
+        if (res.ok) {
+          self.postMessage({
+            type: "device_auth_unlock_challenge",
+            ok: true,
+            credentialIdB64: res.credentialIdB64,
+            prfSaltB64: res.prfSaltB64,
+          } satisfies WorkerMessage);
+        } else {
+          self.postMessage({
+            type: "device_auth_unlock_challenge",
+            ok: false,
+            code: res.code,
+          } satisfies WorkerMessage);
+        }
+        return;
+      }
+
+      case "device_auth_unlock_complete": {
+        const res = await runtime.unlockWithDeviceAuth({
+          prfOutputB64: cmd.prfOutputB64,
+          environmentVerified: cmd.environmentVerified,
+        });
+        if (!res.ok) {
+          self.postMessage({ type: "error", code: res.code } satisfies WorkerMessage);
+          return;
+        }
+        // A24: Check for remote changes on unlock (offline-safe if disconnected)
+        runtime.triggerSync();
+        await runtime.whenIdle();
+        if (runtime.isUnlockedInMemory()) {
+          startTimers();
+        }
+        await postFullView();
+        return;
+      }
+
+      case "device_auth_export_begin": {
+        const res = await runtime.getDeviceAuthChallenge("ExportBackup", cmd.environmentVerified);
+        if (res.ok) {
+          self.postMessage({
+            type: "device_auth_export_challenge",
+            ok: true,
+            mode: cmd.mode,
+            credentialIdB64: res.credentialIdB64,
+            prfSaltB64: res.prfSaltB64,
+          } satisfies WorkerMessage);
+        } else {
+          self.postMessage({
+            type: "device_auth_export_challenge",
+            ok: false,
+            mode: cmd.mode,
+            code: res.code,
+          } satisfies WorkerMessage);
+        }
         return;
       }
     }

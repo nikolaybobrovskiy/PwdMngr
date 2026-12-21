@@ -216,6 +216,28 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             await cdp.send("Page.enable")
             await cdp.send("Runtime.enable")
 
+            ver_meta = fetch_json(f"http://127.0.0.1:{cdp_port}/json/version", timeout=2.0)
+            report["browserVersion"] = ver_meta.get("Browser", "unknown")
+
+            # Enable Chrome CDP CTAP2.1 Virtual Authenticator with PRF + UV for Gate 2 A14/A15 E2E!
+            await cdp.send("WebAuthn.enable", {"enableUI": False})
+            auth_added = await cdp.send(
+                "WebAuthn.addVirtualAuthenticator",
+                {
+                    "options": {
+                        "protocol": "ctap2",
+                        "ctap2Version": "ctap2_1",
+                        "transport": "internal",
+                        "hasResidentKey": True,
+                        "hasUserVerification": True,
+                        "hasPrf": True,
+                        "automaticPresenceSimulation": True,
+                        "isUserVerified": True,
+                    }
+                },
+            )
+            virtual_auth_id: str | None = auth_added.get("authenticatorId")
+
             profile_path = await wait_until(
                 cdp,
                 "#profile_path on chrome://version",
@@ -474,7 +496,150 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             assert "SyntheticЁMaster#2026!" not in diag_text, "R5 VIOLATION: master passphrase leaked into Diagnostics UI!"
             report["diagnosticsClean"] = True
 
-            # 13. Lock vault -> Cold Reload -> Unlock again -> Verify IndexedDB persistence!
+            # 12b. Gate 2 Real Browser Offline Card OCR (HTML <canvas> font rendering -> PNG File -> AK0 suggestions)
+            await cdp.eval_js(
+                """(() => {
+                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Banks');
+                    btn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Bank manager rendered",
+                """(() => !!document.querySelector('input[placeholder="New bank name (EN/RU)"]'))()""",
+            )
+            await cdp.eval_js(
+                """(() => {
+                    const inp = document.querySelector('input[placeholder="New bank name (EN/RU)"]');
+                    inp.value = 'Nordic Bank';
+                    const addBtn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Add bank');
+                    addBtn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Active bank Nordic Bank saved",
+                """(() => [...document.querySelectorAll('.vault-shell input')].some(i => i.value === 'Nordic Bank'))()""",
+            )
+            # Open New Payment Card editor
+            await cdp.eval_js(
+                """(() => {
+                    const sels = [...document.querySelectorAll('.vault-shell select')];
+                    const newTypeSel = sels.find(s => [...s.options].some(o => o.value === 'PaymentCard' && o.textContent.startsWith('+')));
+                    newTypeSel.value = 'PaymentCard';
+                    const newBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'New entry');
+                    newBtn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Payment card editor with offline OCR input rendered",
+                """(() => !!document.querySelector('input.card-ocr-file-input'))()""",
+            )
+            # Render synthetic card onto real HTML5 <canvas> using browser monospace font -> PNG File -> input change
+            await cdp.eval_js(
+                """(async () => {
+                    const canvas = document.createElement('canvas');
+                    canvas.width = 640;
+                    canvas.height = 404;
+                    const ctx = canvas.getContext('2d');
+                    ctx.fillStyle = '#142038';
+                    ctx.fillRect(0, 0, 640, 404);
+                    ctx.fillStyle = '#f4f7ff';
+                    ctx.font = 'bold 28px "Consolas", "Courier New", monospace';
+                    ctx.fillText('NORDIC BANK', 36, 68);
+                    ctx.font = 'bold 34px "Consolas", "Courier New", monospace';
+                    ctx.fillText('4532 0151 1283 0366', 36, 204);
+                    ctx.font = 'bold 24px "Consolas", "Courier New", monospace';
+                    ctx.fillText('VALID THRU 08/29', 36, 268);
+                    ctx.font = 'bold 28px "Consolas", "Courier New", monospace';
+                    ctx.fillText('ELENA MOROZOVA', 36, 350);
+                    const blob = await new Promise(res => canvas.toBlob(res, 'image/png'));
+                    const file = new File([blob], 'synthetic-card.png', { type: 'image/png' });
+                    const dt = new DataTransfer();
+                    dt.items.add(file);
+                    const fileInp = document.querySelector('input.card-ocr-file-input');
+                    fileInp.files = dt.files;
+                    fileInp.dispatchEvent(new Event('change'));
+                })()"""
+            )
+            ocr_banner_text = await wait_until(
+                cdp,
+                "Real Chrome offline OCR suggestion banner rendered",
+                """(() => {
+                    const b = document.querySelector('.ocr-suggestion-banner');
+                    return (b && !b.hidden) ? b.textContent.trim() : '';
+                })()""",
+                timeout_sec=10.0,
+            )
+            assert '0366' in ocr_banner_text, f"OCR banner did not recognize 0366: {ocr_banner_text!r} (topBanner={await cdp.eval_js('document.querySelector(\".banner-warn\")?.textContent')!r})"
+            # Click Apply suggestions -> confirm card fields populated & CVV/PIN remain strictly empty!
+            ocr_applied = await cdp.eval_js(
+                """(() => {
+                    const applyBtn = [...document.querySelectorAll('.ocr-suggestion-banner button')]
+                        .find(b => b.textContent.trim() === 'Apply suggestions');
+                    applyBtn.click();
+                    const labels = [...document.querySelectorAll('.form-grid label')];
+                    const valAfter = (labelText) => {
+                        const lbl = labels.find(l => l.textContent.trim() === labelText);
+                        if (!lbl) return '';
+                        const next = lbl.nextElementSibling;
+                        if (!next) return '';
+                        if (next.tagName === 'SELECT' || next.tagName === 'INPUT') return next.value;
+                        const inp = next.querySelector('input');
+                        return inp ? inp.value : '';
+                    };
+                    const cancelBtn = [...document.querySelectorAll('.vault-shell button')]
+                        .find(b => b.textContent.trim().startsWith('Cancel'));
+                    cancelBtn.click();
+                    return {
+                        cardNumber: valAfter('Card number'),
+                        expiration: valAfter('Expiration (MM/YY)'),
+                        cardholder: valAfter('Cardholder'),
+                        bankSelected: valAfter('Bank (A16)') !== '',
+                        cvv: valAfter('CVV (manual)'),
+                        pin: valAfter('PIN (manual)'),
+                    };
+                })()"""
+            )
+            assert ocr_applied["cardNumber"] == "4532 0151 1283 0366", ocr_applied
+            assert ocr_applied["expiration"] == "08/29", ocr_applied
+            assert ocr_applied["cvv"] == "" and ocr_applied["pin"] == "", ocr_applied
+            report["chromeOfflineCardOcr"] = {
+                "banner": ocr_banner_text,
+                "applied": ocr_applied,
+            }
+
+            # 12c. Gate 2 Real Browser WebAuthn PRF Device Auth Enrollment (A14/A15)!
+            await cdp.eval_js(
+                """(() => {
+                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Device auth');
+                    btn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Device auth enrollment form rendered on verified Chrome platform",
+                """(() => [...document.querySelectorAll('.vault-shell button')].some(b => b.textContent.trim() === 'Enable device authentication'))()""",
+            )
+            await cdp.eval_js(
+                """(() => {
+                    const pwInp = document.querySelector('.vault-shell input[type="password"]');
+                    pwInp.value = 'SyntheticЁMaster#2026!';
+                    const chk = document.querySelector('.vault-shell .form-grid input[type="checkbox"]');
+                    chk.checked = true;
+                    const enBtn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Enable device authentication');
+                    enBtn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "WebAuthn PRF device authentication enrolled",
+                """(() => (document.querySelector('.vault-shell')?.textContent || '').includes('Status: Enabled on this device'))()""",
+                timeout_sec=15.0,
+            )
+
+            # 13. Lock vault -> Cold Reload -> Offline Unlock with Device Auth (WebAuthn PRF) -> Offline Export with Device Auth!
             await cdp.eval_js(
                 """(() => {
                     const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Lock');
@@ -491,26 +656,29 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             await cdp.send("Page.reload", {"ignoreCache": False})
             await wait_until(
                 cdp,
-                "Auto-initialized Mode: Locked after cold reload",
+                "Auto-initialized Mode: Locked with Unlock-with-device-auth button after cold reload",
                 """(() => {
                     try {
                         const t = document.querySelector('p.muted')?.textContent || '';
-                        return document.readyState === 'complete' && t.includes('Mode: Locked');
+                        const daBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unlock with device auth');
+                        return document.readyState === 'complete' && t.includes('Mode: Locked') && daBtn && !daBtn.hidden;
                     } catch { return false; }
                 })()""",
                 timeout_sec=15.0,
             )
 
-            # Unlock after cold reload -> encrypted entry from browser IndexedDB MUST decrypt & appear!
+            # Switch to OFFLINE mode BEFORE unlocking with WebAuthn PRF device auth (true offline cold-restart test!)
             await cdp.eval_js(
                 """(() => {
-                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unlock');
-                    btn.click();
+                    const offBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Online');
+                    offBtn.click();
+                    const daBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unlock with device auth');
+                    daBtn.click();
                 })()"""
             )
             reloaded_title = await wait_until(
                 cdp,
-                "Persisted Cyrillic entry decrypted after cold reload",
+                "Persisted Cyrillic entry decrypted OFFLINE via WebAuthn PRF after cold reload",
                 """(() => {
                     const row = document.querySelector('ul.list li.entry-row strong');
                     return row ? row.textContent : '';
@@ -519,6 +687,70 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             )
             assert "Альфа Почта — Synthetic" in reloaded_title, f"Unexpected reloaded title: {reloaded_title}"
             report["coldReloadPersistedTitle"] = reloaded_title
+            report["offlineDeviceAuthColdUnlock"] = True
+
+            # Verify offline Backup Export with Device Auth (A13/A14)
+            await cdp.eval_js(
+                """(() => {
+                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Backup & Restore');
+                    btn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Export with device auth button visible in Backup panel",
+                """(() => [...document.querySelectorAll('.vault-shell button')].some(b => b.textContent.trim() === 'Export with device auth'))()""",
+            )
+            await cdp.eval_js(
+                """(() => {
+                    const modeSel = document.querySelector('.vault-shell .subcard select');
+                    modeSel.value = 'plaintext';
+                    modeSel.dispatchEvent(new Event('change'));
+                    const ackChk = document.querySelector('.vault-shell .subcard input[type="checkbox"]');
+                    ackChk.checked = true;
+                    const expBtn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Export with device auth');
+                    expBtn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Offline backup export succeeded via WebAuthn PRF device auth",
+                """(() => {
+                    const btn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Yes, I saved the file');
+                    return btn && !btn.closest('.reminder-banner').hidden;
+                })()""",
+                timeout_sec=15.0,
+            )
+            report["offlineDeviceAuthBackupExport"] = True
+
+            # Disable Device Auth while unlocked (A15: zero extra prompt!)
+            await cdp.eval_js(
+                """(() => {
+                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Device auth');
+                    btn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Disable device auth button visible",
+                """(() => [...document.querySelectorAll('.vault-shell button')].some(b => b.textContent.trim() === 'Disable device authentication'))()""",
+            )
+            await cdp.eval_js(
+                """(() => {
+                    const btn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Disable device authentication');
+                    btn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Device authentication disabled without extra prompt",
+                """(() => (document.querySelector('.vault-shell')?.textContent || '').includes('Status: Off'))()""",
+            )
+            report["deviceAuthDisabledCleanly"] = True
+
+            # Cleanly remove virtual authenticator before sign-out
+            if virtual_auth_id:
+                await cdp.send("WebAuthn.removeVirtualAuthenticator", {"authenticatorId": virtual_auth_id})
 
             # 14. Sign Out cleanly so ChromeHermes has zero leftover account profile or IDB data
             await cdp.eval_js(

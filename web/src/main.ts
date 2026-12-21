@@ -10,6 +10,11 @@ import type {
   vault_domain_IndexedBank,
   vault_domain_LockTimerPolicy,
 } from "../../generated/ak0/ClientCore/ClientCore.ts";
+import { decodeImageSourceToTransientRgba } from "./adapters/cardOcr.ts";
+import {
+  WebAuthnPrfDeviceAuthProvider,
+  type DeviceAuthEnvironmentProbe,
+} from "./adapters/deviceAuth.ts";
 import { DEFAULT_BACKUP_META, type BackupReminderMeta } from "./adapters/idb.ts";
 import { CameraSafetyGuard, SingleAccountProfileGuard } from "./adapters/profile.ts";
 import { tryAcquireExclusiveUnlockLock, type ExclusiveLockHandle } from "./adapters/tabLock.ts";
@@ -53,6 +58,21 @@ if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
 
 const profileGuard = new SingleAccountProfileGuard();
 const cameraGuard = new CameraSafetyGuard();
+const deviceAuthProvider = new WebAuthnPrfDeviceAuthProvider();
+let deviceAuthProbe: DeviceAuthEnvironmentProbe = {
+  supported: false,
+  verified: false,
+  prfSupported: false,
+  platform: "unknown",
+  reason: "probing",
+};
+let deviceAuthEnrolled = false;
+let currentSessionEpoch = 0;
+let activeDeviceAuthAbort: AbortController | null = null;
+let pendingDeviceAuthExportArgs:
+  | { readonly mode: "encrypted"; readonly filePassword: string; readonly confirmFilePassword: string }
+  | { readonly mode: "plaintext"; readonly plaintextWarningAccepted: boolean }
+  | null = null;
 let lockHandle: ExclusiveLockHandle | null = null;
 let isOnline = true;
 let isUnlocked = false;
@@ -70,11 +90,16 @@ let activeEditorHandle: EntryEditorHandle | null = null;
 let activeBackupHandle: BackupPanelHandle | null = null;
 let showingBankManager = false;
 let showingSettings = false;
+let showingDeviceAuthPanel = false;
 let pendingNewEntryType: vault_domain_EntryType | null = null;
 let lastActivityPingMs = 0;
 
-function send(cmd: WorkerCommand): void {
-  worker.postMessage(cmd);
+function send(cmd: WorkerCommand, transfer?: Transferable[]): void {
+  if (transfer && transfer.length > 0) {
+    worker.postMessage(cmd, transfer);
+  } else {
+    worker.postMessage(cmd);
+  }
 }
 
 // B12/R7: Full-screen privacy curtain shown IMMEDIATELY on visibility hidden
@@ -145,22 +170,27 @@ const passInput = el("input", {
 const connectRow = el("div", { className: "row" });
 const bootstrapBtn = el("button", { className: "primary", text: i18n.t("bootstrapBtn") });
 const unlockBtn = el("button", { text: i18n.t("unlockBtn") });
+const unlockDeviceAuthBtn = el("button", { text: i18n.t("unlockDeviceAuthBtn") });
+unlockDeviceAuthBtn.hidden = true;
 const lockBtn = el("button", { text: i18n.t("lockBtn") });
 const offlineToggle = el("button", { text: i18n.t("online") });
 const syncBtn = el("button", { text: i18n.t("syncNow") });
 const banksBtn = el("button", { text: i18n.t("banksBtn") });
 const backupBtn = el("button", { text: i18n.t("backupBtn") });
+const deviceAuthBtn = el("button", { text: i18n.t("deviceAuthBtn") });
 const settingsBtn = el("button", { text: i18n.t("timersBtn") });
 const diagBtn = el("button", { text: i18n.t("diagnosticsBtn") });
 const signOutBtn = el("button", { className: "danger", text: i18n.t("signOutBtn") });
 connectRow.append(
   bootstrapBtn,
   unlockBtn,
+  unlockDeviceAuthBtn,
   lockBtn,
   offlineToggle,
   syncBtn,
   banksBtn,
   backupBtn,
+  deviceAuthBtn,
   settingsBtn,
   diagBtn,
   signOutBtn,
@@ -228,11 +258,13 @@ function populateLocalizedChrome(): void {
   privacyCurtain.textContent = i18n.t("privacyCurtain");
   bootstrapBtn.textContent = i18n.t("bootstrapBtn");
   unlockBtn.textContent = i18n.t("unlockBtn");
+  unlockDeviceAuthBtn.textContent = i18n.t("unlockDeviceAuthBtn");
   lockBtn.textContent = i18n.t("lockBtn");
   offlineToggle.textContent = isOnline ? i18n.t("online") : i18n.t("offline");
   syncBtn.textContent = i18n.t("syncNow");
   banksBtn.textContent = i18n.t("banksBtn");
   backupBtn.textContent = i18n.t("backupBtn");
+  deviceAuthBtn.textContent = i18n.t("deviceAuthBtn");
   settingsBtn.textContent = i18n.t("timersBtn");
   diagBtn.textContent = i18n.t("diagnosticsBtn");
   signOutBtn.textContent = i18n.t("signOutBtn");
@@ -326,6 +358,8 @@ function clearWorkspace(): void {
   activeBackupHandle = null;
   showingBankManager = false;
   showingSettings = false;
+  showingDeviceAuthPanel = false;
+  pendingDeviceAuthExportArgs = null;
   workspaceSlot.replaceChildren();
 }
 
@@ -334,6 +368,9 @@ function maskVisibleSecretsOnly(): void {
   activeEditorHandle?.maskAllSecrets();
   pwGenDialog.closeAndDiscard();
   cameraGuard.stopAll();
+  activeDeviceAuthAbort?.abort();
+  activeDeviceAuthAbort = null;
+  send({ type: "card_ocr_cancel" });
 }
 
 // B12/R7: Immediately hide secrets & stop camera on app switch; evaluate wall-clock timeout on return
@@ -435,6 +472,21 @@ unlockBtn.addEventListener("click", async () => {
   send({ type: "unlock", password: passInput.value, memoryKib: 32768 });
 });
 
+unlockDeviceAuthBtn.addEventListener("click", async () => {
+  bannerEl.textContent = "";
+  if (!deviceAuthProbe.verified) {
+    bannerEl.textContent = i18n.t("err_device_auth_unverified_environment");
+    return;
+  }
+  const handle = await tryAcquireExclusiveUnlockLock();
+  if (!handle.acquired) {
+    bannerEl.textContent = i18n.t("tabLockBlocked");
+    return;
+  }
+  lockHandle = handle;
+  send({ type: "device_auth_unlock_begin", environmentVerified: deviceAuthProbe.verified });
+});
+
 lockBtn.addEventListener("click", () => {
   maskVisibleSecretsOnly();
   clearWorkspace();
@@ -463,6 +515,13 @@ backupBtn.addEventListener("click", () => {
   openBackupPanel();
 });
 
+deviceAuthBtn.addEventListener("click", () => {
+  if (!isUnlocked) return;
+  clearWorkspace();
+  showingDeviceAuthPanel = true;
+  renderDeviceAuthPanel();
+});
+
 settingsBtn.addEventListener("click", () => {
   if (!isUnlocked) return;
   clearWorkspace();
@@ -485,12 +544,29 @@ function openBackupPanel(): void {
     backupMeta: latestBackupMeta,
     hasPendingExportConfirm,
     canRestoreOnline: isOnline && currentMode === "Unlocked",
+    canExportWithDeviceAuth: deviceAuthEnrolled && deviceAuthProbe.verified,
     onCheckBackupPassword: (password, confirmPassword) =>
       send({ type: "check_backup_password", password, confirmPassword }),
     onExportEncrypted: (masterPassword, filePassword, confirmFilePassword) =>
       send({ type: "export_backup_encrypted", masterPassword, filePassword, confirmFilePassword }),
     onExportPlaintext: (masterPassword, plaintextWarningAccepted) =>
       send({ type: "export_backup_plaintext", masterPassword, plaintextWarningAccepted }),
+    onExportEncryptedWithDeviceAuth: (filePassword, confirmFilePassword) => {
+      pendingDeviceAuthExportArgs = { mode: "encrypted", filePassword, confirmFilePassword };
+      send({
+        type: "device_auth_export_begin",
+        environmentVerified: deviceAuthProbe.verified,
+        mode: "encrypted",
+      });
+    },
+    onExportPlaintextWithDeviceAuth: (plaintextWarningAccepted) => {
+      pendingDeviceAuthExportArgs = { mode: "plaintext", plaintextWarningAccepted };
+      send({
+        type: "device_auth_export_begin",
+        environmentVerified: deviceAuthProbe.verified,
+        mode: "plaintext",
+      });
+    },
     onConfirmSaved: () => send({ type: "confirm_backup_saved" }),
     onInspectBackup: (fileJson) => send({ type: "inspect_backup", fileJson }),
     onValidateBackup: (fileJson, filePassword) =>
@@ -503,6 +579,72 @@ function openBackupPanel(): void {
     onClose: clearWorkspace,
   });
   workspaceSlot.replaceChildren(activeBackupHandle.element);
+}
+
+function updateDeviceAuthButtons(): void {
+  unlockDeviceAuthBtn.hidden = !(
+    !isUnlocked &&
+    currentMode === "Locked" &&
+    deviceAuthEnrolled &&
+    deviceAuthProbe.verified
+  );
+}
+
+function renderDeviceAuthPanel(): void {
+  const card = el("section", { className: "card" });
+  const top = el("div", { className: "row space-between" });
+  top.append(el("h2", { text: i18n.t("deviceAuthTitle") }));
+  const closeBtn = el("button", { text: i18n.t("closeBtn") });
+  closeBtn.addEventListener("click", clearWorkspace);
+  top.append(closeBtn);
+  card.append(top);
+
+  const statusText = deviceAuthEnrolled
+    ? i18n.t("deviceAuthStatusEnrolled", { platform: deviceAuthProbe.platform })
+    : i18n.t("deviceAuthStatusOff");
+  card.append(el("p", { className: "muted", text: statusText }));
+
+  if (!deviceAuthProbe.verified) {
+    card.append(
+      el("p", {
+        className: "banner-warn",
+        text: i18n.t("deviceAuthUnverifiedNote", { reason: deviceAuthProbe.reason }),
+      }),
+    );
+  }
+
+  if (deviceAuthEnrolled) {
+    // A15: Disabling while unlocked requires NO extra password or OS check
+    const disableBtn = el("button", { className: "danger", text: i18n.t("deviceAuthDisableBtn") });
+    disableBtn.addEventListener("click", () => {
+      send({ type: "device_auth_disable" });
+    });
+    card.append(disableBtn);
+  } else if (deviceAuthProbe.verified && currentMode === "Unlocked") {
+    const form = el("div", { className: "form-grid" });
+    const pwInput = el("input", {
+      type: "password",
+      placeholder: i18n.t("freshMasterPasswordLabel"),
+    });
+    const pinLbl = el("label", { className: "checkbox-row" });
+    const pinChk = el("input", { type: "checkbox" });
+    pinLbl.append(pinChk, el("span", { text: i18n.t("deviceAuthPinDisclosure") }));
+    const enableBtn = el("button", { className: "primary", text: i18n.t("deviceAuthEnableBtn") });
+    enableBtn.addEventListener("click", () => {
+      bannerEl.textContent = "";
+      send({
+        type: "device_auth_start_enroll",
+        masterPassword: pwInput.value,
+        environmentVerified: deviceAuthProbe.verified,
+        pinRiskDisclosed: pinChk.checked,
+      });
+      pwInput.value = "";
+    });
+    form.append(pwInput, pinLbl, enableBtn);
+    card.append(form);
+  }
+
+  workspaceSlot.replaceChildren(card);
 }
 
 function renderBankPanel(): void {
@@ -641,10 +783,85 @@ function openEditor(
         acknowledgedServerVersion: null,
       }),
     onDiscardCancel: (draftId) => {
+      send({ type: "card_ocr_cancel" });
       send({ type: "discard_draft", draftId });
       clearWorkspace();
     },
     onOpenPasswordGenerator: () => pwGenDialog.open(),
+    onScanCardPhoto: async (file, sideHint) => {
+      const startedEpoch = currentSessionEpoch;
+      try {
+        const { buffer } = await decodeImageSourceToTransientRgba(file);
+        // B12: Accept selected photo ONLY if vault stayed unlocked across the exact same session epoch!
+        if (!cameraGuard.canAcceptSelectedPhoto(startedEpoch, currentSessionEpoch, isUnlocked)) {
+          buffer.rgba.fill(0);
+          bannerEl.textContent = i18n.t("err_ocr_photo_rejected_locked");
+          return;
+        }
+        const transferCopy = new Uint8ClampedArray(buffer.rgba.length);
+        transferCopy.set(buffer.rgba);
+        const transferBuf = transferCopy.buffer;
+        buffer.rgba.fill(0);
+        send(
+          {
+            type: "card_ocr_scan",
+            width: buffer.width,
+            height: buffer.height,
+            rgbaBuffer: transferBuf,
+            sideHint,
+          },
+          [transferBuf],
+        );
+      } catch {
+        bannerEl.textContent = i18n.t("ocrNoMatchNote");
+      }
+    },
+    onScanCardCamera: async (sideHint) => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        bannerEl.textContent = i18n.t("ocrNoMatchNote");
+        return;
+      }
+      const startedEpoch = currentSessionEpoch;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "environment" },
+          audio: false,
+        });
+        cameraGuard.registerStream(stream);
+        const video = document.createElement("video");
+        video.srcObject = stream;
+        video.muted = true;
+        await video.play();
+        const { buffer } = await decodeImageSourceToTransientRgba(video);
+        video.pause();
+        video.srcObject = null;
+        cameraGuard.stopAll();
+        if (!cameraGuard.canAcceptSelectedPhoto(startedEpoch, currentSessionEpoch, isUnlocked)) {
+          buffer.rgba.fill(0);
+          bannerEl.textContent = i18n.t("err_ocr_photo_rejected_locked");
+          return;
+        }
+        const transferCopy = new Uint8ClampedArray(buffer.rgba.length);
+        transferCopy.set(buffer.rgba);
+        const transferBuf = transferCopy.buffer;
+        buffer.rgba.fill(0);
+        send(
+          {
+            type: "card_ocr_scan",
+            width: buffer.width,
+            height: buffer.height,
+            rgbaBuffer: transferBuf,
+            sideHint,
+          },
+          [transferBuf],
+        );
+      } catch {
+        cameraGuard.stopAll();
+      }
+    },
+    onDiscardCardOcr: () => {
+      send({ type: "card_ocr_clear_suggestion" });
+    },
   });
   workspaceSlot.replaceChildren(activeEditorHandle.element);
 }
@@ -696,6 +913,136 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
 
   if (msg.type === "restore_result") {
     activeBackupHandle?.showRestoreResult(msg.result);
+    return;
+  }
+
+  if (msg.type === "card_ocr_suggestion") {
+    const note = msg.metrics ? `${msg.metrics.inferenceMs}ms` : undefined;
+    activeEditorHandle?.showCardOcrSuggestion(msg.suggestion, note);
+    return;
+  }
+
+  if (msg.type === "device_auth_enroll_challenge") {
+    if (!msg.ok || msg.opId === undefined || msg.epoch === undefined || !msg.prfSaltB64 || !msg.accountId) {
+      bannerEl.textContent = i18n.translateError(msg.code ?? "device_auth_enroll_cancelled");
+      return;
+    }
+    activeDeviceAuthAbort?.abort();
+    const ac = new AbortController();
+    activeDeviceAuthAbort = ac;
+    const profile = profileGuard.getActiveProfile();
+    deviceAuthProvider
+      .enroll({
+        accountId: msg.accountId,
+        username: profile?.username ?? "vault-member",
+        prfSaltB64: msg.prfSaltB64,
+        signal: ac.signal,
+      })
+      .then((res) => {
+        if (activeDeviceAuthAbort === ac) activeDeviceAuthAbort = null;
+        if (!res.ok) {
+          bannerEl.textContent = i18n.translateError(res.code);
+          send({
+            type: "device_auth_finish_enroll",
+            opId: msg.opId!,
+            epoch: msg.epoch!,
+            ok: false,
+          });
+          return;
+        }
+        send({
+          type: "device_auth_finish_enroll",
+          opId: msg.opId!,
+          epoch: msg.epoch!,
+          ok: true,
+          credentialIdB64: res.credentialIdB64,
+          prfSaltB64: msg.prfSaltB64!,
+          prfOutputB64: res.prfOutputB64,
+          environmentId: deviceAuthProbe.platform,
+        });
+      });
+    return;
+  }
+
+  if (msg.type === "device_auth_enroll_result") {
+    bannerEl.textContent = i18n.translateError(
+      msg.ok ? "device_auth_enrolled" : (msg.code ?? "device_auth_enroll_cancelled"),
+    );
+    return;
+  }
+
+  if (msg.type === "device_auth_unlock_challenge") {
+    if (!msg.ok || !msg.credentialIdB64 || !msg.prfSaltB64) {
+      lockHandle?.release();
+      lockHandle = null;
+      bannerEl.textContent = i18n.translateError(msg.code ?? "device_auth_not_enrolled");
+      return;
+    }
+    activeDeviceAuthAbort?.abort();
+    const ac = new AbortController();
+    activeDeviceAuthAbort = ac;
+    deviceAuthProvider
+      .authenticate({
+        credentialIdB64: msg.credentialIdB64,
+        prfSaltB64: msg.prfSaltB64,
+        signal: ac.signal,
+      })
+      .then((res) => {
+        if (activeDeviceAuthAbort === ac) activeDeviceAuthAbort = null;
+        if (!res.ok) {
+          lockHandle?.release();
+          lockHandle = null;
+          bannerEl.textContent = i18n.translateError(res.code);
+          return;
+        }
+        send({
+          type: "device_auth_unlock_complete",
+          prfOutputB64: res.prfOutputB64,
+          environmentVerified: deviceAuthProbe.verified,
+        });
+      });
+    return;
+  }
+
+  if (msg.type === "device_auth_export_challenge") {
+    const args = pendingDeviceAuthExportArgs;
+    pendingDeviceAuthExportArgs = null;
+    if (!msg.ok || !msg.credentialIdB64 || !msg.prfSaltB64 || !args) {
+      bannerEl.textContent = i18n.translateError(msg.code ?? "device_auth_not_enrolled");
+      return;
+    }
+    activeDeviceAuthAbort?.abort();
+    const ac = new AbortController();
+    activeDeviceAuthAbort = ac;
+    deviceAuthProvider
+      .authenticate({
+        credentialIdB64: msg.credentialIdB64,
+        prfSaltB64: msg.prfSaltB64,
+        signal: ac.signal,
+      })
+      .then((res) => {
+        if (activeDeviceAuthAbort === ac) activeDeviceAuthAbort = null;
+        if (!res.ok) {
+          bannerEl.textContent = i18n.translateError(res.code);
+          return;
+        }
+        if (args.mode === "encrypted") {
+          send({
+            type: "export_backup_encrypted",
+            deviceAuthPrfOutputB64: res.prfOutputB64,
+            environmentVerified: deviceAuthProbe.verified,
+            filePassword: args.filePassword,
+            confirmFilePassword: args.confirmFilePassword,
+          });
+        } else {
+          send({
+            type: "export_backup_plaintext",
+            deviceAuthPrfOutputB64: res.prfOutputB64,
+            environmentVerified: deviceAuthProbe.verified,
+            plaintextWarningAccepted: args.plaintextWarningAccepted,
+          });
+        }
+      });
     return;
   }
 
@@ -808,10 +1155,16 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   if (msg.type === "state") {
     isUnlocked = msg.unlocked;
     currentMode = msg.state.mode;
+    currentSessionEpoch = msg.state.sessionEpoch;
+    deviceAuthEnrolled = msg.deviceAuthEnrolled;
     latestLockPolicy = msg.lockPolicy;
     latestBackupMeta = msg.backupMeta;
     hasPendingExportConfirm = msg.hasPendingExportConfirm;
     vaultShell.hidden = !msg.unlocked;
+    updateDeviceAuthButtons();
+    if (showingDeviceAuthPanel && msg.unlocked) {
+      renderDeviceAuthPanel();
+    }
     if (!msg.unlocked) {
       privacyCurtain.hidden = true;
       clearWorkspace();
@@ -897,6 +1250,15 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     }
   }
 };
+
+// Probe Gate 2 verified WebAuthn PRF environment on startup (never enables automatically!)
+deviceAuthProvider.probeEnvironment().then((probe) => {
+  deviceAuthProbe = probe;
+  updateDeviceAuthButtons();
+  if (showingDeviceAuthPanel && isUnlocked) {
+    renderDeviceAuthPanel();
+  }
+});
 
 // Auto-initialize Worker for an already signed-in single-account browser profile (cold reload / offline open!)
 const existingLocalProfile = profileGuard.getActiveProfile();

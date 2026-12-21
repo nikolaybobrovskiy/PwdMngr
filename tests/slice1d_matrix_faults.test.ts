@@ -155,6 +155,14 @@ class FaultyAccountStore implements AccountStore {
     return this.inner.updateBackupReminderMeta(patch);
   }
 
+  getDeviceAuthEnrollment() {
+    return this.inner.getDeviceAuthEnrollment();
+  }
+
+  setDeviceAuthEnrollment(enrollment: import("../web/src/adapters/deviceAuth.ts").StoredDeviceAuthEnrollment | null) {
+    return this.inner.setDeviceAuthEnrollment(enrollment);
+  }
+
   getMeta(): Promise<PersistedMeta> {
     return this.inner.getMeta();
   }

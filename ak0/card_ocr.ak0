@@ -1,0 +1,616 @@
+profile data;
+
+import vault_domain;
+
+/// Gate 2 Offline Bilingual Payment-Card OCR Parser & Suggestion Matcher (Latin + Cyrillic).
+///
+/// Safety & Design Invariants:
+/// - Pure synchronous AK0 parsing/validation over raw OCR text lines from a replaceable local adapter.
+/// - Strictly NEVER parses, suggests, or represents CVV or PIN fields (manual entry only).
+/// - Validates card numbers with Luhn mod-10 checksum; leaves uncertain fields blank (Option::None).
+/// - Matches banks ONLY against active (non-archived) personal banks using EN/RU Unicode folding (A16).
+/// - Supports two-side card scanning (front + back) via non-destructive suggestion merge.
+
+@json(camel_case)
+export struct OcrTextLine {
+    text: string,
+    confidence: i64,
+}
+
+@json(camel_case, omit_null)
+export struct CardOcrRawInput {
+    side_hint: Option<string>,
+    lines: List<OcrTextLine>,
+}
+
+/// Strictly excludes CVV and PIN by construction (manual-only fields).
+@json(camel_case, omit_null)
+export struct CardOcrSuggestion {
+    bank_id: Option<Uuid>,
+    bank_name_hint: Option<string>,
+    cardholder: Option<string>,
+    card_number: Option<string>,
+    expiration: Option<string>,
+}
+
+fn indices_32() -> List<i64> {
+    [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    ]
+}
+
+fn indices_64() -> List<i64> {
+    let base16 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let blocks4 = [0, 16, 32, 48];
+    let empty: List<i64> = [];
+    for blk in blocks4 fold acc = empty {
+        for off in base16 fold inner = acc {
+            list_push(inner, blk + off)
+        }
+    }
+}
+
+fn digit_val(ch: string) -> i64 {
+    if ch == "0" { 0 }
+    else if ch == "1" { 1 }
+    else if ch == "2" { 2 }
+    else if ch == "3" { 3 }
+    else if ch == "4" { 4 }
+    else if ch == "5" { 5 }
+    else if ch == "6" { 6 }
+    else if ch == "7" { 7 }
+    else if ch == "8" { 8 }
+    else if ch == "9" { 9 }
+    else { -1 }
+}
+
+fn is_digit(ch: string) -> bool {
+    digit_val(ch) >= 0
+}
+
+fn is_latin_or_cyrillic_letter(ch: string) -> bool {
+    let low = str_to_lower_unicode(ch);
+    str_len(low) == 1
+        && (str_contains("abcdefghijklmnopqrstuvwxyz", low)
+            || str_contains("абвгдеёжзийклмнопрстуфхцчшщъыьэюя", low))
+}
+
+fn is_holder_char(ch: string) -> bool {
+    is_latin_or_cyrillic_letter(ch) || ch == " " || ch == "-" || ch == "'"
+}
+
+fn is_date_sep(ch: string) -> bool {
+    ch == "/" || ch == "-" || ch == "."
+}
+
+struct LuhnAcc {
+    sum: i64,
+    valid: bool,
+    nonzero: i64,
+}
+
+/// Standard Luhn mod-10 checksum for 13..=19 digit payment card numbers (rejects all-zero strings).
+export fn is_valid_luhn(digits: string) -> bool {
+    let n = str_len(digits);
+    if n < 13 || n > 19 {
+        false
+    } else {
+        let res = for idx in indices_32() fold acc = LuhnAcc { sum: 0, valid: true, nonzero: 0 } {
+            if idx < n && acc.valid {
+                let ch = option_or(str_char_at(digits, idx), "");
+                let d = digit_val(ch);
+                if d < 0 {
+                    LuhnAcc { sum: acc.sum, valid: false, nonzero: acc.nonzero }
+                } else {
+                    let from_right = (n - 1) - idx;
+                    let term = if from_right % 2 == 1 {
+                        let dbl = d * 2;
+                        if dbl > 9 { dbl - 9 } else { dbl }
+                    } else {
+                        d
+                    };
+                    let nz = if d > 0 { acc.nonzero + 1 } else { acc.nonzero };
+                    LuhnAcc { sum: acc.sum + term, valid: true, nonzero: nz }
+                }
+            } else {
+                acc
+            }
+        };
+        res.valid && res.nonzero > 0 && (res.sum % 10) == 0
+    }
+}
+
+fn format_card_digits(digits: string) -> string {
+    let n = str_len(digits);
+    if n == 15 {
+        // 4-6-5 grouping (e.g. Amex)
+        str_concat(
+            str_concat(str_slice(digits, 0, 4), " "),
+            str_concat(str_slice(digits, 4, 10), str_concat(" ", str_slice_from(digits, 10))),
+        )
+    } else {
+        // Standard 4-digit groups
+        for idx in indices_32() fold acc = "" {
+            if idx < n {
+                let ch = option_or(str_char_at(digits, idx), "");
+                let sep = if idx > 0 && (idx % 4) == 0 { " " } else { "" };
+                str_concat(str_concat(acc, sep), ch)
+            } else {
+                acc
+            }
+        }
+    }
+}
+
+struct PanLineScan {
+    digits: string,
+    non_pan_chars: i64,
+}
+
+fn extract_pan_digits_from_line(text: string) -> PanLineScan {
+    let trimmed = str_trim(text);
+    let n = str_len(trimmed);
+    for idx in indices_64() fold acc = PanLineScan { digits: "", non_pan_chars: 0 } {
+        if idx < n {
+            let ch = option_or(str_char_at(trimmed, idx), "");
+            if is_digit(ch) {
+                PanLineScan { digits: str_concat(acc.digits, ch), non_pan_chars: acc.non_pan_chars }
+            } else if ch == " " || ch == "-" || ch == "\t" {
+                acc
+            } else {
+                PanLineScan { digits: acc.digits, non_pan_chars: acc.non_pan_chars + 1 }
+            }
+        } else {
+            acc
+        }
+    }
+}
+
+struct CardNumPick {
+    found: Option<string>,
+    best_conf: i64,
+}
+
+fn extract_card_number(lines: List<OcrTextLine>) -> Option<string> {
+    // Pass 1: single-line PAN (horizontal cards)
+    let single = for line in lines fold acc = CardNumPick { found: Option::None, best_conf: 0 } {
+        if line.confidence >= 60 && line.confidence >= acc.best_conf {
+            let scan = extract_pan_digits_from_line(line.text);
+            let dn = str_len(scan.digits);
+            if scan.non_pan_chars <= 2 && dn >= 13 && dn <= 19 && is_valid_luhn(scan.digits) {
+                CardNumPick {
+                    found: Option::Some(format_card_digits(scan.digits)),
+                    best_conf: line.confidence,
+                }
+            } else {
+                acc
+            }
+        } else {
+            acc
+        }
+    };
+    match single.found {
+        Option::Some(v) => Option::Some(v),
+        Option::None => {
+            // Pass 2: 2-line split PAN (vertical / stacked-4-group cards)
+            let count = list_len(lines);
+            let paired = for idx in indices_32() fold acc = CardNumPick { found: Option::None, best_conf: 0 } {
+                if idx + 1 < count {
+                    let l1 = list_get(lines, idx);
+                    let l2 = list_get(lines, idx + 1);
+                    match l1 {
+                        Option::None => acc,
+                        Option::Some(a) => match l2 {
+                            Option::None => acc,
+                            Option::Some(b) => {
+                                let min_conf = if a.confidence < b.confidence { a.confidence } else { b.confidence };
+                                if min_conf >= 60 && min_conf >= acc.best_conf {
+                                    let s1 = extract_pan_digits_from_line(a.text);
+                                    let s2 = extract_pan_digits_from_line(b.text);
+                                    let d1 = str_len(s1.digits);
+                                    let d2 = str_len(s2.digits);
+                                    if s1.non_pan_chars == 0 && s2.non_pan_chars == 0 && d1 >= 4 && d2 >= 4 {
+                                        let combined = str_concat(s1.digits, s2.digits);
+                                        let cn = str_len(combined);
+                                        if cn >= 13 && cn <= 19 && is_valid_luhn(combined) {
+                                            CardNumPick {
+                                                found: Option::Some(format_card_digits(combined)),
+                                                best_conf: min_conf,
+                                            }
+                                        } else {
+                                            acc
+                                        }
+                                    } else {
+                                        acc
+                                    }
+                                } else {
+                                    acc
+                                }
+                            },
+                        },
+                    }
+                } else {
+                    acc
+                }
+            };
+            paired.found
+        },
+    }
+}
+
+fn char_at_str(s: string, idx: i64) -> string {
+    if idx < 0 {
+        ""
+    } else {
+        option_or(str_char_at(s, idx), "")
+    }
+}
+
+fn two_digit_str(n: i64) -> string {
+    if n < 10 {
+        str_concat("0", i64_to_string(n))
+    } else {
+        i64_to_string(n)
+    }
+}
+
+fn extract_last_expiration_in_line(text: string) -> Option<string> {
+    let trimmed = str_trim(text);
+    let n = str_len(trimmed);
+    let empty: Option<string> = Option::None;
+    for pos in indices_64() fold found = empty {
+        if pos >= 2 && pos + 2 < n {
+            let sep = char_at_str(trimmed, pos);
+            if is_date_sep(sep) {
+                let before_prev = char_at_str(trimmed, pos - 3);
+                let m1 = digit_val(char_at_str(trimmed, pos - 2));
+                let m2 = digit_val(char_at_str(trimmed, pos - 1));
+                let y1 = digit_val(char_at_str(trimmed, pos + 1));
+                let y2 = digit_val(char_at_str(trimmed, pos + 2));
+                if !is_digit(before_prev) && m1 >= 0 && m2 >= 0 && y1 >= 0 && y2 >= 0 {
+                    let month = (m1 * 10) + m2;
+                    if month >= 1 && month <= 12 {
+                        let y3 = digit_val(char_at_str(trimmed, pos + 3));
+                        let y4 = digit_val(char_at_str(trimmed, pos + 4));
+                        let after4 = char_at_str(trimmed, pos + 5);
+                        if y3 >= 0 && y4 >= 0 && !is_digit(after4) {
+                            let yr4 = (y1 * 1000) + (y2 * 100) + (y3 * 10) + y4;
+                            if yr4 >= 2020 && yr4 <= 2049 {
+                                let yr2 = (y3 * 10) + y4;
+                                Option::Some(str_concat(str_concat(two_digit_str(month), "/"), two_digit_str(yr2)))
+                            } else {
+                                found
+                            }
+                        } else if y3 < 0 {
+                            let yr2 = (y1 * 10) + y2;
+                            if yr2 >= 20 && yr2 <= 49 {
+                                Option::Some(str_concat(str_concat(two_digit_str(month), "/"), two_digit_str(yr2)))
+                            } else {
+                                found
+                            }
+                        } else {
+                            found
+                        }
+                    } else {
+                        found
+                    }
+                } else {
+                    found
+                }
+            } else {
+                found
+            }
+        } else {
+            found
+        }
+    }
+}
+
+struct ExpPick {
+    found: Option<string>,
+    score: i64,
+}
+
+fn line_has_expiry_hint(low: string) -> bool {
+    str_contains(low, "valid")
+        || str_contains(low, "thru")
+        || str_contains(low, "exp")
+        || str_contains(low, "good")
+        || str_contains(low, "годен")
+        || str_contains(low, "действ")
+        || str_contains(low, "срок")
+}
+
+fn line_is_member_since_only(low: string) -> bool {
+    (str_contains(low, "member since") || str_contains(low, "valid from"))
+        && !str_contains(low, "thru")
+        && !str_contains(low, "exp")
+        && !str_contains(low, "until")
+}
+
+fn extract_expiration(lines: List<OcrTextLine>) -> Option<string> {
+    let pick = for line in lines fold acc = ExpPick { found: Option::None, score: 0 } {
+        if line.confidence >= 60 {
+            let low = str_to_lower_unicode(line.text);
+            if line_is_member_since_only(low) {
+                acc
+            } else {
+                match extract_last_expiration_in_line(line.text) {
+                    Option::None => acc,
+                    Option::Some(exp) => {
+                        let bonus = if line_has_expiry_hint(low) { 50 } else { 0 };
+                        let sc = line.confidence + bonus;
+                        if sc >= acc.score {
+                            ExpPick { found: Option::Some(exp), score: sc }
+                        } else {
+                            acc
+                        }
+                    },
+                }
+            }
+        } else {
+            acc
+        }
+    };
+    pick.found
+}
+
+struct BankMatchAcc {
+    bank_id: Option<Uuid>,
+    bank_name: Option<string>,
+    match_len: i64,
+}
+
+/// A16: Strictly match ONLY active (non-archived) personal banks using EN/RU Unicode folding.
+fn match_active_bank(lines: List<OcrTextLine>, banks: List<vault_domain.IndexedBank>) -> BankMatchAcc {
+    let haystack = for line in lines fold acc = "" {
+        if line.confidence >= 55 {
+            str_concat(str_concat(acc, " "), str_to_lower_unicode(str_trim(line.text)))
+        } else {
+            acc
+        }
+    };
+    for b in banks fold best = BankMatchAcc { bank_id: Option::None, bank_name: Option::None, match_len: 0 } {
+        if b.payload.archived {
+            // A16: NEVER suggest archived banks!
+            best
+        } else {
+            let norm_name = str_to_lower_unicode(str_trim(b.payload.name));
+            let nlen = str_len(norm_name);
+            if nlen >= 3 && nlen > best.match_len && str_contains(haystack, norm_name) {
+                BankMatchAcc {
+                    bank_id: Option::Some(b.bank_id),
+                    bank_name: Option::Some(b.payload.name),
+                    match_len: nlen,
+                }
+            } else {
+                best
+            }
+        }
+    }
+}
+
+struct CollapseAcc {
+    out: string,
+    prev_space: bool,
+    valid_chars: bool,
+    letter_count: i64,
+    word_count: i64,
+    cur_word_len: i64,
+    min_word_len: i64,
+}
+
+fn inspect_holder_line(raw: string) -> CollapseAcc {
+    let trimmed = str_trim(raw);
+    let n = str_len(trimmed);
+    let init = CollapseAcc {
+        out: "",
+        prev_space: true,
+        valid_chars: n >= 5 && n <= 42,
+        letter_count: 0,
+        word_count: 0,
+        cur_word_len: 0,
+        min_word_len: 99,
+    };
+    let scanned = for idx in indices_64() fold acc = init {
+        if idx < n && acc.valid_chars {
+            let ch = option_or(str_char_at(trimmed, idx), "");
+            if !is_holder_char(ch) {
+                acc with { valid_chars: false }
+            } else if ch == " " {
+                if acc.prev_space {
+                    acc
+                } else {
+                    let mw = if acc.cur_word_len < acc.min_word_len { acc.cur_word_len } else { acc.min_word_len };
+                    CollapseAcc {
+                        out: str_concat(acc.out, " "),
+                        prev_space: true,
+                        valid_chars: true,
+                        letter_count: acc.letter_count,
+                        word_count: acc.word_count,
+                        cur_word_len: 0,
+                        min_word_len: mw,
+                    }
+                }
+            } else {
+                let is_let = is_latin_or_cyrillic_letter(ch);
+                let next_wc = if acc.prev_space { acc.word_count + 1 } else { acc.word_count };
+                let next_lc = if is_let { acc.letter_count + 1 } else { acc.letter_count };
+                CollapseAcc {
+                    out: str_concat(acc.out, ch),
+                    prev_space: false,
+                    valid_chars: true,
+                    letter_count: next_lc,
+                    word_count: next_wc,
+                    cur_word_len: acc.cur_word_len + 1,
+                    min_word_len: acc.min_word_len,
+                }
+            }
+        } else {
+            acc
+        }
+    };
+    let final_min = if scanned.cur_word_len > 0 && scanned.cur_word_len < scanned.min_word_len {
+        scanned.cur_word_len
+    } else {
+        scanned.min_word_len
+    };
+    scanned with { min_word_len: final_min }
+}
+
+fn contains_non_holder_keyword(low: string) -> bool {
+    let keywords = [
+        "visa",
+        "mastercard",
+        "maestro",
+        "american express",
+        "unionpay",
+        "debit",
+        "credit",
+        "platinum",
+        "gold",
+        "classic",
+        "world",
+        "signature",
+        "infinite",
+        "prepaid",
+        "business",
+        "corporate",
+        "valid",
+        "thru",
+        "good",
+        "expires",
+        "member",
+        "since",
+        "cardholder",
+        "authorized",
+        "security",
+        "cvv",
+        "cvc",
+        "cid",
+        "pin",
+        "code",
+        "bank",
+        "мир",
+        "годен",
+        "действ",
+        "срок",
+        "карта",
+        "дебетовая",
+        "кредитная",
+        "банк",
+        "сбер",
+        "тинькофф",
+        "т-банк",
+        "альфа",
+        "втб",
+        "газпром",
+        "райффайзен",
+        "открытие",
+        "совком",
+        "почта",
+        "подпись",
+    ];
+    for kw in keywords fold hit = false {
+        if hit { true } else { str_contains(low, kw) }
+    }
+}
+
+fn matches_any_personal_bank(low: string, banks: List<vault_domain.IndexedBank>) -> bool {
+    for b in banks fold hit = false {
+        if hit {
+            true
+        } else {
+            let bn = str_to_lower_unicode(str_trim(b.payload.name));
+            str_len(bn) >= 3 && (low == bn || str_contains(low, bn))
+        }
+    }
+}
+
+struct HolderPick {
+    found: Option<string>,
+    best_conf: i64,
+}
+
+fn extract_cardholder(lines: List<OcrTextLine>, banks: List<vault_domain.IndexedBank>) -> Option<string> {
+    let pick = for line in lines fold acc = HolderPick { found: Option::None, best_conf: 0 } {
+        if line.confidence >= 65 && line.confidence >= acc.best_conf {
+            let info = inspect_holder_line(line.text);
+            let low = str_to_lower_unicode(info.out);
+            let ok_words = info.word_count >= 2
+                && info.word_count <= 4
+                && info.letter_count >= 4
+                && (info.min_word_len >= 2 || info.word_count >= 3);
+            if info.valid_chars
+                && ok_words
+                && !contains_non_holder_keyword(low)
+                && !matches_any_personal_bank(low, banks)
+            {
+                HolderPick {
+                    found: Option::Some(info.out),
+                    best_conf: line.confidence,
+                }
+            } else {
+                acc
+            }
+        } else {
+            acc
+        }
+    };
+    pick.found
+}
+
+/// Parse raw local OCR output lines into safe, validated Latin/Cyrillic payment card suggestions.
+/// Leaves uncertain fields blank (Option::None). Strictly excludes CVV and PIN.
+/// Matches ONLY active (non-archived) personal banks (A16).
+export fn parse_card_ocr_suggestions(
+    raw: CardOcrRawInput,
+    banks: List<vault_domain.IndexedBank>,
+) -> CardOcrSuggestion {
+    let bank_match = match_active_bank(raw.lines, banks);
+    let card_num = extract_card_number(raw.lines);
+    let exp = extract_expiration(raw.lines);
+    let holder = extract_cardholder(raw.lines, banks);
+    CardOcrSuggestion {
+        bank_id: bank_match.bank_id,
+        bank_name_hint: bank_match.bank_name,
+        cardholder: holder,
+        card_number: card_num,
+        expiration: exp,
+    }
+}
+
+/// Merge two-side scan suggestions (e.g. front scan + back scan) without discarding already-found fields.
+export fn merge_card_ocr_suggestions(
+    prev: CardOcrSuggestion,
+    next: CardOcrSuggestion,
+) -> CardOcrSuggestion {
+    let merged_bank_id = match prev.bank_id {
+        Option::Some(id) => Option::Some(id),
+        Option::None => next.bank_id,
+    };
+    let merged_bank_hint = match prev.bank_name_hint {
+        Option::Some(name) => Option::Some(name),
+        Option::None => next.bank_name_hint,
+    };
+    let merged_holder = match prev.cardholder {
+        Option::Some(h) => Option::Some(h),
+        Option::None => next.cardholder,
+    };
+    let merged_num = match prev.card_number {
+        Option::Some(n) => Option::Some(n),
+        Option::None => next.card_number,
+    };
+    let merged_exp = match prev.expiration {
+        Option::Some(e) => Option::Some(e),
+        Option::None => next.expiration,
+    };
+    CardOcrSuggestion {
+        bank_id: merged_bank_id,
+        bank_name_hint: merged_bank_hint,
+        cardholder: merged_holder,
+        card_number: merged_num,
+        expiration: merged_exp,
+    }
+}

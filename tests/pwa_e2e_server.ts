@@ -147,7 +147,7 @@ async function main(): Promise<void> {
       JSON.stringify({
         ready: true,
         port: addr.port,
-        url: `http://127.0.0.1:${addr.port}`,
+        url: `http://localhost:${addr.port}`,
       }) + "\n",
     );
   });

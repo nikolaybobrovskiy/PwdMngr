@@ -11,8 +11,10 @@
     "test:slice1b": "node --test tests/slice1b_vault_drafts_timers.test.ts",
     "test:slice1c": "node --test tests/slice1c_backups_restore_i18n.test.ts",
     "test:slice1d": "node --test tests/slice1d_matrix_faults.test.ts",
-    "test:all": "node --test tests/ak0_core.test.ts tests/worker_d1_integration.test.ts tests/slice1a_auth_admin.test.ts tests/slice1b_vault_drafts_timers.test.ts tests/slice1c_backups_restore_i18n.test.ts tests/slice1d_matrix_faults.test.ts",
+    "test:gate2": "node --test tests/gate2_ocr_device_auth.test.ts",
+    "test:all": "node --test tests/ak0_core.test.ts tests/worker_d1_integration.test.ts tests/slice1a_auth_admin.test.ts tests/slice1b_vault_drafts_timers.test.ts tests/slice1c_backups_restore_i18n.test.ts tests/slice1d_matrix_faults.test.ts tests/gate2_ocr_device_auth.test.ts",
     "test:e2e:chrome": "python tests/pwa_e2e_chrome.py",
-    "bench:a23": "node tests/a23_capacity_bench.ts"
+    "bench:a23": "node tests/a23_capacity_bench.ts",
+    "bench:ocr": "node tests/gate2_ocr_bench.ts"
   }
 }

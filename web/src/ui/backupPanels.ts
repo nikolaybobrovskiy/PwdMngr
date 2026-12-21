@@ -38,9 +38,12 @@ export function renderBackupRestorePanel(opts: {
   readonly backupMeta: BackupReminderMeta;
   readonly hasPendingExportConfirm: boolean;
   readonly canRestoreOnline: boolean;
+  readonly canExportWithDeviceAuth?: boolean;
   readonly onCheckBackupPassword: (password: string, confirmPassword: string) => void;
   readonly onExportEncrypted: (masterPassword: string, filePassword: string, confirmFilePassword: string) => void;
   readonly onExportPlaintext: (masterPassword: string, plaintextWarningAccepted: boolean) => void;
+  readonly onExportEncryptedWithDeviceAuth?: (filePassword: string, confirmFilePassword: string) => void;
+  readonly onExportPlaintextWithDeviceAuth?: (plaintextWarningAccepted: boolean) => void;
   readonly onConfirmSaved: () => void;
   readonly onInspectBackup: (fileJson: string) => void;
   readonly onValidateBackup: (fileJson: string, filePassword?: string) => void;
@@ -135,7 +138,21 @@ export function renderBackupRestorePanel(opts: {
     plainFields.hidden = !isPlain;
   });
 
+  const exportBtnRow = el("div", { className: "row" });
   const exportBtn = el("button", { className: "primary", text: i18n.t("exportNowBtn") });
+  exportBtnRow.append(exportBtn);
+  if (opts.canExportWithDeviceAuth && (opts.onExportEncryptedWithDeviceAuth || opts.onExportPlaintextWithDeviceAuth)) {
+    const daExportBtn = el("button", { text: i18n.t("exportWithDeviceAuthBtn") });
+    daExportBtn.addEventListener("click", () => {
+      exportStatus.textContent = "";
+      if (modeSelect.value === "plaintext") {
+        opts.onExportPlaintextWithDeviceAuth?.(plainAck.checked);
+      } else {
+        opts.onExportEncryptedWithDeviceAuth?.(filePw1.value, filePw2.value);
+      }
+    });
+    exportBtnRow.append(daExportBtn);
+  }
   const exportStatus = el("p", { className: "banner-warn", text: "" });
 
   // Explicit "I saved the file" confirmation banner (§5 / B5)
@@ -163,7 +180,7 @@ export function renderBackupRestorePanel(opts: {
     masterPwInput,
     encFields,
     plainFields,
-    exportBtn,
+    exportBtnRow,
     exportStatus,
     confirmBox,
   );

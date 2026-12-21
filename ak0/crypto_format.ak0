@@ -143,6 +143,72 @@ export fn unwrap_vault_key(
     }
 }
 
+fn device_auth_aad(account_id: Uuid, device_auth_id: Uuid, password_version: i64) -> Bytes {
+    bytes_from_utf8(
+        str_concat(
+            str_concat(
+                str_concat("pwdmngr:v1:device-auth|", uuid_to_string(account_id)),
+                str_concat("|", uuid_to_string(device_auth_id)),
+            ),
+            str_concat("|", i64_to_string(password_version)),
+        ),
+    )
+}
+
+/// A14/A15: Derive a 32-byte device-auth wrapping key from WebAuthn PRF / OS-gated secret.
+export fn derive_device_auth_kek(
+    prf_output: Bytes,
+    account_id: Uuid,
+    device_auth_id: Uuid,
+) -> Result<Bytes, CryptoError> {
+    if bytes_len(prf_output) < 32 {
+        Result::Err(CryptoError::InvalidKeyLength)
+    } else {
+        let salt = bytes_from_utf8(
+            str_concat(uuid_to_string(account_id), str_concat("|", uuid_to_string(device_auth_id))),
+        );
+        hkdf_sha256(prf_output, salt, bytes_from_utf8("pwdmngr:v1:device-auth-kek"), 32)
+    }
+}
+
+/// A14/A15: Wrap the vault key under the OS-gated device-auth PRF key, bound to (account, device, pw_version).
+export fn wrap_vault_key_for_device_auth(
+    prf_output: Bytes,
+    account_id: Uuid,
+    device_auth_id: Uuid,
+    password_version: i64,
+    vault_key: Bytes,
+) -> Result<SealedBox, CryptoError> {
+    if bytes_len(vault_key) != 32 {
+        Result::Err(CryptoError::InvalidKeyLength)
+    } else {
+        let da_kek = derive_device_auth_kek(prf_output, account_id, device_auth_id)?;
+        let nonce = csprng_bytes(24)?;
+        let aad = device_auth_aad(account_id, device_auth_id, password_version);
+        let ct = aead_seal(da_kek, nonce, aad, vault_key)?;
+        Result::Ok(SealedBox { nonce: nonce, ciphertext: ct })
+    }
+}
+
+/// A14/A15: Unwrap the vault key locally offline using OS-gated PRF output; rejects stale pw_version or device_auth_id.
+export fn unwrap_vault_key_for_device_auth(
+    prf_output: Bytes,
+    account_id: Uuid,
+    device_auth_id: Uuid,
+    password_version: i64,
+    nonce: Bytes,
+    ciphertext: Bytes,
+) -> Result<Bytes, CryptoError> {
+    let da_kek = derive_device_auth_kek(prf_output, account_id, device_auth_id)?;
+    let aad = device_auth_aad(account_id, device_auth_id, password_version);
+    let key = aead_open(da_kek, nonce, aad, ciphertext)?;
+    if bytes_len(key) != 32 {
+        Result::Err(CryptoError::InvalidKeyLength)
+    } else {
+        Result::Ok(key)
+    }
+}
+
 fn entry_aad(account_id: Uuid, generation: i64, entry_id: Uuid, op_kind_tag: string) -> Bytes {
     bytes_from_utf8(
         str_concat(

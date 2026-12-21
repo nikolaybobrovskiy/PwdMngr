@@ -1,4 +1,5 @@
 import type {
+  card_ocr_CardOcrSuggestion,
   crypto_format_GeneratedPassword,
   crypto_format_PasswordGenOptions,
   vault_domain_BankChoice,
@@ -305,6 +306,7 @@ export interface EntryEditorHandle {
   readonly element: HTMLElement;
   maskAllSecrets(): void;
   applyGeneratedPassword(password: string): void;
+  showCardOcrSuggestion(suggestion: card_ocr_CardOcrSuggestion | null, note?: string): void;
   getCurrentDraft(): vault_domain_DraftPayload;
 }
 
@@ -319,6 +321,9 @@ export function renderEntryEditor(opts: {
   readonly onSaveAsNewDeleted: (draft: vault_domain_DraftPayload) => void;
   readonly onDiscardCancel: (draftId: string) => void;
   readonly onOpenPasswordGenerator: () => void;
+  readonly onScanCardPhoto?: (file: File, sideHint: "front" | "back") => void;
+  readonly onScanCardCamera?: (sideHint: "front" | "back") => void;
+  readonly onDiscardCardOcr?: () => void;
 }): EntryEditorHandle {
   let draft: vault_domain_DraftPayload = structuredClone(opts.initialDraft);
   const wrap = el("section", { className: "card" });
@@ -370,6 +375,12 @@ export function renderEntryEditor(opts: {
   const form = el("div", { className: "form-grid" });
   const secretInputs: HTMLInputElement[] = [];
   let activePasswordInput: HTMLInputElement | null = null;
+  let cardBankSelect: HTMLSelectElement | null = null;
+  let cardHolderInput: HTMLInputElement | null = null;
+  let cardNumberInput: HTMLInputElement | null = null;
+  let cardExpirationInput: HTMLInputElement | null = null;
+  let ocrBannerEl: HTMLElement | null = null;
+  let latestOcrSuggestion: card_ocr_CardOcrSuggestion | null = null;
 
   const emitChange = () => {
     draft = { ...draft, updatedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z") };
@@ -477,8 +488,64 @@ export function renderEntryEditor(opts: {
           entry: { ...draft.entry, card: { ...(draft.entry.card ?? c), ...patch } },
         };
       };
+
+      // Gate 2 Offline Bilingual Card OCR box (front/back photo or camera; CVV/PIN strictly manual!)
+      if (opts.onScanCardPhoto || opts.onScanCardCamera) {
+        const ocrBox = el("div", { className: "subcard" });
+        ocrBox.append(
+          el("strong", { text: "Offline card scan (Latin / Cyrillic)" }),
+          el("p", {
+            className: "muted",
+            text: "CVV and PIN are never scanned and must be entered manually. Images are discarded immediately.",
+          }),
+        );
+        const ocrRow = el("div", { className: "row" });
+        const sideSelect = document.createElement("select");
+        sideSelect.ariaLabel = "Card side";
+        for (const [val, label] of [
+          ["front", "Front side"],
+          ["back", "Back side"],
+        ] as const) {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = label;
+          sideSelect.append(opt);
+        }
+        ocrRow.append(sideSelect);
+
+        if (opts.onScanCardPhoto) {
+          const photoInput = document.createElement("input");
+          photoInput.type = "file";
+          photoInput.accept = "image/*";
+          photoInput.className = "card-ocr-file-input";
+          photoInput.addEventListener("change", () => {
+            const file = photoInput.files?.[0];
+            photoInput.value = "";
+            if (file) {
+              opts.onScanCardPhoto!(file, sideSelect.value as "front" | "back");
+            }
+          });
+          ocrRow.append(photoInput);
+        }
+        if (opts.onScanCardCamera) {
+          const camBtn = el("button", { text: "Scan with camera" });
+          camBtn.type = "button";
+          camBtn.addEventListener("click", () =>
+            opts.onScanCardCamera!(sideSelect.value as "front" | "back"),
+          );
+          ocrRow.append(camBtn);
+        }
+        ocrBox.append(ocrRow);
+
+        ocrBannerEl = el("div", { className: "ocr-suggestion-banner" });
+        ocrBannerEl.hidden = true;
+        ocrBox.append(ocrBannerEl);
+        form.append(ocrBox);
+      }
+
       form.append(el("label", { text: "Bank (A16)" }));
       const sel = document.createElement("select");
+      cardBankSelect = sel;
       const noneOpt = document.createElement("option");
       noneOpt.value = "";
       noneOpt.textContent = "— No bank —";
@@ -496,10 +563,13 @@ export function renderEntryEditor(opts: {
       });
       form.append(sel);
       addTextField("Cardholder", c.cardholder, (cardholder) => update({ cardholder }));
+      cardHolderInput = form.querySelectorAll<HTMLInputElement>("input")[form.querySelectorAll("input").length - 1] ?? null;
       addTextField("Card number", c.cardNumber, (cardNumber) => update({ cardNumber }), {
         sensitive: true,
       });
+      cardNumberInput = secretInputs[secretInputs.length - 1] ?? null;
       addTextField("Expiration (MM/YY)", c.expiration, (expiration) => update({ expiration }));
+      cardExpirationInput = form.querySelectorAll<HTMLInputElement>("input")[form.querySelectorAll("input").length - 1] ?? null;
       addTextField("CVV (manual)", c.cvv, (cvv) => update({ cvv }), { sensitive: true });
       addTextField("PIN (manual)", c.pin, (pin) => update({ pin }), { sensitive: true });
       addTextField("Notes", c.notes, (notes) => update({ notes }), { multiline: true });
@@ -612,12 +682,79 @@ export function renderEntryEditor(opts: {
   footer.append(cancelBtn);
   wrap.append(footer);
 
+  const renderOcrSuggestionBanner = (suggestion: card_ocr_CardOcrSuggestion | null, note?: string) => {
+    latestOcrSuggestion = suggestion;
+    if (!ocrBannerEl) return;
+    if (!suggestion) {
+      ocrBannerEl.replaceChildren();
+      ocrBannerEl.hidden = true;
+      return;
+    }
+    ocrBannerEl.hidden = false;
+    ocrBannerEl.replaceChildren();
+    const parts: string[] = [];
+    if (suggestion.bankNameHint) parts.push(`Bank: ${suggestion.bankNameHint}`);
+    if (suggestion.cardholder) parts.push(`Cardholder: ${suggestion.cardholder}`);
+    if (suggestion.cardNumber) parts.push(`Card: •••• ${suggestion.cardNumber.slice(-4)}`);
+    if (suggestion.expiration) parts.push(`Exp: ${suggestion.expiration}`);
+
+    ocrBannerEl.append(
+      el("p", {
+        className: "muted",
+        text:
+          parts.length > 0
+            ? `Unconfirmed OCR suggestions: ${parts.join(" · ")}${note ? ` (${note})` : ""}`
+            : "No high-confidence card fields recognized. Uncertain fields were left blank.",
+      }),
+    );
+
+    const actRow = el("div", { className: "row" });
+    if (parts.length > 0) {
+      const applyBtn = el("button", { className: "primary", text: "Apply suggestions" });
+      applyBtn.type = "button";
+      applyBtn.addEventListener("click", () => {
+        const s = latestOcrSuggestion;
+        if (!s) return;
+        // Apply ONLY recognized non-empty suggestions into editable fields WITHOUT saving!
+        // Never touches CVV or PIN.
+        if (s.bankId && cardBankSelect) {
+          cardBankSelect.value = s.bankId;
+          cardBankSelect.dispatchEvent(new Event("change"));
+        }
+        if (s.cardholder && cardHolderInput) {
+          cardHolderInput.value = s.cardholder;
+          cardHolderInput.dispatchEvent(new Event("input"));
+        }
+        if (s.cardNumber && cardNumberInput) {
+          cardNumberInput.value = s.cardNumber;
+          cardNumberInput.dispatchEvent(new Event("input"));
+        }
+        if (s.expiration && cardExpirationInput) {
+          cardExpirationInput.value = s.expiration;
+          cardExpirationInput.dispatchEvent(new Event("input"));
+        }
+        renderOcrSuggestionBanner(null);
+        opts.onDiscardCardOcr?.();
+      });
+      actRow.append(applyBtn);
+    }
+    const discardBtn = el("button", { text: "Discard suggestions" });
+    discardBtn.type = "button";
+    discardBtn.addEventListener("click", () => {
+      renderOcrSuggestionBanner(null);
+      opts.onDiscardCardOcr?.();
+    });
+    actRow.append(discardBtn);
+    ocrBannerEl.append(actRow);
+  };
+
   return {
     element: wrap,
     maskAllSecrets() {
       for (const inp of secretInputs) {
         inp.type = "password";
       }
+      renderOcrSuggestionBanner(null);
     },
     applyGeneratedPassword(password: string) {
       // Use fills editable password field WITHOUT saving the entry!
@@ -625,6 +762,9 @@ export function renderEntryEditor(opts: {
         activePasswordInput.value = password;
         activePasswordInput.dispatchEvent(new Event("input"));
       }
+    },
+    showCardOcrSuggestion(suggestion, note) {
+      renderOcrSuggestionBanner(suggestion, note);
     },
     getCurrentDraft() {
       return draft;
