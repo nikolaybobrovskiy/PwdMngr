@@ -1,0 +1,239 @@
+{
+  "source": "I:/Projects/PwdMngr/feature_concept_v2.md",
+  "sha256": "1f890177ef139ed186aca0991ae97ead601f9cfd2b80015627c9a6dc7163883c",
+  "expected": {
+    "D": "design_critic",
+    "Z": "zoom_out",
+    "I": "implementation_readiness",
+    "C": "codebase_details",
+    "U": "comprehension",
+    "S": "structural"
+  },
+  "reports": {
+    "D": {
+      "status": "completed",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "api_calls": "3",
+      "batch": "deleg_3bc038fb",
+      "path": "reviews/round2/D.md",
+      "sha256": "5c01f72c39b705238b12d37838f81dd4245408236430f8eb6d7ee6c4f433157c",
+      "seconds": "43.08"
+    },
+    "Z": {
+      "status": "completed",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "api_calls": "7",
+      "batch": "deleg_3bc038fb",
+      "path": "reviews/round2/Z.md",
+      "sha256": "d527e40031ea960b0e68b3146ac0ae95ebea6e25511d832a8dc84be38cd20326",
+      "seconds": "80.66"
+    },
+    "I": {
+      "status": "completed",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "api_calls": "3",
+      "batch": "deleg_3bc038fb",
+      "path": "reviews/round2/I.md",
+      "sha256": "1bea313728aed88f8300d2aebfc46232dc98edfc821a62d017e89106d926b1bd",
+      "seconds": "44.89"
+    },
+    "C": {
+      "status": "completed",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "api_calls": "4",
+      "batch": "deleg_a6d9391d",
+      "path": "reviews/round2/C.md",
+      "sha256": "a99702af75867162535a2fc4db7bf1ffa0d9fab2c98b6edc516167bbc4647aa8",
+      "seconds": "56.6"
+    },
+    "U": {
+      "status": "completed",
+      "model": "gpt-6-luna",
+      "reasoning_effort": "max",
+      "api_calls": "5",
+      "batch": "deleg_a6d9391d",
+      "path": "reviews/round2/U.md",
+      "sha256": "4036d80a06273cfaa80fbba62302c6921197fb481af0b306d6340c138dacd516",
+      "seconds": "205.93"
+    },
+    "S": {
+      "status": "completed",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "api_calls": "3",
+      "batch": "deleg_a6d9391d",
+      "path": "reviews/round2/S.md",
+      "sha256": "bd88a83b335263aa7b58403f9d6e5b5d7e47f8a1650e96aced41c928bf36c03c",
+      "seconds": "38.7"
+    }
+  },
+  "findings": {
+    "D1": "Blocker",
+    "D2": "Major",
+    "D3": "Major",
+    "D4": "Blocker",
+    "D5": "Major",
+    "D6": "Major",
+    "D7": "Major",
+    "D8": "Major",
+    "Z1": "Major",
+    "Z2": "Blocker",
+    "Z3": "Major",
+    "Z4": "Major",
+    "Z5": "Nit",
+    "Z6": "Major",
+    "Z7": "Major",
+    "I1": "Blocker",
+    "I2": "Major",
+    "I3": "Blocker",
+    "I4": "Major",
+    "I5": "Major",
+    "I6": "Major",
+    "I7": "Major",
+    "C1": "Blocker",
+    "C2": "Major",
+    "C3": "Major",
+    "C4": "Major",
+    "C5": "Major",
+    "C6": "Major",
+    "U1": "Major",
+    "U2": "Major",
+    "U3": "Major",
+    "U4": "Nit",
+    "U5": "Major",
+    "S1": "Blocker",
+    "S2": "Major",
+    "S3": "Major",
+    "S4": "Major",
+    "S5": "Major",
+    "S6": "Major",
+    "S7": "Major"
+  },
+  "groups": {
+    "B1": {
+      "severity": "Blocker",
+      "ids": [
+        "D2",
+        "Z2",
+        "I2",
+        "S1",
+        "U2"
+      ]
+    },
+    "B2": {
+      "severity": "Blocker",
+      "ids": [
+        "D1"
+      ]
+    },
+    "B3": {
+      "severity": "Blocker",
+      "ids": [
+        "C1",
+        "C4"
+      ]
+    },
+    "B4": {
+      "severity": "Blocker",
+      "ids": [
+        "D4",
+        "I1",
+        "I3",
+        "C3"
+      ]
+    },
+    "B5": {
+      "severity": "Major",
+      "ids": [
+        "D6",
+        "Z3",
+        "I7",
+        "C5",
+        "S4"
+      ]
+    },
+    "B6": {
+      "severity": "Major",
+      "ids": [
+        "I4",
+        "I5",
+        "S5"
+      ]
+    },
+    "B7": {
+      "severity": "Major",
+      "ids": [
+        "D5",
+        "Z6",
+        "I6",
+        "U1",
+        "S3"
+      ]
+    },
+    "B8": {
+      "severity": "Major",
+      "ids": [
+        "S2",
+        "U3"
+      ]
+    },
+    "B9": {
+      "severity": "Major",
+      "ids": [
+        "C2",
+        "C6",
+        "U5"
+      ]
+    },
+    "B10": {
+      "severity": "Major",
+      "ids": [
+        "D3",
+        "D8"
+      ]
+    },
+    "B11": {
+      "severity": "Major",
+      "ids": [
+        "D7",
+        "Z4",
+        "Z7",
+        "S6"
+      ]
+    },
+    "B12": {
+      "severity": "Major",
+      "ids": [
+        "S7"
+      ]
+    },
+    "B13": {
+      "severity": "Major",
+      "ids": [
+        "Z1"
+      ]
+    },
+    "B14": {
+      "severity": "Nit",
+      "ids": [
+        "Z5",
+        "U4"
+      ]
+    }
+  },
+  "raw_counts": {
+    "Blocker": 7,
+    "Major": 31,
+    "Nit": 2
+  },
+  "merged_counts": {
+    "Blocker": 4,
+    "Major": 9,
+    "Nit": 1
+  },
+  "baseline": "bb022eeb561a48ca33a13304cc5833d7d8f03bd1"
+}
