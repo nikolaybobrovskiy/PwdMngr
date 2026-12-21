@@ -31,6 +31,7 @@ export interface BackupPanelHandle {
     readonly code?: string;
   }): void;
   showRestoreResult(result: ValidatedRestoreResult): void;
+  setCanRestoreOnline(canRestoreOnline: boolean): void;
 }
 
 export function renderBackupRestorePanel(opts: {
@@ -202,6 +203,7 @@ export function renderBackupRestorePanel(opts: {
   decryptPwInput.hidden = true;
 
   const validateBtn = el("button", { text: i18n.t("validateOfflineBtn") });
+  validateBtn.hidden = true;
   const valStatus = el("p", { className: "muted", text: "" });
   const valError = el("p", { className: "banner-warn", text: "" });
 
@@ -209,6 +211,9 @@ export function renderBackupRestorePanel(opts: {
     valStatus.textContent = "";
     valError.textContent = "";
     validatedBackup = null;
+    loadedFileJson = "";
+    validateBtn.hidden = true;
+    decryptPwInput.hidden = true;
     restoreBox.hidden = true;
     a18Box.hidden = true;
     const f = fileInput.files?.[0];
@@ -238,12 +243,22 @@ export function renderBackupRestorePanel(opts: {
     placeholder: i18n.t("freshMasterPasswordLabel"),
   });
   const restoreBtn = el("button", { className: "danger", text: i18n.t("restoreOnlineBtn") });
-  restoreBtn.disabled = !opts.canRestoreOnline;
+  const restoreOfflineNote = el("p", {
+    className: "muted",
+    text: i18n.t("err_offline_restore_not_allowed"),
+  });
+  const applyCanRestoreOnline = (canRestore: boolean) => {
+    lossLabel.hidden = !canRestore;
+    restoreMasterPw.hidden = !canRestore;
+    restoreBtn.hidden = !canRestore;
+    restoreOfflineNote.hidden = canRestore;
+  };
+  applyCanRestoreOnline(opts.canRestoreOnline);
   restoreBtn.addEventListener("click", () => {
     if (!validatedBackup) return;
     opts.onRestoreOnline(validatedBackup, lossAck.checked, restoreMasterPw.value);
   });
-  restoreBox.append(lossLabel, restoreMasterPw, restoreBtn);
+  restoreBox.append(lossLabel, restoreMasterPw, restoreBtn, restoreOfflineNote);
 
   // A18 Revision-Changed reconfirmation block
   const a18Box = el("div", { className: "conflict-banner" });
@@ -315,11 +330,14 @@ export function renderBackupRestorePanel(opts: {
       if (header.kind === "Invalid") {
         valError.textContent = i18n.translateError(header.code);
         decryptPwInput.hidden = true;
+        validateBtn.hidden = true;
       } else if (header.kind === "Encrypted") {
         decryptPwInput.hidden = false;
+        validateBtn.hidden = false;
         valError.textContent = "";
       } else {
         decryptPwInput.hidden = true;
+        validateBtn.hidden = false;
         valError.textContent = "";
       }
     },
@@ -363,6 +381,9 @@ export function renderBackupRestorePanel(opts: {
       } else if (result.outcome === "Rejected") {
         valError.textContent = i18n.translateError(result.code);
       }
+    },
+    setCanRestoreOnline(canRestoreOnline) {
+      applyCanRestoreOnline(canRestoreOnline);
     },
   };
 }

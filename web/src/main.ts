@@ -74,9 +74,11 @@ let pendingDeviceAuthExportArgs:
   | { readonly mode: "plaintext"; readonly plaintextWarningAccepted: boolean }
   | null = null;
 let lockHandle: ExclusiveLockHandle | null = null;
-let isOnline = true;
+let workerInitialized = false;
+let initializingProfile = false;
+let isOnline = typeof navigator !== "undefined" ? navigator.onLine : true;
 let isUnlocked = false;
-let currentMode = "Locked";
+let currentMode = "SignedOut";
 let latestBanks: readonly vault_domain_IndexedBank[] = [];
 let latestDraftStatuses: readonly vault_domain_DraftStatusItem[] = [];
 let latestBackupMeta: BackupReminderMeta = { ...DEFAULT_BACKUP_META };
@@ -480,12 +482,14 @@ for (const evName of ["pointerdown", "keydown", "input"] as const) {
 window.addEventListener("online", () => {
   isOnline = true;
   offlineToggle.textContent = i18n.t("online");
-  send({ type: "set_online", online: true });
+  syncControlVisibility();
+  if (workerInitialized) send({ type: "set_online", online: true });
 });
 window.addEventListener("offline", () => {
   isOnline = false;
   offlineToggle.textContent = i18n.t("offline");
-  send({ type: "set_online", online: false });
+  syncControlVisibility();
+  if (workerInitialized) send({ type: "set_online", online: false });
 });
 
 searchInput.addEventListener("input", sendSearch);
@@ -573,7 +577,8 @@ lockBtn.addEventListener("click", () => {
 offlineToggle.addEventListener("click", () => {
   isOnline = !isOnline;
   offlineToggle.textContent = isOnline ? i18n.t("online") : i18n.t("offline");
-  send({ type: "set_online", online: isOnline });
+  syncControlVisibility();
+  if (workerInitialized) send({ type: "set_online", online: isOnline });
 });
 
 syncBtn.addEventListener("click", () => send({ type: "sync_now" }));
@@ -656,14 +661,48 @@ function openBackupPanel(): void {
   workspaceSlot.replaceChildren(activeBackupHandle.element);
 }
 
-function updateDeviceAuthButtons(): void {
+function syncControlVisibility(): void {
+  const hasAccount = workerInitialized && currentMode !== "SignedOut" && currentMode !== "Wiping";
+  const isWiping = workerInitialized && currentMode === "Wiping";
+  const canUnlock = hasAccount && currentMode === "Locked";
+  const canOnlineReSignIn = hasAccount && currentMode === "RequiresOnlineSignIn";
+  const canSync = hasAccount && isOnline && currentMode !== "RequiresOnlineSignIn";
+  const canEdit = isUnlocked && currentMode === "Unlocked";
+  const showDisconnected = !hasAccount && !isWiping && !initializingProfile;
+
+  apiInput.hidden = !showDisconnected;
+  passInput.hidden = !(showDisconnected || canUnlock || canOnlineReSignIn);
+
+  bootstrapBtn.hidden = !showDisconnected;
+  unlockBtn.hidden = !canUnlock;
   unlockDeviceAuthBtn.hidden = !(
-    !isUnlocked &&
-    currentMode === "Locked" &&
+    canUnlock &&
     deviceAuthEnrolled &&
     deviceAuthProbe.verified
   );
+  lockBtn.hidden = !isUnlocked;
+  offlineToggle.hidden = !hasAccount;
+  syncBtn.hidden = !canSync;
+  banksBtn.hidden = !isUnlocked;
+  backupBtn.hidden = !isUnlocked;
+  deviceAuthBtn.hidden = !(isUnlocked && (currentMode === "Unlocked" || deviceAuthEnrolled));
+  settingsBtn.hidden = !isUnlocked;
+  diagBtn.hidden = !isUnlocked;
+  signOutBtn.hidden = !hasAccount;
+
+  onlineAuthDetails.hidden = !(showDisconnected || canOnlineReSignIn);
+  authInviteInput.hidden = !showDisconnected;
+  registerInviteBtn.hidden = !showDisconnected;
+  if (canOnlineReSignIn) {
+    onlineAuthDetails.open = true;
+  }
+
+  newTypeSelect.hidden = !canEdit;
+  newEntryBtn.hidden = !canEdit;
+  activeBackupHandle?.setCanRestoreOnline(isOnline && currentMode === "Unlocked");
 }
+
+syncControlVisibility();
 
 function renderDeviceAuthPanel(): void {
   const card = el("section", { className: "card" });
@@ -891,49 +930,52 @@ function openEditor(
         bannerEl.textContent = i18n.t("ocrNoMatchNote");
       }
     },
-    onScanCardCamera: async (sideHint) => {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        bannerEl.textContent = i18n.t("ocrNoMatchNote");
-        return;
-      }
-      const startedEpoch = currentSessionEpoch;
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: "environment" },
-          audio: false,
-        });
-        cameraGuard.registerStream(stream);
-        const video = document.createElement("video");
-        video.srcObject = stream;
-        video.muted = true;
-        await video.play();
-        const { buffer } = await decodeImageSourceToTransientRgba(video);
-        video.pause();
-        video.srcObject = null;
-        cameraGuard.stopAll();
-        if (!cameraGuard.canAcceptSelectedPhoto(startedEpoch, currentSessionEpoch, isUnlocked)) {
-          buffer.rgba.fill(0);
-          bannerEl.textContent = i18n.t("err_ocr_photo_rejected_locked");
-          return;
-        }
-        const transferCopy = new Uint8ClampedArray(buffer.rgba.length);
-        transferCopy.set(buffer.rgba);
-        const transferBuf = transferCopy.buffer;
-        buffer.rgba.fill(0);
-        send(
-          {
-            type: "card_ocr_scan",
-            width: buffer.width,
-            height: buffer.height,
-            rgbaBuffer: transferBuf,
-            sideHint,
-          },
-          [transferBuf],
-        );
-      } catch {
-        cameraGuard.stopAll();
-      }
-    },
+    onScanCardCamera:
+      typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia)
+        ? async (sideHint) => {
+            if (!navigator.mediaDevices?.getUserMedia) {
+              bannerEl.textContent = i18n.t("ocrNoMatchNote");
+              return;
+            }
+            const startedEpoch = currentSessionEpoch;
+            try {
+              const stream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: "environment" },
+                audio: false,
+              });
+              cameraGuard.registerStream(stream);
+              const video = document.createElement("video");
+              video.srcObject = stream;
+              video.muted = true;
+              await video.play();
+              const { buffer } = await decodeImageSourceToTransientRgba(video);
+              video.pause();
+              video.srcObject = null;
+              cameraGuard.stopAll();
+              if (!cameraGuard.canAcceptSelectedPhoto(startedEpoch, currentSessionEpoch, isUnlocked)) {
+                buffer.rgba.fill(0);
+                bannerEl.textContent = i18n.t("err_ocr_photo_rejected_locked");
+                return;
+              }
+              const transferCopy = new Uint8ClampedArray(buffer.rgba.length);
+              transferCopy.set(buffer.rgba);
+              const transferBuf = transferCopy.buffer;
+              buffer.rgba.fill(0);
+              send(
+                {
+                  type: "card_ocr_scan",
+                  width: buffer.width,
+                  height: buffer.height,
+                  rgbaBuffer: transferBuf,
+                  sideHint,
+                },
+                [transferBuf],
+              );
+            } catch {
+              cameraGuard.stopAll();
+            }
+          }
+        : undefined,
     onDiscardCardOcr: () => {
       send({ type: "card_ocr_clear_suggestion" });
     },
@@ -944,6 +986,8 @@ function openEditor(
 worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   const msg = event.data;
   if (msg.type === "error") {
+    initializingProfile = false;
+    syncControlVisibility();
     bannerEl.textContent = i18n.translateError(msg.code);
     return;
   }
@@ -981,6 +1025,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     } else {
       privacyCurtain.hidden = msg.privacyHidden;
     }
+    syncControlVisibility();
     return;
   }
 
@@ -1251,15 +1296,17 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   }
 
   if (msg.type === "state") {
+    initializingProfile = false;
     isUnlocked = msg.unlocked;
     currentMode = msg.state.mode;
+    workerInitialized = msg.state.mode !== "SignedOut";
     currentSessionEpoch = msg.state.sessionEpoch;
     deviceAuthEnrolled = msg.deviceAuthEnrolled;
     latestLockPolicy = msg.lockPolicy;
     latestBackupMeta = msg.backupMeta;
     hasPendingExportConfirm = msg.hasPendingExportConfirm;
     vaultShell.hidden = !msg.unlocked;
-    updateDeviceAuthButtons();
+    syncControlVisibility();
     if (showingDeviceAuthPanel && msg.unlocked) {
       renderDeviceAuthPanel();
     }
@@ -1352,7 +1399,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
 // Probe Gate 2 verified WebAuthn PRF environment on startup (never enables automatically!)
 deviceAuthProvider.probeEnvironment().then((probe) => {
   deviceAuthProbe = probe;
-  updateDeviceAuthButtons();
+  syncControlVisibility();
   if (showingDeviceAuthPanel && isUnlocked) {
     renderDeviceAuthPanel();
   }
@@ -1361,6 +1408,8 @@ deviceAuthProvider.probeEnvironment().then((probe) => {
 // Auto-initialize Worker for an already signed-in single-account browser profile (cold reload / offline open!)
 const existingLocalProfile = profileGuard.getActiveProfile();
 if (existingLocalProfile) {
+  initializingProfile = true;
+  syncControlVisibility();
   apiInput.value = existingLocalProfile.apiBaseUrl;
   send({
     type: "init",

@@ -363,7 +363,7 @@ async def run_e2e(
             # Clear any leftover localStorage state before running test
             await cdp.eval_js("try { localStorage.clear(); } catch {}")
 
-            # 4b. Verify [hidden] elements are actually display:none before unlock
+            # 4b. Verify [hidden] elements and non-workable buttons are actually display:none before connect
             pre_unlock_hidden = await cdp.eval_js(
                 """(() => {
                     const shell = document.querySelector('.vault-shell');
@@ -371,16 +371,22 @@ async def run_e2e(
                     const leaked = hiddenNodes
                         .filter(el => getComputedStyle(el).display !== 'none')
                         .map(el => el.className || el.tagName);
+                    const connectCard = document.querySelectorAll('section.card')[1];
+                    const visibleConnectBtns = [...connectCard.querySelectorAll(':scope > .row > button')]
+                        .filter(b => getComputedStyle(b).display !== 'none')
+                        .map(b => b.textContent.trim());
                     return {
                         shellHidden: !!shell?.hidden,
                         shellDisplay: shell ? getComputedStyle(shell).display : null,
                         leaked,
+                        visibleConnectBtns,
                     };
                 })()"""
             )
             assert pre_unlock_hidden["shellHidden"] is True, pre_unlock_hidden
             assert pre_unlock_hidden["shellDisplay"] == "none", pre_unlock_hidden
             assert pre_unlock_hidden["leaked"] == [], pre_unlock_hidden
+            assert pre_unlock_hidden["visibleConnectBtns"] == ["Bootstrap Synthetic Account"], pre_unlock_hidden
 
             # 5. Pre-unlock offline EN/RU i18n & Light/Dark theme switching
             i18n_theme = await cdp.eval_js(
@@ -453,6 +459,15 @@ async def run_e2e(
                 "(() => { const t = document.querySelector('p.muted')?.textContent || ''; return t.includes('Mode: Locked') ? t : ''; })()",
             )
             report["bootstrapStatus"] = boot_status
+            locked_btns = await cdp.eval_js(
+                """(() => {
+                    const connectCard = document.querySelectorAll('section.card')[1];
+                    return [...connectCard.querySelectorAll(':scope > .row > button')]
+                        .filter(b => getComputedStyle(b).display !== 'none')
+                        .map(b => b.textContent.trim());
+                })()"""
+            )
+            assert locked_btns == ["Unlock", "Online", "Sync now", "Sign out"], locked_btns
             created_account_id = await cdp.eval_js(
                 "(() => { try { return JSON.parse(localStorage.getItem('pwdmngr:v1:active-profile') || '{}').accountId || null; } catch { return null; } })()"
             )
@@ -476,18 +491,33 @@ async def run_e2e(
             )
             report["unlockStatus"] = unlock_status
 
-            # 8b. Verify conditional empty banners/cards inside .vault-shell stay hidden
+            # 8b. Verify conditional empty banners/cards inside .vault-shell and non-workable buttons stay hidden
             post_unlock_hidden = await cdp.eval_js(
                 """(() => {
                     const hiddenNodes = [...document.querySelectorAll('.vault-shell [hidden]')];
                     const leaked = hiddenNodes
                         .filter(el => getComputedStyle(el).display !== 'none')
                         .map(el => el.className || el.tagName);
-                    return { hiddenCount: hiddenNodes.length, leaked };
+                    const connectCard = document.querySelectorAll('section.card')[1];
+                    const visibleConnectBtns = [...connectCard.querySelectorAll(':scope > .row > button')]
+                        .filter(b => getComputedStyle(b).display !== 'none')
+                        .map(b => b.textContent.trim());
+                    return { hiddenCount: hiddenNodes.length, leaked, visibleConnectBtns };
                 })()"""
             )
             assert post_unlock_hidden["hiddenCount"] >= 4, post_unlock_hidden
             assert post_unlock_hidden["leaked"] == [], post_unlock_hidden
+            assert post_unlock_hidden["visibleConnectBtns"] == [
+                "Lock",
+                "Online",
+                "Sync now",
+                "Banks",
+                "Backup & Restore",
+                "Device auth",
+                "Timers",
+                "Diagnostics",
+                "Sign out",
+            ], post_unlock_hidden
 
             # 9. Create WebsiteLogin entry with Cyrillic title + Offline CSPRNG Password Generator <dialog>
             await cdp.eval_js(

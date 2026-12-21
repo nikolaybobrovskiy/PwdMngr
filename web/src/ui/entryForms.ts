@@ -890,6 +890,7 @@ export function createPasswordGeneratorDialog(opts: {
       currentCandidate = "";
       candidateEl.textContent = "";
       errEl.textContent = "";
+      useBtn.hidden = true;
       if (!dialog.open) dialog.showModal();
       triggerGen();
     },
@@ -898,6 +899,7 @@ export function createPasswordGeneratorDialog(opts: {
       candidateEl.textContent = "";
       errEl.textContent = "";
       ratingEl.textContent = "";
+      useBtn.hidden = true;
       for (const s of segments) s.dataset.active = "false";
       opts.onClearPreview();
       if (dialog.open) dialog.close();
@@ -909,11 +911,11 @@ export function createPasswordGeneratorDialog(opts: {
         errEl.textContent = `Invalid generator settings: ${res.code ?? "error"}`;
         ratingEl.textContent = "";
         for (const s of segments) s.dataset.active = "false";
-        useBtn.disabled = true;
+        useBtn.hidden = true;
         return;
       }
       errEl.textContent = "";
-      useBtn.disabled = false;
+      useBtn.hidden = false;
       currentCandidate = res.generated.password;
       candidateEl.textContent = res.generated.password;
       ratingEl.textContent = `${res.generated.strengthRating.replace("_", " ")} (${res.generated.entropyBits} bits)`;
