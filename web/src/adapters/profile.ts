@@ -11,6 +11,7 @@ export interface ActiveLocalProfile {
   readonly username: string;
   readonly deviceAuthId: string;
   readonly apiBaseUrl: string;
+  readonly bearerToken?: string;
 }
 
 export interface KeyValueStorageLike {
@@ -59,6 +60,7 @@ export class SingleAccountProfileGuard {
           username: parsed.username,
           deviceAuthId: parsed.deviceAuthId,
           apiBaseUrl: parsed.apiBaseUrl,
+          ...(typeof parsed.bearerToken === "string" ? { bearerToken: parsed.bearerToken } : {}),
         };
       }
       return null;

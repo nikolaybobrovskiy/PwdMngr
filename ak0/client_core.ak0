@@ -56,7 +56,13 @@ export enum ClientEvent {
     DeleteEntryRequested(entry_id: Uuid, now_utc: Instant),
     IdbCommitFinished(op_id: i64, epoch: i64, ok: bool, outbox_count: i64, outbox_max_seq: i64),
     SyncTriggered(online: bool),
-    StatusCheckResult(op_id: i64, epoch: i64, snapshot: Option<protocol.StatusSnapshot>, network_error: bool),
+    StatusCheckResult(
+        op_id: i64,
+        epoch: i64,
+        snapshot: Option<protocol.StatusSnapshot>,
+        network_error: bool,
+        device_auth_id: Option<Uuid>,
+    ),
     PushBatchResult(
         op_id: i64,
         epoch: i64,
@@ -591,7 +597,7 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
             }
         },
 
-        ClientEvent::StatusCheckResult(op_id, epoch, snapshot, network_error) => {
+        ClientEvent::StatusCheckResult(op_id, epoch, snapshot, network_error, for_device_auth_id) => {
             if network_error {
                 let cleared = if st.active_sync_op_id == Option::Some(op_id) {
                     st with { active_sync_op_id: Option::None }
@@ -603,22 +609,35 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
                 match snapshot {
                     Option::None => StepOutput { next_state: st with { active_sync_op_id: Option::None }, effects: [] },
                     Option::Some(snap) => {
-                        // Authoritative notices (wipe/disable/pw-change/replacement) apply EVEN IF epoch changed (A10)!
-                        let action = protocol.classify_status_notice(
-                            st.generation,
-                            st.password_version,
-                            st.client_sync_version,
-                            snap,
-                        );
-                        match action {
-                            protocol.NoticeAction::Preserve => {
-                                if epoch != st.session_epoch {
-                                    StepOutput { next_state: st, effects: [] }
-                                } else {
-                                    handle_status_snapshot(st, snap)
-                                }
+                        // A21: A delayed DeviceRevoked notice for a PRIOR device_auth_id must NEVER wipe
+                        // a freshly signed-in installation (AccountDeleted still applies to the account!).
+                        let stale_device_revocation = match snap.status {
+                            protocol.AccountStatus::DeviceRevoked => match for_device_auth_id {
+                                Option::Some(did) => did != st.device_auth_id,
+                                Option::None => false,
                             },
-                            _ => handle_status_snapshot(st, snap),
+                            _ => false,
+                        };
+                        if stale_device_revocation {
+                            StepOutput { next_state: st, effects: [] }
+                        } else {
+                            // Authoritative notices (wipe/disable/pw-change/replacement) apply EVEN IF epoch changed (A10)!
+                            let action = protocol.classify_status_notice(
+                                st.generation,
+                                st.password_version,
+                                st.client_sync_version,
+                                snap,
+                            );
+                            match action {
+                                protocol.NoticeAction::Preserve => {
+                                    if epoch != st.session_epoch {
+                                        StepOutput { next_state: st, effects: [] }
+                                    } else {
+                                        handle_status_snapshot(st, snap)
+                                    }
+                                },
+                                _ => handle_status_snapshot(st, snap),
+                            }
                         }
                     },
                 }

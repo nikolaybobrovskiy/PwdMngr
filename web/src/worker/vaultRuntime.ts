@@ -176,6 +176,7 @@ export class VaultRuntime {
   private lastSyncAt: string | null = null;
   private lastErrorCode: string | null = null;
   private serviceWasmSha256: string | null = null;
+  private pendingWipeIncomplete = false;
 
   constructor(config: VaultRuntimeConfig) {
     this.core = config.core;
@@ -1706,6 +1707,24 @@ export class VaultRuntime {
     }
   }
 
+  /** A20/A21: Retry an interrupted local wipe until storage is completely removed. */
+  isWipeIncomplete(): boolean {
+    return this.pendingWipeIncomplete;
+  }
+
+  async retryPendingWipe(): Promise<boolean> {
+    if (!this.pendingWipeIncomplete) return true;
+    try {
+      await this.store.wipeAccount();
+      this.pendingWipeIncomplete = false;
+      this.lastErrorCode = null;
+      return true;
+    } catch {
+      this.lastErrorCode = "WIPE_INTERRUPTED";
+      return false;
+    }
+  }
+
   /** B3 / R11 / R5: Local-only technical diagnostics snapshot — strictly ZERO secrets or IDs. */
   async getDiagnosticsSnapshot(): Promise<DiagnosticsSnapshot> {
     const { outboxCount, draftCount } = await this.store.countLocalWork();
@@ -1890,8 +1909,29 @@ export class VaultRuntime {
 
       case "CommitPullPage":
         this.enqueueStorage(async () => {
-          await this.store.commitPullPage(eff.rows, eff.nextSeq);
-          if (this.vaultKeyB64) await this.hydrateUnlockedCache();
+          try {
+            await this.store.commitPullPage(eff.rows, eff.nextSeq);
+            if (this.vaultKeyB64) await this.hydrateUnlockedCache();
+          } catch {
+            // A7: Atomic pull page failed (e.g., storage full / crash) — cancel chained pull and roll back cursor
+            this.lastErrorCode = "PULL_COMMIT_FAILED";
+            if (this.state.activeSyncOpId !== null && this.state.activeSyncOpId !== undefined) {
+              const cancel = this.activeOps.get(this.state.activeSyncOpId);
+              if (cancel) {
+                this.activeOps.delete(this.state.activeSyncOpId);
+                cancel();
+              }
+            }
+            const persisted = await this.store.getMeta().catch(() => null);
+            this.state = {
+              ...this.state,
+              lastSeq: persisted ? persisted.lastSeq : this.state.lastSeq,
+              activeSyncOpId: null,
+            };
+            this.notifications.push("local_storage_error");
+            this.onNotify?.("local_storage_error");
+            this.onStateChange?.(this.state);
+          }
         });
         return;
 
@@ -1906,8 +1946,16 @@ export class VaultRuntime {
         this.clearInMemorySecrets();
         this.pendingSignature = null;
         this.deviceAuthEnrolled = false;
+        this.pendingWipeIncomplete = true;
         this.enqueueStorage(async () => {
-          await this.store.wipeAccount();
+          try {
+            await this.store.wipeAccount();
+            this.pendingWipeIncomplete = false;
+          } catch {
+            // A20/A21: Keep Wiping mode (unlock permanently blocked) until cleanup retry succeeds!
+            this.lastErrorCode = "WIPE_INTERRUPTED";
+            await this.store.persistPendingOp(null, "Wiping").catch(() => undefined);
+          }
         });
         return;
 
@@ -1924,6 +1972,7 @@ export class VaultRuntime {
 
       case "FetchStatus": {
         const ac = new AbortController();
+        const reqDeviceAuthId = this.state.deviceAuthId;
         this.activeOps.set(eff.opId, () => ac.abort());
         this.track(
           (async () => {
@@ -1945,6 +1994,7 @@ export class VaultRuntime {
                   epoch: eff.epoch,
                   snapshot: null,
                   networkError: true,
+                  deviceAuthId: reqDeviceAuthId,
                 });
                 return;
               }
@@ -1957,6 +2007,7 @@ export class VaultRuntime {
                 epoch: eff.epoch,
                 snapshot: res.data,
                 networkError: false,
+                deviceAuthId: reqDeviceAuthId,
               });
             } catch {
               this.activeOps.delete(eff.opId);
@@ -1968,6 +2019,7 @@ export class VaultRuntime {
                 epoch: eff.epoch,
                 snapshot: null,
                 networkError: true,
+                deviceAuthId: reqDeviceAuthId,
               });
             }
           })(),
@@ -2007,6 +2059,8 @@ export class VaultRuntime {
               );
               this.activeOps.delete(eff.opId);
               if (!res.ok || !res.data) {
+                this.consecutiveSyncErrors += 1;
+                this.lastErrorCode = `PUSH_${res.status}`;
                 this.dispatch({
                   kind: "PushBatchResult",
                   opId: eff.opId,
@@ -2017,6 +2071,9 @@ export class VaultRuntime {
                 });
                 return;
               }
+              this.consecutiveSyncErrors = 0;
+              this.lastSyncAt = this.isoNow();
+              this.lastErrorCode = null;
               this.dispatch({
                 kind: "PushBatchResult",
                 opId: eff.opId,

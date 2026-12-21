@@ -132,7 +132,11 @@ header.append(headerTop, statusLine, bannerEl);
 
 // Connection / Lock bar
 const connectCard = el("section", { className: "card" });
-const apiInput = el("input", { value: "http://127.0.0.1:8787", placeholder: "Worker API URL" });
+const defaultApiUrl =
+  typeof window !== "undefined" && window.location.origin.startsWith("http") && window.location.port !== "5173"
+    ? window.location.origin
+    : "http://127.0.0.1:8787";
+const apiInput = el("input", { value: defaultApiUrl, placeholder: "Worker API URL" });
 const passInput = el("input", {
   type: "password",
   value: "SyntheticЁMaster#2026!",
@@ -403,6 +407,7 @@ bootstrapBtn.addEventListener("click", async () => {
     username: "synthetic-demo",
     deviceAuthId: data.deviceAuthId,
     apiBaseUrl,
+    bearerToken: data.token,
   });
   if (!admit.ok) {
     bannerEl.textContent = i18n.t("singleAccountBlocked");
@@ -811,6 +816,11 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       privacyCurtain.hidden = true;
       clearWorkspace();
     }
+    if (msg.state.mode === "SignedOut") {
+      profileGuard.clearProfile();
+      lockHandle?.release();
+      lockHandle = null;
+    }
 
     // A17 RestoreReadOnly non-blocking notice
     a17Banner.hidden = msg.state.mode !== "RestoreReadOnly";
@@ -887,3 +897,18 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     }
   }
 };
+
+// Auto-initialize Worker for an already signed-in single-account browser profile (cold reload / offline open!)
+const existingLocalProfile = profileGuard.getActiveProfile();
+if (existingLocalProfile) {
+  apiInput.value = existingLocalProfile.apiBaseUrl;
+  send({
+    type: "init",
+    apiBaseUrl: existingLocalProfile.apiBaseUrl,
+    accountId: existingLocalProfile.accountId,
+    deviceAuthId: existingLocalProfile.deviceAuthId,
+    bearerToken: existingLocalProfile.bearerToken ?? "",
+    clientWasmUrl,
+    kdfWasmUrl,
+  });
+}

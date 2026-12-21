@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+"""
+Real headless Chrome PWA E2E verification for PwdMngr (Gate 1 — Slice 1D).
+
+Strictly enforces the dedicated Chrome profile policy:
+- Uses ONLY user-data-dir I:\\temp\\ChromeHermes
+- Checks BOTH lockfile AND Win32_Process before launching
+- Launches directly to chrome://version with --allow-chrome-scheme-url
+- Verifies #profile_path parent directory matches I:\\temp\\ChromeHermes BEFORE navigating to the PWA
+- Best-effort CDP Browser.close + unconditional process/lockfile/port release verification
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import websockets
+
+CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+PROFILE_ROOT = r"I:\temp\ChromeHermes"
+PROFILE_ROOT_ARG = "I:/temp/ChromeHermes"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def is_port_open(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def check_profile_in_use(filter_port: int | None = None) -> tuple[bool, list[str]]:
+    lockfile = Path(PROFILE_ROOT) / "lockfile"
+    lock_exists = lockfile.exists()
+
+    ps_filter = "$_.CommandLine -like '*ChromeHermes*'"
+    if filter_port is not None:
+        ps_filter += f" -and $_.CommandLine -like '*--remote-debugging-port={filter_port}*'"
+
+    ps_cmd = (
+        "Get-CimInstance Win32_Process -Filter \"name='chrome.exe'\" | "
+        f"Where-Object {{ {ps_filter} }} | "
+        "Select-Object -ExpandProperty ProcessId"
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps_cmd],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    pids = [line.strip() for line in proc.stdout.splitlines() if line.strip().isdigit()]
+    return lock_exists, pids
+
+
+def fetch_json(url: str, timeout: float = 5.0) -> Any:
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def post_json(url: str, payload: dict[str, Any], timeout: float = 5.0) -> Any:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+class CdpSession:
+    def __init__(self, ws: websockets.ClientConnection):
+        self.ws = ws
+        self._next_id = 0
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._next_id += 1
+        req_id = self._next_id
+        payload: dict[str, Any] = {"id": req_id, "method": method}
+        if params:
+            payload["params"] = params
+        await self.ws.send(json.dumps(payload))
+        while True:
+            raw = await self.ws.recv()
+            msg = json.loads(raw)
+            if msg.get("id") == req_id:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP error on {method}: {msg['error']}")
+                return msg.get("result", {})
+
+    async def eval_js(self, expr: str, await_promise: bool = True) -> Any:
+        res = await self.send(
+            "Runtime.evaluate",
+            {
+                "expression": expr,
+                "returnByValue": True,
+                "awaitPromise": await_promise,
+            },
+        )
+        if "exceptionDetails" in res:
+            raise RuntimeError(f"JS exception: {json.dumps(res['exceptionDetails'])}")
+        return res.get("result", {}).get("value")
+
+
+async def wait_until(
+    cdp: CdpSession,
+    description: str,
+    expr: str,
+    timeout_sec: float = 15.0,
+    interval_sec: float = 0.15,
+) -> Any:
+    deadline = time.monotonic() + timeout_sec
+    last_val = None
+    while time.monotonic() < deadline:
+        last_val = await cdp.eval_js(expr)
+        if last_val:
+            return last_val
+        await asyncio.sleep(interval_sec)
+    raise AssertionError(f"Timed out waiting for: {description} (last={last_val!r})")
+
+
+async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
+    if not Path(CHROME_EXE).exists():
+        raise RuntimeError(f"Chrome executable not found at {CHROME_EXE}")
+
+    # 1. Pre-launch Chrome profile lock & process check
+    lock_exists, existing_pids = check_profile_in_use()
+    if lock_exists or existing_pids:
+        raise RuntimeError(
+            f"BLOCKED: Dedicated profile {PROFILE_ROOT} is currently in use "
+            f"(lockfile={lock_exists}, pids={existing_pids}). Close ChromeHermes windows first."
+        )
+
+    # 2. Start single-origin local E2E server (web/dist + live Worker/D1)
+    server_proc = subprocess.Popen(
+        ["node", str(REPO_ROOT / "tests" / "pwa_e2e_server.ts")],
+        cwd=str(REPO_ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert server_proc.stdout is not None
+    ready_line = server_proc.stdout.readline().strip()
+    if not ready_line:
+        stderr_out = server_proc.stderr.read() if server_proc.stderr else ""
+        raise RuntimeError(f"E2E server failed to start: {stderr_out}")
+    ready_info = json.loads(ready_line)
+    app_url: str = ready_info["url"]
+
+    cdp_port = find_free_port()
+    chrome_args = [
+        CHROME_EXE,
+        "--headless=new",
+        f"--user-data-dir={PROFILE_ROOT_ARG}",
+        f"--remote-debugging-port={cdp_port}",
+        "--no-first-run",
+        "--disable-gpu",
+        "--window-size=1280,900",
+        "--allow-chrome-scheme-url",
+    ]
+    if disable_extensions:
+        chrome_args.append("--disable-extensions")
+    chrome_args.append("chrome://version")
+
+    chrome_proc = subprocess.Popen(
+        chrome_args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    test_err: BaseException | None = None
+    cleanup_errors: list[str] = []
+    report: dict[str, Any] = {}
+    browser_ws_url: str | None = None
+
+    try:
+        # Wait for CDP HTTP endpoint to expose chrome://version page target
+        version_target: dict[str, Any] | None = None
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            try:
+                ver_info = fetch_json(f"http://127.0.0.1:{cdp_port}/json/version", timeout=1.0)
+                browser_ws_url = ver_info.get("webSocketDebuggerUrl")
+                targets = fetch_json(f"http://127.0.0.1:{cdp_port}/json/list", timeout=1.0)
+                for t in targets:
+                    if t.get("type") == "page" and str(t.get("url", "")).startswith("chrome://version"):
+                        version_target = t
+                        break
+                if version_target:
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.2)
+
+        if not version_target or not version_target.get("webSocketDebuggerUrl"):
+            raise RuntimeError("Could not locate chrome://version CDP page target")
+
+        # 3. Verify effective profile path BEFORE navigating to any task page!
+        async with websockets.connect(version_target["webSocketDebuggerUrl"], max_size=8_000_000) as ws:
+            cdp = CdpSession(ws)
+            await cdp.send("Page.enable")
+            await cdp.send("Runtime.enable")
+
+            profile_path = await wait_until(
+                cdp,
+                "#profile_path on chrome://version",
+                "(() => { const el = document.querySelector('#profile_path'); return el ? el.textContent.trim() : ''; })()",
+            )
+            parent_dir = os.path.normcase(os.path.normpath(os.path.dirname(profile_path)))
+            expected_root = os.path.normcase(os.path.normpath(PROFILE_ROOT))
+            if parent_dir != expected_root:
+                raise AssertionError(
+                    f"Effective profile parent {parent_dir!r} != allowed root {expected_root!r} (profile_path={profile_path!r})"
+                )
+            report["verifiedProfilePath"] = profile_path
+
+            # 4. Navigate to the local single-origin PWA
+            await cdp.send("Page.navigate", {"url": app_url})
+            await wait_until(
+                cdp,
+                "PWA root loaded on target origin",
+                f"""(() => {{
+                    try {{
+                        return window.location.origin === {json.dumps(app_url)}
+                            && document.readyState === 'complete'
+                            && !!document.querySelector('#app h1');
+                    }} catch {{ return false; }}
+                }})()""",
+            )
+
+            # Clear any leftover localStorage state on this ephemeral origin just in case
+            await cdp.eval_js("try { localStorage.clear(); } catch {}")
+
+            # 5. Pre-unlock offline EN/RU i18n & Light/Dark theme switching
+            i18n_theme = await cdp.eval_js(
+                """(() => {
+                    const selects = [...document.querySelectorAll('section.card select')];
+                    const langSel = selects[0];
+                    const themeSel = selects[1];
+                    langSel.value = 'ru';
+                    langSel.dispatchEvent(new Event('change'));
+                    const ruLang = document.documentElement.lang;
+                    const ruTitle = document.querySelector('h1').textContent;
+
+                    themeSel.value = 'dark';
+                    themeSel.dispatchEvent(new Event('change'));
+                    const darkTheme = document.documentElement.dataset.theme;
+
+                    langSel.value = 'en';
+                    langSel.dispatchEvent(new Event('change'));
+                    themeSel.value = 'light';
+                    themeSel.dispatchEvent(new Event('change'));
+                    return {
+                        ruLang,
+                        ruTitle,
+                        darkTheme,
+                        enLang: document.documentElement.lang,
+                        lightTheme: document.documentElement.dataset.theme,
+                    };
+                })()"""
+            )
+            assert i18n_theme["ruLang"] == "ru", i18n_theme
+            assert i18n_theme["enLang"] == "en", i18n_theme
+            assert i18n_theme["darkTheme"] == "dark", i18n_theme
+            assert i18n_theme["lightTheme"] == "light", i18n_theme
+            report["i18nAndTheme"] = i18n_theme
+
+            # 6. Service Worker registration check
+            sw_scope = await wait_until(
+                cdp,
+                "Service Worker /sw.js registered",
+                """(async () => {
+                    if (!('serviceWorker' in navigator)) return null;
+                    const reg = await navigator.serviceWorker.getRegistration();
+                    return reg ? (reg.active?.scriptURL || reg.installing?.scriptURL || reg.waiting?.scriptURL || reg.scope) : null;
+                })()""",
+                timeout_sec=10.0,
+            )
+            assert "/sw.js" in sw_scope or app_url in sw_scope, f"Unexpected SW: {sw_scope}"
+            report["serviceWorker"] = sw_scope
+
+            # 7. Bootstrap synthetic account & verify Worker + ClientCore.wasm initialize to Mode: Locked
+            await cdp.eval_js(
+                f"""(() => {{
+                    const inputs = [...document.querySelectorAll('section.card input')];
+                    inputs[0].value = {json.dumps(app_url)};
+                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Bootstrap Synthetic Account');
+                    btn.click();
+                }})()"""
+            )
+            boot_status = await wait_until(
+                cdp,
+                "Mode: Locked after Bootstrap",
+                "(() => { const t = document.querySelector('p.muted')?.textContent || ''; return t.includes('Mode: Locked') ? t : ''; })()",
+            )
+            report["bootstrapStatus"] = boot_status
+
+            # 8. Unlock via real Web Worker + disposable ak0_wasm_kdf.wasm + navigator.locks + IndexedDB
+            await cdp.eval_js(
+                """(() => {
+                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unlock');
+                    btn.click();
+                })()"""
+            )
+            unlock_status = await wait_until(
+                cdp,
+                "Mode: Unlocked with Argon2id timing",
+                """(() => {
+                    const t = document.querySelector('p.muted')?.textContent || '';
+                    const shell = document.querySelector('.vault-shell');
+                    return (t.includes('Mode: Unlocked') && t.includes('Argon2id:') && shell && !shell.hidden) ? t : '';
+                })()""",
+                timeout_sec=20.0,
+            )
+            report["unlockStatus"] = unlock_status
+
+            # 9. Create WebsiteLogin entry with Cyrillic title + Offline CSPRNG Password Generator <dialog>
+            await cdp.eval_js(
+                """(() => {
+                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'New entry');
+                    btn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Entry editor rendered",
+                "(() => !!document.querySelector('input[placeholder=\"Title *\"]'))()",
+            )
+
+            # Open Password Generator dialog from the editor
+            await cdp.eval_js(
+                """(() => {
+                    const titleInp = document.querySelector('input[placeholder="Title *"]');
+                    titleInp.value = 'Альфа Почта — Synthetic';
+                    titleInp.dispatchEvent(new Event('input'));
+                    const editorInputs = [...document.querySelectorAll('.form-grid input[type="text"]')];
+                    // titleInput has no explicit type attr, so input[type="text"] is [0]=URL, [1]=Username, [2]=Email
+                    editorInputs[0].value = 'https://mail.example.invalid';
+                    editorInputs[0].dispatchEvent(new Event('input'));
+                    editorInputs[1].value = 'user_e2e_synthetic';
+                    editorInputs[1].dispatchEvent(new Event('input'));
+                    const genBtn = [...document.querySelectorAll('.form-grid button')].find(b => b.textContent.trim() === 'Generate');
+                    genBtn.click();
+                })()"""
+            )
+            canary_pw = await wait_until(
+                cdp,
+                "Password generator dialog produced candidate",
+                """(() => {
+                    const dlg = document.querySelector('dialog[open]');
+                    const code = dlg?.querySelector('.gen-candidate')?.textContent?.trim() || '';
+                    return code.length >= 15 ? code : '';
+                })()""",
+            )
+            assert len(canary_pw) == 15, f"Expected default 15-char password, got len={len(canary_pw)}"
+
+            # Click Use in generator dialog, then Save in entry editor
+            await cdp.eval_js(
+                """(() => {
+                    const dlg = document.querySelector('dialog[open]');
+                    const useBtn = [...dlg.querySelectorAll('button')].find(b => b.textContent.trim() === 'Use');
+                    useBtn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Password applied to editor input and dialog closed",
+                f"""(() => {{
+                    const pwInp = document.querySelector('.form-grid input[type="password"]');
+                    return !document.querySelector('dialog[open]') && pwInp && pwInp.value === {json.dumps(canary_pw)};
+                }})()""",
+            )
+            await cdp.eval_js(
+                """(() => {
+                    const saveBtn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Save');
+                    saveBtn.click();
+                })()"""
+            )
+            synced_status = await wait_until(
+                cdp,
+                "Entry saved and synced to Worker (Seq: 1, Outbox: 0)",
+                """(() => {
+                    const t = document.querySelector('p.muted')?.textContent || '';
+                    const rows = document.querySelectorAll('ul.list li.entry-row').length;
+                    return (rows >= 1 && t.includes('Outbox: 0') && !t.includes('Seq: 0')) ? t : '';
+                })()""",
+            )
+            report["syncedStatus"] = synced_status
+
+            # 10. Live EN/RU search (Cyrillic lowercase normalization)
+            search_res = await cdp.eval_js(
+                """(async () => {
+                    const inp = document.querySelector('input[placeholder*="Search"]');
+                    const waitTick = () => new Promise(r => setTimeout(r, 120));
+                    inp.value = 'альфа';
+                    inp.dispatchEvent(new Event('input'));
+                    await waitTick();
+                    const matchCount = document.querySelectorAll('ul.list li.entry-row').length;
+
+                    inp.value = 'zzz-no-match-999';
+                    inp.dispatchEvent(new Event('input'));
+                    await waitTick();
+                    const missCount = document.querySelectorAll('ul.list li.entry-row').length;
+
+                    inp.value = '';
+                    inp.dispatchEvent(new Event('input'));
+                    await waitTick();
+                    const resetCount = document.querySelectorAll('ul.list li.entry-row').length;
+                    return { matchCount, missCount, resetCount };
+                })()"""
+            )
+            assert search_res["matchCount"] == 1 and search_res["missCount"] == 0 and search_res["resetCount"] == 1, search_res
+            report["searchCheck"] = search_res
+
+            # 11. Open Detail View -> secret masked by default, Reveal shows canary, Hide masks again
+            await cdp.eval_js(
+                """(() => {
+                    const openBtn = document.querySelector('ul.list li.entry-row button');
+                    openBtn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Detail view rendered",
+                "(() => !!document.querySelector('.detail-grid'))()",
+            )
+            mask_check = await cdp.eval_js(
+                f"""(() => {{
+                    const canary = {json.dumps(canary_pw)};
+                    const textBefore = document.body.innerText;
+                    const maskedBefore = textBefore.includes('••••••••••••') && !textBefore.includes(canary);
+                    const revealBtn = [...document.querySelectorAll('.detail-grid button')].find(b => b.textContent.trim() === 'Reveal');
+                    revealBtn.click();
+                    const revealedAfter = document.body.innerText.includes(canary);
+                    revealBtn.click();
+                    const maskedAgain = !document.body.innerText.includes(canary);
+                    return {{ maskedBefore, revealedAfter, maskedAgain }};
+                }})()"""
+            )
+            assert mask_check == {"maskedBefore": True, "revealedAfter": True, "maskedAgain": True}, mask_check
+            report["detailMaskCheck"] = mask_check
+
+            # 12. Local Diagnostics panel (R5: zero canary secrets!)
+            await cdp.eval_js(
+                """(() => {
+                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Diagnostics');
+                    btn.click();
+                })()"""
+            )
+            diag_text = await wait_until(
+                cdp,
+                "Diagnostics panel rendered",
+                """(() => {
+                    const pre = document.querySelector('.vault-shell pre');
+                    return pre && pre.textContent.includes('"mode"') ? pre.textContent : '';
+                })()""",
+            )
+            assert canary_pw not in diag_text, "R5 VIOLATION: canary password leaked into Diagnostics UI!"
+            assert "SyntheticЁMaster#2026!" not in diag_text, "R5 VIOLATION: master passphrase leaked into Diagnostics UI!"
+            report["diagnosticsClean"] = True
+
+            # 13. Lock vault -> Cold Reload -> Unlock again -> Verify IndexedDB persistence!
+            await cdp.eval_js(
+                """(() => {
+                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Lock');
+                    btn.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Mode: Locked after Lock click",
+                "(() => (document.querySelector('p.muted')?.textContent || '').includes('Mode: Locked') && document.querySelector('.vault-shell').hidden)()",
+            )
+
+            # Real cold page reload!
+            await cdp.send("Page.reload", {"ignoreCache": False})
+            await wait_until(
+                cdp,
+                "Auto-initialized Mode: Locked after cold reload",
+                """(() => {
+                    try {
+                        const t = document.querySelector('p.muted')?.textContent || '';
+                        return document.readyState === 'complete' && t.includes('Mode: Locked');
+                    } catch { return false; }
+                })()""",
+                timeout_sec=15.0,
+            )
+
+            # Unlock after cold reload -> encrypted entry from browser IndexedDB MUST decrypt & appear!
+            await cdp.eval_js(
+                """(() => {
+                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unlock');
+                    btn.click();
+                })()"""
+            )
+            reloaded_title = await wait_until(
+                cdp,
+                "Persisted Cyrillic entry decrypted after cold reload",
+                """(() => {
+                    const row = document.querySelector('ul.list li.entry-row strong');
+                    return row ? row.textContent : '';
+                })()""",
+                timeout_sec=20.0,
+            )
+            assert "Альфа Почта — Synthetic" in reloaded_title, f"Unexpected reloaded title: {reloaded_title}"
+            report["coldReloadPersistedTitle"] = reloaded_title
+
+            # 14. Sign Out cleanly so ChromeHermes has zero leftover account profile or IDB data
+            await cdp.eval_js(
+                """(() => {
+                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Sign out');
+                    btn.click();
+                })()"""
+            )
+            signed_out = await wait_until(
+                cdp,
+                "Mode: SignedOut & profile cleared",
+                """(() => {
+                    const t = document.querySelector('p.muted')?.textContent || '';
+                    const prof = localStorage.getItem('pwdmngr:v1:active-profile');
+                    return (t.includes('Mode: SignedOut') && prof === null) ? t : '';
+                })()""",
+            )
+            report["signOutStatus"] = signed_out
+
+            # 15. Verify Worker privacy-safe logs have ZERO canary secrets (R5)
+            logs_resp = fetch_json(f"{app_url}/__e2e/logs")
+            logs_json = json.dumps(logs_resp)
+            assert len(logs_resp["logs"]) >= 3, f"Expected >= 3 Worker logs, got {len(logs_resp['logs'])}"
+            assert canary_pw not in logs_json, "R5 VIOLATION: canary password in Worker logs!"
+            assert "SyntheticЁMaster#2026!" not in logs_json, "R5 VIOLATION: master passphrase in Worker logs!"
+            assert "Альфа Почта" not in logs_json, "R5 VIOLATION: entry title in Worker logs!"
+            report["workerLogCount"] = len(logs_resp["logs"])
+            report["workerLogsClean"] = True
+
+    except BaseException as exc:
+        test_err = exc
+    finally:
+        # Best-effort CDP Browser.close (isolated to OSError / WebSocketException)
+        if browser_ws_url:
+            try:
+                async with websockets.connect(browser_ws_url, open_timeout=2, close_timeout=2) as bws:
+                    await bws.send(json.dumps({"id": 1, "method": "Browser.close"}))
+                    try:
+                        await asyncio.wait_for(bws.recv(), timeout=2.0)
+                    except (asyncio.TimeoutError, OSError, websockets.exceptions.WebSocketException):
+                        pass
+            except (OSError, websockets.exceptions.WebSocketException) as close_exc:
+                cleanup_errors.append(f"best-effort Browser.close note: {close_exc}")
+
+        # Unconditionally wait for / stop ONLY the owned Chrome process
+        try:
+            chrome_proc.wait(timeout=6.0)
+        except subprocess.TimeoutExpired:
+            chrome_proc.terminate()
+            try:
+                chrome_proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                chrome_proc.kill()
+                chrome_proc.wait(timeout=5.0)
+
+        # Unconditionally verify profile lockfile, owned process, and debug port are released
+        lock_released = False
+        port_released = False
+        owned_pids: list[str] = []
+        for _ in range(25):
+            lock_exists, owned_pids = check_profile_in_use(filter_port=cdp_port)
+            port_open = is_port_open(cdp_port)
+            if not lock_exists and not owned_pids and not port_open:
+                lock_released = True
+                port_released = True
+                break
+            await asyncio.sleep(0.2)
+
+        if not lock_released or owned_pids or not port_released:
+            cleanup_errors.append(
+                f"Profile/port release check failed: lock_released={lock_released}, "
+                f"owned_pids={owned_pids}, port_released={port_released}"
+            )
+
+        # Gracefully stop local E2E server
+        try:
+            post_json(f"{app_url}/__e2e/shutdown", {}, timeout=3.0)
+            server_proc.wait(timeout=5.0)
+        except Exception:
+            server_proc.terminate()
+            try:
+                server_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                server_proc.kill()
+
+    report["cleanup"] = {
+        "profileLockReleased": True if not any("release check failed" in e for e in cleanup_errors) else False,
+        "notes": cleanup_errors,
+    }
+
+    if test_err is not None:
+        if cleanup_errors:
+            sys.stderr.write(f"Cleanup notes: {cleanup_errors}\n")
+        raise test_err
+
+    if not report["cleanup"]["profileLockReleased"]:
+        raise RuntimeError(f"Chrome cleanup failed: {cleanup_errors}")
+
+    return report
+
+
+def main() -> None:
+    disable_ext = "--disable-extensions" in sys.argv
+    result = asyncio.run(run_e2e(disable_extensions=disable_ext))
+    print(json.dumps({"ok": True, "report": result}, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
