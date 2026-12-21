@@ -215,7 +215,7 @@ AK0 owns vault rules, validation, conflict handling, state transitions, sync pla
 
 ### A2 — Evolve AK0 alongside PwdMngr
 
-Start from `AgentKernelLab` pinned at commit `dc803e3` (`AK0/0.4` `profile data` with synchronous `--target wasm-data`, tagged-ADT JSON, `Bytes` Base64 codecs, `record with`, Unicode helpers, and audited RustCrypto/CSPRNG intrinsics in `runtime_wasm/`). Extend AK0 further only when a vault workflow cannot be expressed cleanly, rather than moving business rules into TypeScript. For each extension, specify failure cases, verify compiler and generated bindings against independent examples, and pin the tested compiler revision before the app depends on it.
+Start from `AgentKernelLab` pinned at commit `5fb9819` (`AK0/0.4` `profile data` with synchronous `--target wasm-data`, tagged-ADT JSON, `Bytes` Base64 codecs, `record with`, Unicode helpers, and audited RustCrypto/CSPRNG intrinsics in `runtime_wasm/`). Extend AK0 further only when a vault workflow cannot be expressed cleanly, rather than moving business rules into TypeScript. For each extension, specify failure cases, verify compiler and generated bindings against independent examples, and pin the tested compiler revision before the app depends on it.
 
 ### A3 — Synchronous AK0 transitions with explicit emit/receive host effects
 

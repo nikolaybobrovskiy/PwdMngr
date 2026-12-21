@@ -30,6 +30,10 @@ export interface AccountRow {
   last_pw_change_op_id: string | null;
   last_backup_gen: number;
   last_backup_covered_seq: number;
+  last_backup_at?: string | null;
+  last_backup_created_at?: string | null;
+  last_restore_at?: string | null;
+  last_restore_source_created_at?: string | null;
 }
 
 export interface AuthContext {

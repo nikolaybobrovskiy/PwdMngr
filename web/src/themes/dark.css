@@ -1,0 +1,15 @@
+/* PwdMngr Dark Theme — single-file CSS variable theme (zero component changes required) */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f172a;
+  --surface: #1e293b;
+  --border: #334155;
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --accent: #60a5fa;
+  --accent-text: #0f172a;
+  --danger: #f87171;
+  --ok: #4ade80;
+  --warn-bg: #451a03;
+  --warn-border: #f59e0b;
+}

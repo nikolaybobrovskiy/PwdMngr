@@ -2,10 +2,14 @@
 import {
   bytesToBase64,
   loadClientCore,
+  type backup_format_BackupHeaderInfo,
+  type backup_format_BackupReminderDecision,
+  type backup_format_ValidatedBackup,
   type ClientCore,
   type ClientState,
   type crypto_format_GeneratedPassword,
   type crypto_format_PasswordGenOptions,
+  type crypto_format_PasswordPolicyResult,
   type vault_domain_BankChoice,
   type vault_domain_DraftConflictStatus,
   type vault_domain_DraftPayload,
@@ -20,9 +24,13 @@ import {
   type vault_domain_LockTimerPolicy,
   type vault_domain_SignOutCheckResult,
 } from "../../../generated/ak0/ClientCore/ClientCore.ts";
-import { IdbAccountStore } from "../adapters/idb.ts";
+import { IdbAccountStore, type BackupReminderMeta } from "../adapters/idb.ts";
 import { deriveArgon2idDisposable } from "../adapters/kdf.ts";
-import { VaultRuntime } from "./vaultRuntime.ts";
+import {
+  VaultRuntime,
+  type DiagnosticsSnapshot,
+  type ValidatedRestoreResult,
+} from "./vaultRuntime.ts";
 
 /**
  * Dedicated Web Worker hosting synchronous ClientCore.wasm + disposable ak0_wasm_kdf.wasm (A1).
@@ -75,7 +83,36 @@ export type WorkerCommand =
   | { readonly type: "visibility_hidden" }
   | { readonly type: "visibility_visible" }
   | { readonly type: "check_sign_out" }
-  | { readonly type: "sign_out"; readonly confirmDiscard: boolean };
+  | { readonly type: "sign_out"; readonly confirmDiscard: boolean }
+  | { readonly type: "check_backup_password"; readonly password: string; readonly confirmPassword: string }
+  | {
+      readonly type: "export_backup_encrypted";
+      readonly masterPassword: string;
+      readonly filePassword: string;
+      readonly confirmFilePassword: string;
+    }
+  | {
+      readonly type: "export_backup_plaintext";
+      readonly masterPassword: string;
+      readonly plaintextWarningAccepted: boolean;
+    }
+  | { readonly type: "confirm_backup_saved" }
+  | { readonly type: "inspect_backup"; readonly fileJson: string }
+  | { readonly type: "validate_backup"; readonly fileJson: string; readonly filePassword?: string }
+  | {
+      readonly type: "restore_backup";
+      readonly backup: backup_format_ValidatedBackup;
+      readonly lossWarningAccepted: boolean;
+      readonly masterPassword?: string;
+    }
+  | {
+      readonly type: "reconfirm_restore";
+      readonly currentContentRevision: number;
+      readonly masterPassword?: string;
+    }
+  | { readonly type: "cancel_restore" }
+  | { readonly type: "snooze_backup_reminder" }
+  | { readonly type: "get_diagnostics" };
 
 export type WorkerMessage =
   | {
@@ -89,6 +126,9 @@ export type WorkerMessage =
       readonly lockPolicy: vault_domain_LockTimerPolicy;
       readonly nextPollDelayMs: number;
       readonly notifications: readonly string[];
+      readonly backupReminder: backup_format_BackupReminderDecision;
+      readonly backupMeta: BackupReminderMeta;
+      readonly hasPendingExportConfirm: boolean;
       readonly kdfMs?: number;
       readonly kdfPeakMiB?: number;
       readonly items?: readonly vault_domain_EntryListItem[];
@@ -139,6 +179,39 @@ export type WorkerMessage =
   | {
       readonly type: "sign_out_check";
       readonly check: vault_domain_SignOutCheckResult;
+    }
+  | {
+      readonly type: "backup_password_checked";
+      readonly policy: crypto_format_PasswordPolicyResult;
+      readonly matches: boolean;
+    }
+  | {
+      readonly type: "backup_exported";
+      readonly ok: boolean;
+      readonly encrypted?: boolean;
+      readonly fileJson?: string;
+      readonly createdAt?: string;
+      readonly entryCount?: number;
+      readonly bankCount?: number;
+      readonly code?: string;
+    }
+  | {
+      readonly type: "backup_header";
+      readonly header: backup_format_BackupHeaderInfo;
+    }
+  | {
+      readonly type: "backup_validated";
+      readonly ok: boolean;
+      readonly backup?: backup_format_ValidatedBackup;
+      readonly code?: string;
+    }
+  | {
+      readonly type: "restore_result";
+      readonly result: ValidatedRestoreResult;
+    }
+  | {
+      readonly type: "diagnostics";
+      readonly snapshot: DiagnosticsSnapshot;
     }
   | {
       readonly type: "error";
@@ -216,6 +289,9 @@ function postSnapshot(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>
     lockPolicy: runtime.getLockPolicy(),
     nextPollDelayMs: runtime.getNextPollDelayMs(),
     notifications: runtime.notifications.slice(-10),
+    backupReminder: runtime.evaluateBackupReminder(),
+    backupMeta: runtime.getBackupMeta(),
+    hasPendingExportConfirm: runtime.getPendingExportConfirmation() !== null,
     ...extra,
   };
   self.postMessage(msg);
@@ -573,6 +649,175 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           stopTimers();
         }
         await postFullView();
+        return;
+      }
+
+      case "check_backup_password": {
+        const policy = core.checkMasterPassword(cmd.password);
+        self.postMessage({
+          type: "backup_password_checked",
+          policy,
+          matches: cmd.password === cmd.confirmPassword,
+        } satisfies WorkerMessage);
+        return;
+      }
+
+      case "export_backup_encrypted": {
+        const authOk = await runtime.verifyFreshMasterPasswordOffline({
+          password: cmd.masterPassword,
+          kdfWasmSource: kdfBytes,
+        });
+        if (!authOk) {
+          self.postMessage({
+            type: "backup_exported",
+            ok: false,
+            code: "fresh_auth_failed",
+          } satisfies WorkerMessage);
+          return;
+        }
+        const res = await runtime.exportEncryptedBackup({
+          freshAuthVerified: true,
+          filePassword: cmd.filePassword,
+          confirmFilePassword: cmd.confirmFilePassword,
+          kdfWasmSource: kdfBytes,
+        });
+        if (!res.ok) {
+          self.postMessage({
+            type: "backup_exported",
+            ok: false,
+            code: res.code,
+          } satisfies WorkerMessage);
+          return;
+        }
+        self.postMessage({
+          type: "backup_exported",
+          ok: true,
+          encrypted: true,
+          fileJson: res.exported.fileJson,
+          createdAt: res.exported.createdAt,
+          entryCount: res.exported.entryCount,
+          bankCount: res.exported.bankCount,
+        } satisfies WorkerMessage);
+        await postFullView();
+        return;
+      }
+
+      case "export_backup_plaintext": {
+        const authOk = await runtime.verifyFreshMasterPasswordOffline({
+          password: cmd.masterPassword,
+          kdfWasmSource: kdfBytes,
+        });
+        if (!authOk) {
+          self.postMessage({
+            type: "backup_exported",
+            ok: false,
+            code: "fresh_auth_failed",
+          } satisfies WorkerMessage);
+          return;
+        }
+        const res = runtime.exportPlaintextBackup({
+          freshAuthVerified: true,
+          plaintextWarningAccepted: cmd.plaintextWarningAccepted,
+        });
+        if (!res.ok) {
+          self.postMessage({
+            type: "backup_exported",
+            ok: false,
+            code: res.code,
+          } satisfies WorkerMessage);
+          return;
+        }
+        self.postMessage({
+          type: "backup_exported",
+          ok: true,
+          encrypted: false,
+          fileJson: res.exported.fileJson,
+          createdAt: res.exported.createdAt,
+          entryCount: res.exported.entryCount,
+          bankCount: res.exported.bankCount,
+        } satisfies WorkerMessage);
+        await postFullView();
+        return;
+      }
+
+      case "confirm_backup_saved": {
+        const res = await runtime.confirmSavedBackupExport();
+        if (!res.ok) {
+          self.postMessage({ type: "error", code: res.code } satisfies WorkerMessage);
+          return;
+        }
+        await postFullView();
+        return;
+      }
+
+      case "inspect_backup": {
+        const header = runtime.inspectBackupHeader(cmd.fileJson);
+        self.postMessage({ type: "backup_header", header } satisfies WorkerMessage);
+        return;
+      }
+
+      case "validate_backup": {
+        const res = await runtime.validateBackupOffline({
+          fileJson: cmd.fileJson,
+          filePassword: cmd.filePassword,
+          kdfWasmSource: kdfBytes,
+        });
+        if (res.ok) {
+          self.postMessage({
+            type: "backup_validated",
+            ok: true,
+            backup: res.backup,
+          } satisfies WorkerMessage);
+        } else {
+          self.postMessage({
+            type: "backup_validated",
+            ok: false,
+            code: res.code,
+          } satisfies WorkerMessage);
+        }
+        return;
+      }
+
+      case "restore_backup": {
+        const result = await runtime.startRestoreFromValidatedBackup({
+          backup: cmd.backup,
+          lossWarningAccepted: cmd.lossWarningAccepted,
+          currentPassword: cmd.masterPassword,
+          kdfWasmSource: kdfBytes,
+        });
+        self.postMessage({ type: "restore_result", result } satisfies WorkerMessage);
+        await postFullView();
+        return;
+      }
+
+      case "reconfirm_restore": {
+        const result = await runtime.reconfirmRestoreAfterRevisionChange({
+          currentContentRevision: cmd.currentContentRevision,
+          currentPassword: cmd.masterPassword,
+          kdfWasmSource: kdfBytes,
+        });
+        self.postMessage({ type: "restore_result", result } satisfies WorkerMessage);
+        await postFullView();
+        return;
+      }
+
+      case "cancel_restore": {
+        await runtime.cancelPendingRestore();
+        await postFullView();
+        return;
+      }
+
+      case "snooze_backup_reminder": {
+        await runtime.snoozeBackupReminder();
+        await postFullView();
+        return;
+      }
+
+      case "get_diagnostics": {
+        await runtime.refreshServiceHealth();
+        await runtime.syncBackupMetaFromServer();
+        const snapshot = await runtime.getDiagnosticsSnapshot();
+        self.postMessage({ type: "diagnostics", snapshot } satisfies WorkerMessage);
         return;
       }
     }

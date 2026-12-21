@@ -1,60 +1,36 @@
+@import "./themes/light.css";
+@import "./themes/dark.css";
+
 :root {
   color-scheme: light dark;
-
-  --bg-light: #f8fafc;
-  --bg-dark: #0f172a;
-  --surface-light: #ffffff;
-  --surface-dark: #1e293b;
-  --border-light: #cbd5e1;
-  --border-dark: #334155;
-  --text-light: #0f172a;
-  --text-dark: #f1f5f9;
-  --muted-light: #475569;
-  --muted-dark: #94a3b8;
-  --accent-light: #1d4ed8;
-  --accent-dark: #60a5fa;
-  --accent-text-light: #ffffff;
-  --accent-text-dark: #0f172a;
-  --danger-light: #b91c1c;
-  --danger-dark: #f87171;
-  --ok-light: #15803d;
-  --ok-dark: #4ade80;
-
-  --bg: var(--bg-light);
-  --surface: var(--surface-light);
-  --border: var(--border-light);
-  --text: var(--text-light);
-  --muted: var(--muted-light);
-  --accent: var(--accent-light);
-  --accent-text: var(--accent-text-light);
-  --danger: var(--danger-light);
-  --ok: var(--ok-light);
-
-  @media (prefers-color-scheme: dark) {
-    --bg: var(--bg-dark);
-    --surface: var(--surface-dark);
-    --border: var(--border-dark);
-    --text: var(--text-dark);
-    --muted: var(--muted-dark);
-    --accent: var(--accent-dark);
-    --accent-text: var(--accent-text-dark);
-    --danger: var(--danger-dark);
-    --ok: var(--ok-dark);
-  }
-
-  @supports (color: light-dark(white, black)) {
-    --bg: light-dark(var(--bg-light), var(--bg-dark));
-    --surface: light-dark(var(--surface-light), var(--surface-dark));
-    --border: light-dark(var(--border-light), var(--border-dark));
-    --text: light-dark(var(--text-light), var(--text-dark));
-    --muted: light-dark(var(--muted-light), var(--muted-dark));
-    --accent: light-dark(var(--accent-light), var(--accent-dark));
-    --accent-text: light-dark(var(--accent-text-light), var(--accent-text-dark));
-    --danger: light-dark(var(--danger-light), var(--danger-dark));
-    --ok: light-dark(var(--ok-light), var(--ok-dark));
-  }
-
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --border: #cbd5e1;
+  --text: #0f172a;
+  --muted: #475569;
+  --accent: #1d4ed8;
+  --accent-text: #ffffff;
+  --danger: #b91c1c;
+  --ok: #15803d;
+  --warn-bg: #fef3c7;
+  --warn-border: #d97706;
   accent-color: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f172a;
+    --surface: #1e293b;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #60a5fa;
+    --accent-text: #0f172a;
+    --danger: #f87171;
+    --ok: #4ade80;
+    --warn-bg: #451a03;
+    --warn-border: #f59e0b;
+  }
 }
 
 * {
@@ -92,6 +68,14 @@ h1, h2, h3, p {
   padding: 1rem 1.25rem;
   display: grid;
   gap: 0.75rem;
+}
+
+.subcard {
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  padding: 0.85rem;
+  display: grid;
+  gap: 0.6rem;
 }
 
 .row {
@@ -139,6 +123,11 @@ button {
   font-weight: 600;
 }
 
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 button.primary {
   background: var(--accent);
   color: var(--accent-text);
@@ -158,6 +147,18 @@ button.danger {
 .banner-warn {
   color: var(--danger);
   font-weight: 600;
+}
+
+.reminder-banner {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: 0.6rem;
+  padding: 0.75rem 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: center;
+  justify-content: space-between;
 }
 
 .conflict-banner {

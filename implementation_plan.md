@@ -2,7 +2,7 @@
 
 * **Date:** 2026-12-20
 * **Architecture Reference:** [design_draft.md](./design_draft.md) (post–Stage 5 Zoom Out revision)
-* **AK0 Pinned Revision:** `I:\Projects\AgentKernelLab` commit `dc803e3` (`dc803e339977f22e3d029df8df7b97c5a2fc4a57`, `AK0/0.4`) — Part 1 (Phases A, B & C) completed and verified.
+* **AK0 Pinned Revision:** `I:\Projects\AgentKernelLab` commit `5fb9819` (`5fb98193629f16ab8ba47d452d0e76aa57b0934a`, `AK0/0.4`) — Part 1 (Phases A, B & C) completed and verified.
 * **Core Constraint:** Synchronous AK0 WebAssembly (`profile data` → `wasm32`) with explicit **emit/receive** host effects and linked RustCrypto primitives — **no native AK0 `async`/`await`**.
 
 ---

@@ -9,7 +9,8 @@
     "test:integration": "node --test tests/worker_d1_integration.test.ts",
     "test:slice1a": "node --test tests/slice1a_auth_admin.test.ts",
     "test:slice1b": "node --test tests/slice1b_vault_drafts_timers.test.ts",
-    "test:all": "node --test tests/ak0_core.test.ts tests/worker_d1_integration.test.ts tests/slice1a_auth_admin.test.ts tests/slice1b_vault_drafts_timers.test.ts",
+    "test:slice1c": "node --test tests/slice1c_backups_restore_i18n.test.ts",
+    "test:all": "node --test tests/ak0_core.test.ts tests/worker_d1_integration.test.ts tests/slice1a_auth_admin.test.ts tests/slice1b_vault_drafts_timers.test.ts tests/slice1c_backups_restore_i18n.test.ts",
     "bench:a23": "node tests/a23_capacity_bench.ts"
   }
 }

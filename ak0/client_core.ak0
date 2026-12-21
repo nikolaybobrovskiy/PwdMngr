@@ -3,6 +3,7 @@ profile data;
 import protocol;
 import crypto_format;
 import vault_domain;
+import backup_format;
 
 /// Synchronous emit/receive client vault state machine (A1, A3, A5, A7, A10, A12, A17, A20-A24, A42-A43, §5).
 /// Runs inside a browser Web Worker; zero native AK0 async.
@@ -1299,4 +1300,87 @@ export fn next_sync_poll_delay_ms(consecutive_errors: i64) -> i64 {
 
 export fn check_sign_out_warning(outbox_count: i64, draft_count: i64) -> vault_domain.SignOutCheckResult {
     vault_domain.check_sign_out(outbox_count, draft_count)
+}
+
+// --- Slice 1C Exports (Versioned Backups, A12/A41/B6 Offline Validation & §5/B5/R8 Reminders) ---
+
+export fn check_new_backup_password(
+    password: string,
+    confirm_password: string,
+) -> Result<crypto_format.PasswordPolicyResult, string> {
+    backup_format.validate_new_backup_password(password, confirm_password)
+}
+
+export fn export_vault_backup_plaintext(
+    entries: List<vault_domain.IndexedEntry>,
+    banks: List<vault_domain.IndexedBank>,
+    generation: i64,
+    last_seq: i64,
+    outbox_max_seq: i64,
+    now_utc: Instant,
+) -> Result<backup_format.BackupExportResult, string> {
+    backup_format.export_plaintext_backup(
+        entries,
+        banks,
+        generation,
+        last_seq,
+        outbox_max_seq,
+        now_utc,
+    )
+}
+
+export fn export_vault_backup_encrypted(
+    entries: List<vault_domain.IndexedEntry>,
+    banks: List<vault_domain.IndexedBank>,
+    generation: i64,
+    last_seq: i64,
+    outbox_max_seq: i64,
+    now_utc: Instant,
+    kdf_output: Bytes,
+    kdf_salt: Bytes,
+    kdf_memory_kib: i64,
+    kdf_iterations: i64,
+    kdf_parallelism: i64,
+) -> Result<backup_format.BackupExportResult, string> {
+    backup_format.export_encrypted_backup(
+        entries,
+        banks,
+        generation,
+        last_seq,
+        outbox_max_seq,
+        now_utc,
+        kdf_output,
+        kdf_salt,
+        kdf_memory_kib,
+        kdf_iterations,
+        kdf_parallelism,
+    )
+}
+
+export fn inspect_backup_file_header(file_json: string) -> backup_format.BackupHeaderInfo {
+    backup_format.inspect_backup_header(file_json)
+}
+
+export fn validate_vault_backup_plaintext(
+    file_json: string,
+) -> Result<backup_format.ValidatedBackup, string> {
+    backup_format.validate_plaintext_backup(file_json)
+}
+
+export fn validate_vault_backup_encrypted(
+    file_json: string,
+    kdf_output: Bytes,
+) -> Result<backup_format.ValidatedBackup, string> {
+    backup_format.validate_encrypted_backup(file_json, kdf_output)
+}
+
+export fn compute_backup_reminder_snooze_until(now_utc: Instant) -> Instant {
+    backup_format.compute_backup_snooze_until(now_utc)
+}
+
+export fn evaluate_vault_backup_reminder(
+    rem: backup_format.BackupReminderState,
+    now_utc: Instant,
+) -> backup_format.BackupReminderDecision {
+    backup_format.evaluate_backup_reminder(rem, now_utc)
 }

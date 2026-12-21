@@ -23,7 +23,9 @@ CREATE TABLE IF NOT EXISTS accounts (
     last_backup_gen INTEGER NOT NULL DEFAULT 0,
     last_backup_covered_seq INTEGER NOT NULL DEFAULT 0,
     last_backup_at TEXT,
+    last_backup_created_at TEXT,
     last_restore_at TEXT,
+    last_restore_source_created_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

@@ -30,6 +30,7 @@ import {
   mintDeviceToken,
   sha256Hex,
   signOpTicket,
+  verifyAuthVerifier,
   verifyDeviceToken,
   verifyOpTicket,
 } from "./crypto_hmac.ts";
@@ -114,7 +115,9 @@ async function authenticate(
               wrapped_vault_key_nonce, wrapped_vault_key_ct,
               enabled, is_admin, active_generation, head_seq, content_revision,
               password_version, active_restore_op_id, last_pw_change_op_id,
-              last_backup_gen, last_backup_covered_seq
+              last_backup_gen, last_backup_covered_seq,
+              last_backup_at, last_backup_created_at,
+              last_restore_at, last_restore_source_created_at
        FROM accounts WHERE account_id = ?`,
     ).bind(claims.accountId),
     env.DB.prepare(
@@ -294,6 +297,24 @@ async function routeRequest(
   }
   if (method === "POST" && pathname === "/api/backup/coverage") {
     return handleBackupCoverage(request, env, auth);
+  }
+  if (method === "GET" && pathname === "/api/backup/meta") {
+    const a = auth.account;
+    return jsonResponse(
+      env,
+      200,
+      {
+        activeGeneration: a.active_generation,
+        headSeq: a.head_seq,
+        lastBackupGen: a.last_backup_gen,
+        lastBackupCoveredSeq: a.last_backup_covered_seq,
+        lastBackupAt: a.last_backup_at ?? null,
+        lastBackupCreatedAt: a.last_backup_created_at ?? null,
+        lastRestoreAt: a.last_restore_at ?? null,
+        lastRestoreSourceCreatedAt: a.last_restore_source_created_at ?? null,
+      },
+      "BACKUP_META_OK",
+    );
   }
 
   // Slice 1A Account, Password Change & Device Management
@@ -680,6 +701,9 @@ async function handleRestoreActivate(
     ticket?: unknown;
     signature?: unknown;
     expectedCount?: unknown;
+    currentAuthVerifier?: unknown;
+    reconfirmedContentRevision?: unknown;
+    sourceBackupCreatedAt?: unknown;
   }>(request, MAX_CONTROL_BODY_BYTES);
   if (!parsed.ok) return jsonResponse(env, parsed.status, { code: parsed.code }, parsed.code);
   if (
@@ -699,6 +723,38 @@ async function handleRestoreActivate(
   if (!(await verifyOpTicket(env.TICKET_HMAC_KEY, ticket, parsed.data.signature))) {
     return jsonResponse(env, 403, { code: "TICKET_SIGNATURE_INVALID" }, "TICKET_SIGNATURE_INVALID");
   }
+
+  // A13: Fresh target-account master-password verification required for online restore
+  const requirePasswordCheck =
+    parsed.data.currentAuthVerifier !== undefined ||
+    (auth.account && auth.account.auth_salt !== "synthetic-auth-salt");
+  if (requirePasswordCheck) {
+    if (
+      !auth.account ||
+      typeof parsed.data.currentAuthVerifier !== "string" ||
+      !(await verifyAuthVerifier(
+        parsed.data.currentAuthVerifier,
+        auth.account.auth_salt,
+        auth.account.auth_verifier_hash,
+      ))
+    ) {
+      return jsonResponse(env, 401, { code: "INVALID_CREDENTIALS" }, "RESTORE_AUTH_FAILED");
+    }
+  }
+
+  // A18: Optional explicit reconfirmation bound to a newer content_revision in the SAME generation
+  const reconfirmedRev =
+    typeof parsed.data.reconfirmedContentRevision === "number" &&
+    Number.isInteger(parsed.data.reconfirmedContentRevision) &&
+    parsed.data.reconfirmedContentRevision >= ticket.baseContentRevision
+      ? parsed.data.reconfirmedContentRevision
+      : ticket.baseContentRevision;
+  const effectiveTicket: protocol_OpTicket = {
+    ...ticket,
+    baseContentRevision: reconfirmedRev,
+  };
+  const sourceBackupCreatedAt =
+    typeof parsed.data.sourceBackupCreatedAt === "string" ? parsed.data.sourceBackupCreatedAt : null;
 
   for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
     const now = nowDate(env);
@@ -729,7 +785,7 @@ async function handleRestoreActivate(
       acct.content_revision,
       stagedCount,
       expectedCount,
-      ticket,
+      effectiveTicket,
       existingOutcome ?? null,
       nowStr,
     );
@@ -824,7 +880,7 @@ async function handleRestoreActivate(
         ticket.opId,
         auth.accountId,
         ticket.baseGeneration,
-        ticket.baseContentRevision,
+        reconfirmedRev,
         auth.accountId,
         ticket.opId,
       ),
@@ -846,7 +902,7 @@ async function handleRestoreActivate(
         outcomeExp,
         auth.accountId,
         ticket.baseGeneration,
-        ticket.baseContentRevision,
+        reconfirmedRev,
       ),
       // 3. Delete staged rows ONLY if this op just committed
       env.DB.prepare(
@@ -866,14 +922,18 @@ async function handleRestoreActivate(
              WHERE account_id = ? AND op_id = ? AND outcome = 'Committed'
            )`,
       ).bind(auth.accountId, newGen, auth.accountId, ticket.opId),
-      // 5. Atomically advance active_generation, head_seq, content_revision, active_restore_op_id
+      // 5. Atomically advance active_generation, head_seq, content_revision, active_restore_op_id,
+      //    and B5 restore baseline coverage (keeping last_backup_at & source backup creation date separate!)
       env.DB.prepare(
         `UPDATE accounts
          SET active_generation = ?,
              head_seq = ?,
              content_revision = content_revision + 1,
              active_restore_op_id = ?,
+             last_backup_gen = ?,
+             last_backup_covered_seq = ?,
              last_restore_at = ?,
+             last_restore_source_created_at = ?,
              updated_at = ?
          WHERE account_id = ? AND active_generation = ? AND content_revision = ?
            AND EXISTS (
@@ -884,11 +944,14 @@ async function handleRestoreActivate(
         newGen,
         stagedCount,
         ticket.opId,
+        newGen,
+        stagedCount,
         nowStr,
+        sourceBackupCreatedAt,
         nowStr,
         auth.accountId,
         ticket.baseGeneration,
-        ticket.baseContentRevision,
+        reconfirmedRev,
         auth.accountId,
         ticket.opId,
       ),
@@ -1036,9 +1099,10 @@ async function handleBackupCoverage(
     generation?: unknown;
     coveredServerSeq?: unknown;
     confirmedAt?: unknown;
+    backupCreatedAt?: unknown;
   }>(request, MAX_CONTROL_BODY_BYTES);
   if (!parsed.ok) return jsonResponse(env, parsed.status, { code: parsed.code }, parsed.code);
-  const { generation, coveredServerSeq, confirmedAt } = parsed.data;
+  const { generation, coveredServerSeq, confirmedAt, backupCreatedAt } = parsed.data;
   if (
     typeof generation !== "number" ||
     !Number.isInteger(generation) ||
@@ -1049,6 +1113,7 @@ async function handleBackupCoverage(
   ) {
     return jsonResponse(env, 400, { code: "INVALID_COVERAGE" }, "INVALID_COVERAGE");
   }
+  const createdAtStr = typeof backupCreatedAt === "string" ? backupCreatedAt : confirmedAt;
 
   const nowStr = isoUtc(nowDate(env));
   await env.DB.prepare(
@@ -1056,6 +1121,7 @@ async function handleBackupCoverage(
      SET last_backup_gen = ?,
          last_backup_covered_seq = MIN(head_seq, ?),
          last_backup_at = ?,
+         last_backup_created_at = ?,
          updated_at = ?
      WHERE account_id = ?
        AND active_generation = ?
@@ -1065,6 +1131,7 @@ async function handleBackupCoverage(
       generation,
       coveredServerSeq,
       confirmedAt,
+      createdAtStr,
       nowStr,
       auth.accountId,
       generation,

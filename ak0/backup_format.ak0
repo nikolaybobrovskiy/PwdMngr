@@ -1,0 +1,644 @@
+profile data;
+
+import protocol;
+import crypto_format;
+import vault_domain;
+
+/// Slice 1C Versioned Backups, Offline Validation, A41 Backup Password Rules,
+/// B6 Legacy Compatibility, and §5/B5/R8 Backup Reminders.
+///
+/// Format Version 1 (current):
+/// - Plaintext JSON: { app: "PwdMngr", formatVersion: 1, encrypted: false, createdAt, banks, entries }
+/// - Encrypted JSON: { app: "PwdMngr", formatVersion: 1, encrypted: true, createdAt,
+///                     kdfAlgorithm: "argon2id", kdfSalt, kdfMemoryKib, kdfIterations, kdfParallelism,
+///                     cipher: "xchacha20poly1305", nonce, ciphertext }
+/// - Legacy Format Version 0 (B6): { app: "PwdMngr", formatVersion: 0, createdAt, banks, entries }
+///   migrated cleanly on offline validation / restore.
+/// - Future Format Version (> 1): explicitly rejected with "unsupported_future_version".
+
+@json(camel_case)
+export struct BackupBankItem {
+    bank_id: Uuid,
+    name: string,
+    archived: bool,
+    edited_at: Instant,
+}
+
+@json(camel_case)
+export struct BackupEntryItem {
+    entry_id: Uuid,
+    edited_at: Instant,
+    payload: vault_domain.VaultEntryPayload,
+}
+
+@json(camel_case)
+struct BackupPlaintextWire {
+    app: string,
+    format_version: i64,
+    encrypted: bool,
+    created_at: Instant,
+    banks: List<BackupBankItem>,
+    entries: List<BackupEntryItem>,
+}
+
+/// B6: Legacy v0 plaintext backup shape (omitted `encrypted` flag and bank `editedAt`).
+@json(camel_case)
+struct LegacyBackupBankV0 {
+    bank_id: Uuid,
+    name: string,
+    archived: bool,
+}
+
+@json(camel_case)
+struct LegacyBackupV0Wire {
+    app: string,
+    format_version: i64,
+    created_at: Instant,
+    banks: List<LegacyBackupBankV0>,
+    entries: List<BackupEntryItem>,
+}
+
+@json(camel_case)
+struct BackupEncryptedWire {
+    app: string,
+    format_version: i64,
+    encrypted: bool,
+    created_at: Instant,
+    kdf_algorithm: string,
+    kdf_salt: string,
+    kdf_memory_kib: i64,
+    kdf_iterations: i64,
+    kdf_parallelism: i64,
+    cipher: string,
+    nonce: string,
+    ciphertext: string,
+}
+
+@json(tagged_enum, camel_case)
+export enum BackupHeaderInfo {
+    Plaintext(format_version: i64),
+    Encrypted(
+        format_version: i64,
+        kdf_salt: Bytes,
+        kdf_memory_kib: i64,
+        kdf_iterations: i64,
+        kdf_parallelism: i64,
+    ),
+    Invalid(code: string),
+}
+
+@json(camel_case)
+export struct ValidatedBackup {
+    format_version: i64,
+    created_at: Instant,
+    encrypted: bool,
+    entry_count: i64,
+    bank_count: i64,
+    archived_bank_count: i64,
+    banks: List<BackupBankItem>,
+    entries: List<BackupEntryItem>,
+}
+
+@json(camel_case)
+export struct BackupExportResult {
+    file_json: string,
+    watermark: protocol.BackupWatermark,
+    created_at: Instant,
+    entry_count: i64,
+    bank_count: i64,
+}
+
+@json(camel_case, omit_null)
+export struct BackupReminderState {
+    has_saved_entries: bool,
+    is_covered: bool,
+    first_saved_at: Option<Instant>,
+    last_confirmed_backup_at: Option<Instant>,
+    last_restore_at: Option<Instant>,
+    snoozed_until: Option<Instant>,
+}
+
+@json(camel_case)
+export struct BackupReminderDecision {
+    show_reminder: bool,
+    days_since_baseline: i64,
+    snoozed: bool,
+    reason: string,
+}
+
+fn backup_aad(format_version: i64, created_at: Instant) -> Bytes {
+    bytes_from_utf8(
+        str_concat(
+            str_concat("pwdmngr:v1:backup|", i64_to_string(format_version)),
+            str_concat("|", instant_to_string(created_at)),
+        ),
+    )
+}
+
+fn derive_backup_key(kdf_output: Bytes, kdf_salt: Bytes) -> Result<Bytes, CryptoError> {
+    hkdf_sha256(kdf_output, kdf_salt, bytes_from_utf8("pwdmngr:v1:backup-aead-key"), 32)
+}
+
+/// A41: Validate a new encrypted backup file password (entered twice, matching, A40 policy + blocklist).
+/// Never trims or truncates. Not applied when validating/restoring existing backups.
+export fn validate_new_backup_password(
+    password: string,
+    confirm_password: string,
+) -> Result<crypto_format.PasswordPolicyResult, string> {
+    let pol = crypto_format.validate_master_password(password);
+    if password != confirm_password {
+        Result::Err("passwords_do_not_match")
+    } else if !pol.ok {
+        if pol.is_blocklisted {
+            Result::Err("password_blocklisted")
+        } else {
+            Result::Err("password_policy_failed")
+        }
+    } else {
+        Result::Ok(pol)
+    }
+}
+
+fn build_backup_wire(
+    entries: List<vault_domain.IndexedEntry>,
+    banks: List<vault_domain.IndexedBank>,
+    now_utc: Instant,
+) -> BackupPlaintextWire {
+    let sorted_banks = vault_domain.list_all_banks(banks);
+    let bank_items: List<BackupBankItem> = for b in sorted_banks {
+        BackupBankItem {
+            bank_id: b.bank_id,
+            name: b.payload.name,
+            archived: b.payload.archived,
+            edited_at: now_utc,
+        }
+    };
+    let entry_items: List<BackupEntryItem> = for e in entries {
+        BackupEntryItem {
+            entry_id: e.entry_id,
+            edited_at: e.edited_at,
+            payload: e.payload,
+        }
+    };
+    BackupPlaintextWire {
+        app: "PwdMngr",
+        format_version: 1,
+        encrypted: false,
+        created_at: now_utc,
+        banks: bank_items,
+        entries: entry_items,
+    }
+}
+
+/// Export a plaintext v1 JSON backup snapshot (active + archived banks, all locally saved entries,
+/// zero drafts/outbox/credentials) and freeze the §5 export watermark BEFORE user confirmation.
+export fn export_plaintext_backup(
+    entries: List<vault_domain.IndexedEntry>,
+    banks: List<vault_domain.IndexedBank>,
+    generation: i64,
+    last_seq: i64,
+    outbox_max_seq: i64,
+    now_utc: Instant,
+) -> Result<BackupExportResult, string> {
+    let wire = build_backup_wire(entries, banks, now_utc);
+    let file_json = json_encode(wire);
+    Result::Ok(BackupExportResult {
+        file_json: file_json,
+        watermark: protocol.BackupWatermark {
+            generation: generation,
+            exported_server_seq: last_seq,
+            included_outbox_max_seq: outbox_max_seq,
+        },
+        created_at: now_utc,
+        entry_count: list_len(entries),
+        bank_count: list_len(banks),
+    })
+}
+
+/// Export an encrypted v1 JSON backup snapshot sealed with XChaCha20-Poly1305 under HKDF(Argon2id(file_pw, salt)),
+/// freezing the §5 export watermark at creation time.
+export fn export_encrypted_backup(
+    entries: List<vault_domain.IndexedEntry>,
+    banks: List<vault_domain.IndexedBank>,
+    generation: i64,
+    last_seq: i64,
+    outbox_max_seq: i64,
+    now_utc: Instant,
+    kdf_output: Bytes,
+    kdf_salt: Bytes,
+    kdf_memory_kib: i64,
+    kdf_iterations: i64,
+    kdf_parallelism: i64,
+) -> Result<BackupExportResult, string> {
+    if bytes_len(kdf_output) != 32 || bytes_len(kdf_salt) < 16 {
+        Result::Err("invalid_kdf_params")
+    } else {
+        let plain_wire = build_backup_wire(entries, banks, now_utc);
+        let plain_json = json_encode(plain_wire);
+        match derive_backup_key(kdf_output, kdf_salt) {
+            Result::Err(_) => Result::Err("kdf_derive_failed"),
+            Result::Ok(key) => match csprng_bytes(24) {
+                Result::Err(_) => Result::Err("rng_failed"),
+                Result::Ok(nonce) => {
+                    let aad = backup_aad(1, now_utc);
+                    match aead_seal(key, nonce, aad, bytes_from_utf8(plain_json)) {
+                        Result::Err(_) => Result::Err("encrypt_failed"),
+                        Result::Ok(ct) => {
+                            let enc_wire = BackupEncryptedWire {
+                                app: "PwdMngr",
+                                format_version: 1,
+                                encrypted: true,
+                                created_at: now_utc,
+                                kdf_algorithm: "argon2id",
+                                kdf_salt: base64_encode(kdf_salt),
+                                kdf_memory_kib: kdf_memory_kib,
+                                kdf_iterations: kdf_iterations,
+                                kdf_parallelism: kdf_parallelism,
+                                cipher: "xchacha20poly1305",
+                                nonce: base64_encode(nonce),
+                                ciphertext: base64_encode(ct),
+                            };
+                            Result::Ok(BackupExportResult {
+                                file_json: json_encode(enc_wire),
+                                watermark: protocol.BackupWatermark {
+                                    generation: generation,
+                                    exported_server_seq: last_seq,
+                                    included_outbox_max_seq: outbox_max_seq,
+                                },
+                                created_at: now_utc,
+                                entry_count: list_len(entries),
+                                bank_count: list_len(banks),
+                            })
+                        },
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Offline header inspection (A12, B6): determines Plaintext vs Encrypted (extracting KDF params)
+/// or rejects malformed/unknown/future backup formats WITHOUT revealing unverified contents.
+export fn inspect_backup_header(file_json: string) -> BackupHeaderInfo {
+    let parsed: Result<JsonValue, JsonError> = json_parse(file_json);
+    match parsed {
+        Result::Err(_) => BackupHeaderInfo::Invalid("invalid_json"),
+        Result::Ok(root) => {
+            if !json_is_object(root) {
+                BackupHeaderInfo::Invalid("invalid_json")
+            } else {
+                let app_opt = json_as_string(json_field(root, "app"));
+                if app_opt != Option::Some("PwdMngr") {
+                    BackupHeaderInfo::Invalid("not_pwdmngr_backup")
+                } else {
+                    let ver_res: Result<i64, JsonError> = json_decode(json_field(root, "formatVersion"));
+                    match ver_res {
+                        Result::Err(_) => BackupHeaderInfo::Invalid("invalid_format_version"),
+                        Result::Ok(ver) => {
+                            if ver > 1 {
+                                BackupHeaderInfo::Invalid("unsupported_future_version")
+                            } else if ver < 0 {
+                                BackupHeaderInfo::Invalid("invalid_format_version")
+                            } else if ver == 0 {
+                                // B6 legacy v0 plaintext format
+                                BackupHeaderInfo::Plaintext(0)
+                            } else {
+                                let enc_res: Result<bool, JsonError> = json_decode(json_field(root, "encrypted"));
+                                match enc_res {
+                                    Result::Err(_) => BackupHeaderInfo::Invalid("invalid_encrypted_flag"),
+                                    Result::Ok(is_enc) => {
+                                        if !is_enc {
+                                            BackupHeaderInfo::Plaintext(ver)
+                                        } else {
+                                            let enc_wire: Result<BackupEncryptedWire, JsonError> = json_parse(file_json);
+                                            match enc_wire {
+                                                Result::Err(_) => BackupHeaderInfo::Invalid("invalid_encrypted_envelope"),
+                                                Result::Ok(w) => {
+                                                    if w.kdf_algorithm != "argon2id" || w.cipher != "xchacha20poly1305" {
+                                                        BackupHeaderInfo::Invalid("unsupported_cipher_or_kdf")
+                                                    } else if w.kdf_memory_kib < 256
+                                                        || w.kdf_memory_kib > 262144
+                                                        || w.kdf_iterations < 1
+                                                        || w.kdf_iterations > 20
+                                                        || w.kdf_parallelism < 1
+                                                        || w.kdf_parallelism > 4
+                                                    {
+                                                        BackupHeaderInfo::Invalid("invalid_kdf_params")
+                                                    } else {
+                                                        match base64_decode(w.kdf_salt) {
+                                                            Result::Err(_) => BackupHeaderInfo::Invalid("invalid_kdf_salt"),
+                                                            Result::Ok(salt_bytes) => {
+                                                                if bytes_len(salt_bytes) < 16 {
+                                                                    BackupHeaderInfo::Invalid("invalid_kdf_salt")
+                                                                } else {
+                                                                    BackupHeaderInfo::Encrypted(
+                                                                        ver,
+                                                                        salt_bytes,
+                                                                        w.kdf_memory_kib,
+                                                                        w.kdf_iterations,
+                                                                        w.kdf_parallelism,
+                                                                    )
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    },
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        },
+    }
+}
+
+struct BankValAcc {
+    error: Option<string>,
+    bank_map: Map<string, vault_domain.BankPayload>,
+    archived_count: i64,
+}
+
+struct EntryValAcc {
+    error: Option<string>,
+    seen_ids: Map<string, bool>,
+}
+
+fn validate_backup_contents(
+    format_version: i64,
+    created_at: Instant,
+    encrypted: bool,
+    banks: List<BackupBankItem>,
+    entries: List<BackupEntryItem>,
+) -> Result<ValidatedBackup, string> {
+    let empty_bm: Map<string, vault_domain.BankPayload> = map_empty();
+    let b_acc = for b in banks fold acc = BankValAcc { error: Option::None, bank_map: empty_bm, archived_count: 0 } {
+        match acc.error {
+            Option::Some(_) => acc,
+            Option::None => {
+                let bid_s = uuid_to_string(b.bank_id);
+                if map_contains(acc.bank_map, bid_s) {
+                    acc with { error: Option::Some("duplicate_bank_id") }
+                } else {
+                    let bp = vault_domain.BankPayload {
+                        schema_version: 1,
+                        name: b.name,
+                        archived: b.archived,
+                    };
+                    match vault_domain.validate_and_encode_bank(bp) {
+                        Result::Err(err) => acc with { error: Option::Some(err) },
+                        Result::Ok(_) => BankValAcc {
+                            error: Option::None,
+                            bank_map: map_set(acc.bank_map, bid_s, bp),
+                            archived_count: acc.archived_count + (if b.archived { 1 } else { 0 }),
+                        },
+                    }
+                }
+            },
+        }
+    };
+
+    match b_acc.error {
+        Option::Some(err) => Result::Err(err),
+        Option::None => {
+            let empty_seen: Map<string, bool> = map_empty();
+            let e_acc = for e in entries fold acc = EntryValAcc { error: Option::None, seen_ids: empty_seen } {
+                match acc.error {
+                    Option::Some(_) => acc,
+                    Option::None => {
+                        let eid_s = uuid_to_string(e.entry_id);
+                        if map_contains(acc.seen_ids, eid_s) {
+                            acc with { error: Option::Some("duplicate_entry_id") }
+                        } else {
+                            // Pass Option::Some(e.payload) so archived banks already linked to cards are accepted (A16),
+                            // while any missing/dangling bank_id fails with "unknown_bank" -> "dangling_bank_reference"!
+                            match vault_domain.validate_and_encode_entry(
+                                e.payload,
+                                b_acc.bank_map,
+                                Option::Some(e.payload),
+                            ) {
+                                Result::Err(err) => {
+                                    let mapped = if err == "unknown_bank" {
+                                        "dangling_bank_reference"
+                                    } else {
+                                        err
+                                    };
+                                    acc with { error: Option::Some(mapped) }
+                                },
+                                Result::Ok(_) => EntryValAcc {
+                                    error: Option::None,
+                                    seen_ids: map_set(acc.seen_ids, eid_s, true),
+                                },
+                            }
+                        }
+                    },
+                }
+            };
+
+            match e_acc.error {
+                Option::Some(err) => Result::Err(err),
+                Option::None => Result::Ok(ValidatedBackup {
+                    format_version: format_version,
+                    created_at: created_at,
+                    encrypted: encrypted,
+                    entry_count: list_len(entries),
+                    bank_count: list_len(banks),
+                    archived_bank_count: b_acc.archived_count,
+                    banks: banks,
+                    entries: entries,
+                }),
+            }
+        },
+    }
+}
+
+/// Full offline validation of a plaintext JSON backup (supports v1 current and B6 v0 legacy).
+/// Never mutates the vault.
+export fn validate_plaintext_backup(file_json: string) -> Result<ValidatedBackup, string> {
+    match inspect_backup_header(file_json) {
+        BackupHeaderInfo::Invalid(code) => Result::Err(code),
+        BackupHeaderInfo::Encrypted(_, _, _, _, _) => Result::Err("backup_is_encrypted"),
+        BackupHeaderInfo::Plaintext(ver) => {
+            if ver == 0 {
+                // B6: Legacy v0 format migration
+                let parsed_v0: Result<LegacyBackupV0Wire, JsonError> = json_parse(file_json);
+                match parsed_v0 {
+                    Result::Err(_) => Result::Err("invalid_legacy_backup_schema"),
+                    Result::Ok(w) => {
+                        let migrated_banks: List<BackupBankItem> = for b in w.banks {
+                            BackupBankItem {
+                                bank_id: b.bank_id,
+                                name: b.name,
+                                archived: b.archived,
+                                edited_at: w.created_at,
+                            }
+                        };
+                        validate_backup_contents(0, w.created_at, false, migrated_banks, w.entries)
+                    },
+                }
+            } else {
+                let parsed_v1: Result<BackupPlaintextWire, JsonError> = json_parse(file_json);
+                match parsed_v1 {
+                    Result::Err(_) => Result::Err("invalid_backup_schema"),
+                    Result::Ok(w) => validate_backup_contents(w.format_version, w.created_at, false, w.banks, w.entries),
+                }
+            }
+        },
+    }
+}
+
+/// Full offline validation of an encrypted v1 JSON backup (A12, A41, B6).
+/// Verifies AEAD tag & header-body binding BEFORE returning creation date or entry count.
+/// Never enforces newer A41 password-creation rules on import.
+export fn validate_encrypted_backup(
+    file_json: string,
+    kdf_output: Bytes,
+) -> Result<ValidatedBackup, string> {
+    if bytes_len(kdf_output) != 32 {
+        Result::Err("invalid_kdf_output")
+    } else {
+        match inspect_backup_header(file_json) {
+            BackupHeaderInfo::Invalid(code) => Result::Err(code),
+            BackupHeaderInfo::Plaintext(_) => Result::Err("backup_is_plaintext"),
+            BackupHeaderInfo::Encrypted(ver, salt_bytes, _, _, _) => {
+                let parsed: Result<BackupEncryptedWire, JsonError> = json_parse(file_json);
+                match parsed {
+                    Result::Err(_) => Result::Err("invalid_encrypted_envelope"),
+                    Result::Ok(w) => match base64_decode(w.nonce) {
+                        Result::Err(_) => Result::Err("invalid_nonce"),
+                        Result::Ok(nonce_bytes) => match base64_decode(w.ciphertext) {
+                            Result::Err(_) => Result::Err("invalid_ciphertext"),
+                            Result::Ok(ct_bytes) => match derive_backup_key(kdf_output, salt_bytes) {
+                                Result::Err(_) => Result::Err("kdf_derive_failed"),
+                                Result::Ok(key) => {
+                                    let aad = backup_aad(ver, w.created_at);
+                                    match aead_open(key, nonce_bytes, aad, ct_bytes) {
+                                        Result::Err(_) => Result::Err("wrong_backup_password_or_corrupt"),
+                                        Result::Ok(pt_bytes) => match bytes_utf8(pt_bytes) {
+                                            Option::None => Result::Err("corrupt_backup_utf8"),
+                                            Option::Some(pt_json) => {
+                                                let inner: Result<BackupPlaintextWire, JsonError> = json_parse(pt_json);
+                                                match inner {
+                                                    Result::Err(_) => Result::Err("invalid_backup_schema"),
+                                                    Result::Ok(inner_w) => {
+                                                        if inner_w.app != "PwdMngr"
+                                                            || inner_w.format_version != ver
+                                                            || inner_w.created_at != w.created_at
+                                                        {
+                                                            Result::Err("backup_header_mismatch")
+                                                        } else {
+                                                            validate_backup_contents(
+                                                                ver,
+                                                                inner_w.created_at,
+                                                                true,
+                                                                inner_w.banks,
+                                                                inner_w.entries,
+                                                            )
+                                                        }
+                                                    },
+                                                }
+                                            },
+                                        },
+                                    }
+                                },
+                            },
+                        },
+                    },
+                }
+            },
+        }
+    }
+}
+
+// --- §5 / B5 / R8 Backup Reminder (7-day cycle, 1-week snooze, post-restore reset) ---
+
+fn ticks_per_day() -> i64 {
+    864000000000
+}
+
+fn seven_days_ticks() -> i64 {
+    6048000000000
+}
+
+/// Compute exact 7-day snooze deadline from `now_utc`.
+export fn compute_backup_snooze_until(now_utc: Instant) -> Instant {
+    let target = instant_to_ticks(now_utc) + seven_days_ticks();
+    match instant_from_ticks(target) {
+        Result::Ok(ts) => ts,
+        Result::Err(_) => now_utc,
+    }
+}
+
+/// B5 / R8 / §5: Evaluate whether the non-blocking 7-day in-app backup reminder should appear.
+/// - No saved entries => no reminder.
+/// - Covered by synced backup, restore baseline, or local export watermark => no reminder.
+/// - Snoozed until a future timestamp => no reminder until snooze expires.
+/// - Baseline starts at max(last_restore_at, last_confirmed_backup_at), or first_saved_at if none.
+export fn evaluate_backup_reminder(
+    rem: BackupReminderState,
+    now_utc: Instant,
+) -> BackupReminderDecision {
+    if !rem.has_saved_entries {
+        BackupReminderDecision {
+            show_reminder: false,
+            days_since_baseline: 0,
+            snoozed: false,
+            reason: "no_entries",
+        }
+    } else if rem.is_covered {
+        BackupReminderDecision {
+            show_reminder: false,
+            days_since_baseline: 0,
+            snoozed: false,
+            reason: "covered",
+        }
+    } else {
+        let is_snoozed = match rem.snoozed_until {
+            Option::Some(until) => now_utc < until,
+            Option::None => false,
+        };
+        let baseline_opt = match rem.last_restore_at {
+            Option::Some(lr) => match rem.last_confirmed_backup_at {
+                Option::Some(lb) => if lr >= lb { Option::Some(lr) } else { Option::Some(lb) },
+                Option::None => Option::Some(lr),
+            },
+            Option::None => match rem.last_confirmed_backup_at {
+                Option::Some(lb) => Option::Some(lb),
+                Option::None => rem.first_saved_at,
+            },
+        };
+        let elapsed_ticks = match baseline_opt {
+            Option::Some(base) => {
+                let diff = instant_to_ticks(now_utc) - instant_to_ticks(base);
+                if diff > 0 { diff } else { 0 }
+            },
+            Option::None => 0,
+        };
+        let days = elapsed_ticks / ticks_per_day();
+        if is_snoozed {
+            BackupReminderDecision {
+                show_reminder: false,
+                days_since_baseline: days,
+                snoozed: true,
+                reason: "snoozed",
+            }
+        } else if elapsed_ticks >= seven_days_ticks() {
+            BackupReminderDecision {
+                show_reminder: true,
+                days_since_baseline: days,
+                snoozed: false,
+                reason: "reminder_due",
+            }
+        } else {
+            BackupReminderDecision {
+                show_reminder: false,
+                days_since_baseline: days,
+                snoozed: false,
+                reason: "within_7_days",
+            }
+        }
+    }
+}
