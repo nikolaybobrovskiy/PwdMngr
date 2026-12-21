@@ -9,16 +9,20 @@ export interface ExclusiveLockHandle {
   release(): void;
 }
 
-const LOCK_NAME = "pwdmngr:active-unlocked-session";
+export interface ExclusiveLockProvider {
+  tryAcquire(lockName?: string): Promise<ExclusiveLockHandle>;
+}
 
-export function tryAcquireExclusiveUnlockLock(): Promise<ExclusiveLockHandle> {
+const DEFAULT_LOCK_NAME = "pwdmngr:active-unlocked-session";
+
+export function tryAcquireExclusiveUnlockLock(lockName = DEFAULT_LOCK_NAME): Promise<ExclusiveLockHandle> {
   if (typeof navigator === "undefined" || !("locks" in navigator)) {
     return Promise.resolve({ acquired: true, release() {} });
   }
   return new Promise((resolve) => {
     let releaseFn: (() => void) | null = null;
     navigator.locks
-      .request(LOCK_NAME, { mode: "exclusive", ifAvailable: true }, (lock) => {
+      .request(lockName, { mode: "exclusive", ifAvailable: true }, (lock) => {
         if (!lock) {
           resolve({ acquired: false, release() {} });
           return;
@@ -41,4 +45,36 @@ export function tryAcquireExclusiveUnlockLock(): Promise<ExclusiveLockHandle> {
         resolve({ acquired: false, release() {} });
       });
   });
+}
+
+export const browserTabLockProvider: ExclusiveLockProvider = {
+  tryAcquire: tryAcquireExclusiveUnlockLock,
+};
+
+/**
+ * Deterministic in-memory exclusive lock broker for testing multi-tab A11 races in Node 24.
+ */
+export class InMemoryTabLockBroker implements ExclusiveLockProvider {
+  private readonly held = new Set<string>();
+
+  async tryAcquire(lockName = DEFAULT_LOCK_NAME): Promise<ExclusiveLockHandle> {
+    if (this.held.has(lockName)) {
+      return { acquired: false, release() {} };
+    }
+    this.held.add(lockName);
+    let released = false;
+    return {
+      acquired: true,
+      release: () => {
+        if (!released) {
+          released = true;
+          this.held.delete(lockName);
+        }
+      },
+    };
+  }
+
+  isLocked(lockName = DEFAULT_LOCK_NAME): boolean {
+    return this.held.has(lockName);
+  }
 }

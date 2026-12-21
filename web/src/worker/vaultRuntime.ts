@@ -5,6 +5,8 @@ import {
   type ClientCore,
   type ClientEvent,
   type ClientState,
+  type crypto_format_GeneratedPassword,
+  type crypto_format_PasswordGenOptions,
   type HostEffect,
   type protocol_EncryptedEnvelope,
   type protocol_OpKind,
@@ -13,8 +15,30 @@ import {
   type protocol_PullEntryRow,
   type protocol_PushOpResult,
   type protocol_StatusSnapshot,
+  type vault_domain_BankChoice,
+  type vault_domain_BankPayload,
+  type vault_domain_DraftConflictStatus,
+  type vault_domain_DraftMeta,
+  type vault_domain_DraftPayload,
+  type vault_domain_DraftSaveDecision,
+  type vault_domain_DraftSaveIntent,
+  type vault_domain_DraftStatusItem,
+  type vault_domain_EntryType,
+  type vault_domain_IndexedBank,
+  type vault_domain_IndexedEntry,
+  type vault_domain_LockTimerAction,
+  type vault_domain_LockTimerPolicy,
+  type vault_domain_SavedEntrySummary,
+  type vault_domain_SearchResponse,
+  type vault_domain_SignOutCheckResult,
+  type vault_domain_VaultEntryPayload,
 } from "../../../generated/ak0/ClientCore/ClientCore.ts";
-import type { AccountStore, SignedPendingOp } from "../adapters/idb.ts";
+import {
+  DEFAULT_LOCK_POLICY,
+  type AccountStore,
+  type SignedPendingOp,
+  type StoredDraftRecord,
+} from "../adapters/idb.ts";
 import { deriveArgon2idDisposable, type KdfParams } from "../adapters/kdf.ts";
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -78,6 +102,23 @@ export class VaultRuntime {
   private storageChain: Promise<void> = Promise.resolve();
   private online = true;
 
+  // Slice 1B in-memory unlocked caches & timers (cleared immediately on ClearVaultMemory / lock)
+  private readonly decryptedEntries = new Map<string, vault_domain_IndexedEntry>();
+  private readonly decryptedBanks = new Map<string, vault_domain_IndexedBank>();
+  private readonly decryptedDrafts = new Map<string, vault_domain_DraftPayload>();
+  private readonly recentEntryIds: string[] = [];
+  private lastGeneratedPasswordPreview: crypto_format_GeneratedPassword | null = null;
+  private lockPolicy: vault_domain_LockTimerPolicy = { ...DEFAULT_LOCK_POLICY };
+  private lastUserActivityMs: number;
+  private hiddenSinceMs: number | null = null;
+  private privacyHidden = false;
+  private consecutiveSyncErrors = 0;
+  private lastGuardedSaveConflict: {
+    readonly conflict: "Outdated" | "Deleted" | "DraftAlreadyConsumed";
+    readonly currentServerVersion: number;
+  } | null = null;
+  private lastCommittedEntryId: string | null = null;
+
   constructor(config: VaultRuntimeConfig) {
     this.core = config.core;
     this.store = config.store;
@@ -89,6 +130,27 @@ export class VaultRuntime {
     this.onStateChange = config.onStateChange;
     this.state = config.initialState;
     this.pendingSignature = config.initialPendingSignature ?? null;
+    this.lastUserActivityMs = this.now().getTime();
+  }
+
+  private consumeGuardedSaveConflict(): {
+    readonly conflict: "Outdated" | "Deleted" | "DraftAlreadyConsumed";
+    readonly currentServerVersion: number;
+  } | null {
+    const c = this.lastGuardedSaveConflict;
+    this.lastGuardedSaveConflict = null;
+    return c;
+  }
+
+  private clearInMemorySecrets(): void {
+    this.vaultKeyB64 = null;
+    this.decryptedEntries.clear();
+    this.decryptedBanks.clear();
+    this.decryptedDrafts.clear();
+    this.recentEntryIds.length = 0;
+    this.lastGeneratedPasswordPreview = null;
+    this.hiddenSinceMs = null;
+    this.privacyHidden = false;
   }
 
   getState(): ClientState {
@@ -120,7 +182,11 @@ export class VaultRuntime {
     this.vaultKeyB64 = vaultKeyB64;
     this.dispatch({ kind: "UnlockSucceeded" });
     if (this.state.mode !== "Unlocked" && this.state.mode !== "RestoreReadOnly") {
-      this.vaultKeyB64 = null;
+      this.clearInMemorySecrets();
+    } else {
+      this.lastUserActivityMs = this.now().getTime();
+      this.hiddenSinceMs = null;
+      this.privacyHidden = false;
     }
     return this.state;
   }
@@ -471,6 +537,517 @@ export class VaultRuntime {
     return this.state;
   }
 
+  /** A9: Re-read live outbox & draft counts from storage immediately before showing sign-out warning. */
+  async checkSignOutLive(): Promise<vault_domain_SignOutCheckResult> {
+    await this.storageChain;
+    const { outboxCount, draftCount } = await this.store.countLocalWork();
+    return this.core.checkSignOutWarning(outboxCount, draftCount);
+  }
+
+  /** A8/A9: Recheck live counts immediately before removal and execute offline sign-out. */
+  async signOutLive(confirmDiscard: boolean): Promise<{
+    readonly state: ClientState;
+    readonly check: vault_domain_SignOutCheckResult;
+  }> {
+    await this.storageChain;
+    const { outboxCount, draftCount } = await this.store.countLocalWork();
+    this.state = { ...this.state, outboxCount };
+    const check = this.core.checkSignOutWarning(outboxCount, draftCount);
+    this.dispatch({ kind: "SignOutRequested", draftCount, confirmDiscard });
+    await this.whenIdle();
+    return { state: this.state, check };
+  }
+
+  // --- Slice 1B: Unlocked In-WASM Cache, 7 Entry Types, A16 Banks, Search, Drafts, Generator & Timers ---
+
+  /** Decrypt live entries, banks, and local drafts into in-memory caches while unlocked. */
+  async hydrateUnlockedCache(): Promise<void> {
+    if (!this.vaultKeyB64) {
+      this.clearInMemorySecrets();
+      return;
+    }
+    this.lockPolicy = await this.store.getLockPolicy();
+    const [records, storedDrafts] = await Promise.all([
+      this.store.listEntries(),
+      this.store.listDrafts(),
+    ]);
+    this.decryptedEntries.clear();
+    this.decryptedBanks.clear();
+    this.decryptedDrafts.clear();
+
+    for (const r of records) {
+      if (r.isDeleted || !r.envelope) continue;
+      const opened = this.core.openVaultEntry(
+        this.vaultKeyB64,
+        this.state.accountId,
+        this.state.generation,
+        r.entryId,
+        r.opKind,
+        r.envelope,
+      );
+      if (!opened.ok) continue;
+      if (r.opKind === "UpsertBank") {
+        const decoded = this.core.decodeVaultBank(opened.value);
+        if (decoded.ok) {
+          this.decryptedBanks.set(r.entryId, {
+            bankId: r.entryId,
+            changeSeq: r.changeSeq,
+            payload: decoded.value,
+          });
+        }
+      } else if (r.opKind === "UpsertEntry") {
+        const decoded = this.core.decodeVaultEntry(opened.value);
+        if (decoded.ok) {
+          this.decryptedEntries.set(r.entryId, {
+            entryId: r.entryId,
+            changeSeq: r.changeSeq,
+            editedAt: r.editedAt,
+            payload: decoded.value,
+          });
+        }
+      }
+    }
+
+    for (const d of storedDrafts) {
+      const opened = this.core.openLocalDraft(
+        this.vaultKeyB64,
+        this.state.accountId,
+        this.state.generation,
+        d.draftId,
+        d.envelope,
+      );
+      if (!opened.ok) continue;
+      const parsedEntry = this.core.decodeVaultEntry(opened.value);
+      if (!parsedEntry.ok) continue;
+      this.decryptedDrafts.set(d.draftId, {
+        draftId: d.draftId,
+        targetEntryId: d.targetEntryId,
+        baseServerVersion: d.baseServerVersion,
+        updatedAt: d.updatedAt,
+        entry: parsedEntry.value,
+      });
+    }
+  }
+
+  private buildBankPayloadMap(): Record<string, vault_domain_BankPayload> {
+    const out: Record<string, vault_domain_BankPayload> = {};
+    for (const [id, b] of this.decryptedBanks) {
+      out[id] = b.payload;
+    }
+    return out;
+  }
+
+  /** R10: In-WASM EN/RU live search, type filter, favorites-first alphabetical ordering & recents. */
+  searchVault(opts?: {
+    readonly searchText?: string;
+    readonly typeFilter?: vault_domain_EntryType | null;
+    readonly favoritesOnly?: boolean;
+  }): vault_domain_SearchResponse {
+    if (!this.vaultKeyB64) {
+      return { items: [], recents: [] };
+    }
+    const draftsMeta: vault_domain_DraftMeta[] = [...this.decryptedDrafts.values()].map((d) => ({
+      draftId: d.draftId,
+      targetEntryId: d.targetEntryId ?? null,
+      baseServerVersion: d.baseServerVersion,
+      updatedAt: d.updatedAt,
+    }));
+    return this.core.searchVault(
+      [...this.decryptedEntries.values()],
+      [...this.decryptedBanks.values()],
+      draftsMeta,
+      {
+        searchText: opts?.searchText ?? "",
+        typeFilter: opts?.typeFilter ?? null,
+        favoritesOnly: opts?.favoritesOnly ?? false,
+        recentEntryIds: [...this.recentEntryIds],
+      },
+    );
+  }
+
+  /** Open one decrypted entry detail view and record local-only recent access (never triggers sync). */
+  async openEntryDetail(entryId: string): Promise<{
+    readonly entry: vault_domain_IndexedEntry;
+    readonly bankName: string | null;
+    readonly bankArchived: boolean;
+    readonly safeUrl: string | null;
+    readonly draft: vault_domain_DraftPayload | null;
+    readonly conflict: vault_domain_DraftConflictStatus;
+  } | null> {
+    if (!this.vaultKeyB64) return null;
+    const entry = this.decryptedEntries.get(entryId);
+    if (!entry) return null;
+
+    // Update local-only recents MRU (never writes to IDB outbox or server)
+    const prevIdx = this.recentEntryIds.indexOf(entryId);
+    if (prevIdx >= 0) this.recentEntryIds.splice(prevIdx, 1);
+    this.recentEntryIds.unshift(entryId);
+    if (this.recentEntryIds.length > 16) this.recentEntryIds.length = 16;
+
+    let bankName: string | null = null;
+    let bankArchived = false;
+    if (entry.payload.entryType === "PaymentCard" && entry.payload.card?.bankId) {
+      const bank = this.decryptedBanks.get(entry.payload.card.bankId);
+      if (bank) {
+        bankName = bank.payload.name;
+        bankArchived = bank.payload.archived;
+      }
+    }
+    const safeUrl =
+      entry.payload.entryType === "WebsiteLogin" && entry.payload.website
+        ? this.core.validateSafeUrl(entry.payload.website.url)
+        : null;
+
+    let matchingDraft: vault_domain_DraftPayload | null = null;
+    for (const d of this.decryptedDrafts.values()) {
+      if (d.targetEntryId === entryId) {
+        matchingDraft = d;
+        break;
+      }
+    }
+    const storedRow = await this.store.getEntry(entryId);
+    const conflict: vault_domain_DraftConflictStatus = matchingDraft
+      ? this.core.checkDraftConflict(
+          {
+            draftId: matchingDraft.draftId,
+            targetEntryId: matchingDraft.targetEntryId ?? null,
+            baseServerVersion: matchingDraft.baseServerVersion,
+            updatedAt: matchingDraft.updatedAt,
+          },
+          storedRow
+            ? { entryId: storedRow.entryId, isDeleted: storedRow.isDeleted, changeSeq: storedRow.changeSeq }
+            : null,
+        )
+      : { kind: "Clean" };
+
+    return { entry, bankName, bankArchived, safeUrl, draft: matchingDraft, conflict };
+  }
+
+  /** A16: Active banks first (alphabetical), then archived banks (alphabetical). */
+  listManagedBanks(): readonly vault_domain_IndexedBank[] {
+    if (!this.vaultKeyB64) return [];
+    return this.core.listManagedBanks([...this.decryptedBanks.values()]);
+  }
+
+  /** A16: Selectable active banks for a PaymentCard form (plus archived bank if already linked). */
+  listSelectableBanks(currentCardBankId: string | null): readonly vault_domain_BankChoice[] {
+    if (!this.vaultKeyB64) return [];
+    return this.core.listSelectableBanks([...this.decryptedBanks.values()], currentCardBankId);
+  }
+
+  /** A16: Create, rename, archive, or restore a personal bank (ordinary A5 edit; never permanently deleted). */
+  async saveBank(opts: {
+    readonly bankId?: string | null;
+    readonly name: string;
+    readonly archived: boolean;
+    readonly nowUtc?: string;
+  }): Promise<{ readonly ok: true; readonly bankId: string } | { readonly ok: false; readonly code: string }> {
+    if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
+    if (this.state.mode !== "Unlocked") return { ok: false, code: "edits_blocked" };
+    const encoded = this.core.validateAndEncodeVaultBank({
+      schemaVersion: 1,
+      name: opts.name,
+      archived: opts.archived,
+    });
+    if (!encoded.ok) return { ok: false, code: encoded.error };
+    let bankId = opts.bankId ?? null;
+    if (!bankId) {
+      const idRes = this.core.generateNewUuid();
+      if (!idRes.ok) return { ok: false, code: "rng_failed" };
+      bankId = idRes.value;
+    }
+    this.saveEntry(bankId, "UpsertBank", encoded.value, opts.nowUtc);
+    await this.whenIdle();
+    await this.hydrateUnlockedCache();
+    return { ok: true, bankId };
+  }
+
+  /** A7/A25/A26: Encrypt and persist a local-only draft (never synced, never exported). */
+  async saveLocalDraft(
+    draft: vault_domain_DraftPayload,
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string }> {
+    if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
+    const entryJson = JSON.stringify(draft.entry);
+    const sealed = this.core.sealLocalDraft(
+      this.vaultKeyB64,
+      this.state.accountId,
+      this.state.generation,
+      draft.draftId,
+      entryJson,
+    );
+    if (!sealed.ok) return { ok: false, code: `draft_encrypt_${sealed.error}` };
+    const rec: StoredDraftRecord = {
+      draftId: draft.draftId,
+      targetEntryId: draft.targetEntryId ?? null,
+      baseServerVersion: draft.baseServerVersion,
+      updatedAt: draft.updatedAt,
+      envelope: sealed.value,
+    };
+    await this.enqueueStorage(async () => {
+      await this.store.saveDraft(rec);
+    });
+    this.decryptedDrafts.set(draft.draftId, draft);
+    return { ok: true };
+  }
+
+  async discardDraft(draftId: string): Promise<void> {
+    await this.enqueueStorage(async () => {
+      await this.store.deleteDraft(draftId);
+    });
+    this.decryptedDrafts.delete(draftId);
+  }
+
+  getDecryptedDraft(draftId: string): vault_domain_DraftPayload | null {
+    if (!this.vaultKeyB64) return null;
+    return this.decryptedDrafts.get(draftId) ?? null;
+  }
+
+  /** A25/A26: List all preserved drafts with their current conflict status (including deleted entries). */
+  async listDraftStatuses(): Promise<readonly vault_domain_DraftStatusItem[]> {
+    if (!this.vaultKeyB64) return [];
+    const allEntries = await this.store.listEntries();
+    const summaries: vault_domain_SavedEntrySummary[] = allEntries.map((r) => ({
+      entryId: r.entryId,
+      isDeleted: r.isDeleted,
+      changeSeq: r.changeSeq,
+    }));
+    const metas: vault_domain_DraftMeta[] = [...this.decryptedDrafts.values()].map((d) => ({
+      draftId: d.draftId,
+      targetEntryId: d.targetEntryId ?? null,
+      baseServerVersion: d.baseServerVersion,
+      updatedAt: d.updatedAt,
+    }));
+    return this.core.evaluateDraftStatuses(metas, summaries);
+  }
+
+  /**
+   * A7/A16/A17/A25/A26: Validate, guard, encrypt, and atomically commit a draft entry
+   * (deleting the draft inside the same IndexedDB transaction).
+   */
+  async saveDraftEntry(opts: {
+    readonly draft: vault_domain_DraftPayload;
+    readonly intent?: vault_domain_DraftSaveIntent;
+    readonly acknowledgedServerVersion?: number | null;
+    readonly nowUtc?: string;
+  }): Promise<
+    | { readonly ok: true; readonly entryId: string }
+    | { readonly ok: false; readonly decision: vault_domain_DraftSaveDecision }
+    | {
+        readonly ok: false;
+        readonly txConflict: "Outdated" | "Deleted" | "DraftAlreadyConsumed";
+        readonly currentServerVersion: number;
+      }
+  > {
+    if (!this.vaultKeyB64) {
+      return { ok: false, decision: { kind: "Rejected", code: "vault_locked" } };
+    }
+    const intent = opts.intent ?? "NormalSave";
+    const targetId = opts.draft.targetEntryId ?? null;
+    const storedRow = targetId ? await this.store.getEntry(targetId) : null;
+    const savedSummary: vault_domain_SavedEntrySummary | null = storedRow
+      ? { entryId: storedRow.entryId, isDeleted: storedRow.isDeleted, changeSeq: storedRow.changeSeq }
+      : null;
+    const existingEntry = targetId ? (this.decryptedEntries.get(targetId)?.payload ?? null) : null;
+    const banksMap = this.buildBankPayloadMap();
+    const canMutate = this.state.mode === "Unlocked";
+
+    // Pre-evaluate decision synchronously in AK0 to surface exact A25/A26 UI decisions cleanly
+    const decision = this.core.planDraftSaveAction(
+      canMutate,
+      opts.draft,
+      savedSummary,
+      existingEntry,
+      banksMap,
+      intent,
+      opts.acknowledgedServerVersion ?? null,
+    );
+    if (
+      decision.kind === "Rejected" ||
+      decision.kind === "RequireOutdatedConfirm" ||
+      decision.kind === "RequireDeletedAction"
+    ) {
+      return { ok: false, decision };
+    }
+
+    this.lastGuardedSaveConflict = null;
+    this.lastCommittedEntryId = null;
+    const fallbackEntryId =
+      decision.kind === "CommitOverwrite" ? decision.entryId : decision.newEntryId;
+
+    // Route actual state transition & encryption through AK0 client_step -> CommitGuardedLocalSave
+    this.dispatch({
+      kind: "SaveDraftRequested",
+      draft: opts.draft,
+      saved: savedSummary,
+      existingEntry,
+      banks: banksMap,
+      intent,
+      acknowledgedServerVersion: opts.acknowledgedServerVersion ?? null,
+      vaultKey: this.vaultKeyB64,
+      nowUtc: opts.nowUtc ?? this.isoNow(),
+    });
+    await this.whenIdle();
+
+    const txConflict = this.consumeGuardedSaveConflict();
+    if (txConflict) {
+      return {
+        ok: false,
+        txConflict: txConflict.conflict,
+        currentServerVersion: txConflict.currentServerVersion,
+      };
+    }
+
+    await this.hydrateUnlockedCache();
+    return { ok: true, entryId: this.lastCommittedEntryId ?? fallbackEntryId };
+  }
+
+  /** Offline CSPRNG password generator (discarded on lock/hide; zero history). */
+  generatePassword(
+    opts: crypto_format_PasswordGenOptions,
+  ):
+    | { readonly ok: true; readonly generated: crypto_format_GeneratedPassword }
+    | { readonly ok: false; readonly code: string } {
+    if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
+    const res = this.core.generateVaultPassword(opts);
+    if (!res.ok) return { ok: false, code: res.error };
+    this.lastGeneratedPasswordPreview = res.value;
+    return { ok: true, generated: res.value };
+  }
+
+  getPasswordGeneratorPreview(): crypto_format_GeneratedPassword | null {
+    return this.vaultKeyB64 ? this.lastGeneratedPasswordPreview : null;
+  }
+
+  clearPasswordGeneratorPreview(): void {
+    this.lastGeneratedPasswordPreview = null;
+  }
+
+  // --- B12 / R7 Wall-Clock Lock Timers & Privacy Curtain ---
+
+  getLockPolicy(): vault_domain_LockTimerPolicy {
+    return { ...this.lockPolicy };
+  }
+
+  async setLockPolicy(
+    policy: vault_domain_LockTimerPolicy,
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string }> {
+    const validated = this.core.validateVaultLockPolicy(policy);
+    if (!validated.ok) return { ok: false, code: validated.error };
+    this.lockPolicy = validated.value;
+    await this.enqueueStorage(async () => {
+      await this.store.setLockPolicy(validated.value);
+    });
+    return { ok: true };
+  }
+
+  isPrivacyHidden(): boolean {
+    return this.privacyHidden;
+  }
+
+  /** Record genuine user interaction (NEVER called by sync polling — A24). */
+  recordUserActivity(nowMs?: number): void {
+    if (!this.vaultKeyB64) return;
+    this.lastUserActivityMs = nowMs ?? this.now().getTime();
+  }
+
+  /** B12/R7: Immediately hide secrets and discard transient generator previews on app switch. */
+  onVisibilityHidden(nowMs?: number): vault_domain_LockTimerAction {
+    const t = nowMs ?? this.now().getTime();
+    this.lastGeneratedPasswordPreview = null;
+    if (!this.vaultKeyB64) {
+      this.privacyHidden = false;
+      this.hiddenSinceMs = null;
+      return "StayUnlocked";
+    }
+    this.privacyHidden = true;
+    this.hiddenSinceMs = t;
+    const action = this.core.evaluateVaultLockTimers(
+      this.lockPolicy,
+      {
+        lastUserActivityMs: this.lastUserActivityMs,
+        hiddenSinceMs: this.hiddenSinceMs,
+        isUnlocked: true,
+      },
+      t,
+    );
+    if (action === "LockBackgroundExpired" || action === "LockIdleExpired") {
+      this.lock();
+    }
+    return action;
+  }
+
+  /**
+   * B12/R7: Recheck wall-clock elapsed time on app return BEFORE unmasking.
+   * Before timeout -> resumes same screen with edits intact & secrets masked.
+   * After timeout -> locks immediately (preserving encrypted drafts in IDB).
+   */
+  onVisibilityVisible(nowMs?: number): vault_domain_LockTimerAction {
+    const t = nowMs ?? this.now().getTime();
+    if (!this.vaultKeyB64) {
+      this.privacyHidden = false;
+      this.hiddenSinceMs = null;
+      return "StayUnlocked";
+    }
+    const action = this.core.evaluateVaultLockTimers(
+      this.lockPolicy,
+      {
+        lastUserActivityMs: this.lastUserActivityMs,
+        hiddenSinceMs: this.hiddenSinceMs,
+        isUnlocked: true,
+      },
+      t,
+    );
+    if (action === "LockBackgroundExpired" || action === "LockIdleExpired") {
+      this.lock();
+      return action;
+    }
+    this.hiddenSinceMs = null;
+    this.privacyHidden = false;
+    // A24: Check for remote changes on app return (without resetting idle timer)
+    this.triggerSync();
+    return "StayUnlocked";
+  }
+
+  /** Periodic timer check; never resets `lastUserActivityMs`. */
+  checkIdleTimer(nowMs?: number): vault_domain_LockTimerAction {
+    const t = nowMs ?? this.now().getTime();
+    if (!this.vaultKeyB64) return "StayUnlocked";
+    const action = this.core.evaluateVaultLockTimers(
+      this.lockPolicy,
+      {
+        lastUserActivityMs: this.lastUserActivityMs,
+        hiddenSinceMs: this.hiddenSinceMs,
+        isUnlocked: true,
+      },
+      t,
+    );
+    if (action === "LockBackgroundExpired" || action === "LockIdleExpired") {
+      this.lock();
+    }
+    return action;
+  }
+
+  // --- A24 Sync Polling & Backoff ---
+
+  getConsecutiveSyncErrors(): number {
+    return this.consecutiveSyncErrors;
+  }
+
+  getNextPollDelayMs(): number {
+    return this.core.nextSyncPollDelayMs(this.consecutiveSyncErrors);
+  }
+
+  /** A24: 60-second unlocked poll tick (never resets idle lock timer!). */
+  pollTick(): void {
+    this.triggerSync();
+  }
+
+  /** A24: Explicit Sync Now button resets error backoff and triggers sync. */
+  triggerSyncNow(): void {
+    this.consecutiveSyncErrors = 0;
+    this.triggerSync();
+  }
+
   dispatch(ev: ClientEvent): void {
     this.eventQueue.push(ev);
     if (!this.draining) {
@@ -525,7 +1102,7 @@ export class VaultRuntime {
   private handleEffect(eff: HostEffect): void {
     switch (eff.kind) {
       case "ClearVaultMemory":
-        this.vaultKeyB64 = null;
+        this.clearInMemorySecrets();
         return;
 
       case "CancelOp": {
@@ -550,6 +1127,58 @@ export class VaultRuntime {
         this.enqueueStorage(async () => {
           try {
             const res = await this.store.commitLocalSave(eff.syncOp);
+            this.lastCommittedEntryId = eff.syncOp.entryId;
+            if (this.vaultKeyB64) await this.hydrateUnlockedCache();
+            this.dispatch({
+              kind: "IdbCommitFinished",
+              opId: eff.opId,
+              epoch: eff.epoch,
+              ok: true,
+              outboxCount: res.outboxCount,
+              outboxMaxSeq: res.outboxMaxSeq,
+            });
+          } catch {
+            this.dispatch({
+              kind: "IdbCommitFinished",
+              opId: eff.opId,
+              epoch: eff.epoch,
+              ok: false,
+              outboxCount: this.state.outboxCount,
+              outboxMaxSeq: this.state.outboxMaxSeq,
+            });
+          }
+        });
+        return;
+
+      case "CommitGuardedLocalSave":
+        this.enqueueStorage(async () => {
+          try {
+            const res = await this.store.commitGuardedLocalSave(eff.syncOp, {
+              deleteDraftId: eff.deleteDraftId,
+              expectedServerVersion: eff.expectedServerVersion ?? null,
+              requireNotDeleted: eff.requireNotDeleted,
+              requireDraftExists: eff.requireDraftExists,
+            });
+            if (!res.ok) {
+              this.lastGuardedSaveConflict = {
+                conflict: res.conflict,
+                currentServerVersion: res.currentServerVersion,
+              };
+              const code = `draft_save_conflict_${res.conflict.toLowerCase()}`;
+              this.notifications.push(code);
+              this.onNotify?.(code);
+              this.dispatch({
+                kind: "IdbCommitFinished",
+                opId: eff.opId,
+                epoch: eff.epoch,
+                ok: false,
+                outboxCount: this.state.outboxCount,
+                outboxMaxSeq: this.state.outboxMaxSeq,
+              });
+              return;
+            }
+            this.lastCommittedEntryId = eff.syncOp.entryId;
+            if (this.vaultKeyB64) await this.hydrateUnlockedCache();
             this.dispatch({
               kind: "IdbCommitFinished",
               opId: eff.opId,
@@ -580,17 +1209,19 @@ export class VaultRuntime {
       case "CommitPullPage":
         this.enqueueStorage(async () => {
           await this.store.commitPullPage(eff.rows, eff.nextSeq);
+          if (this.vaultKeyB64) await this.hydrateUnlockedCache();
         });
         return;
 
       case "WipePriorGeneration":
         this.enqueueStorage(async () => {
           await this.store.wipePriorGeneration(eff.newGeneration);
+          if (this.vaultKeyB64) await this.hydrateUnlockedCache();
         });
         return;
 
       case "WipeAccountLocal":
-        this.vaultKeyB64 = null;
+        this.clearInMemorySecrets();
         this.pendingSignature = null;
         this.deviceAuthEnrolled = false;
         this.enqueueStorage(async () => {
@@ -624,6 +1255,7 @@ export class VaultRuntime {
               );
               this.activeOps.delete(eff.opId);
               if (!res.ok || !res.data) {
+                this.consecutiveSyncErrors += 1;
                 this.dispatch({
                   kind: "StatusCheckResult",
                   opId: eff.opId,
@@ -633,6 +1265,7 @@ export class VaultRuntime {
                 });
                 return;
               }
+              this.consecutiveSyncErrors = 0;
               this.dispatch({
                 kind: "StatusCheckResult",
                 opId: eff.opId,
@@ -642,6 +1275,7 @@ export class VaultRuntime {
               });
             } catch {
               this.activeOps.delete(eff.opId);
+              this.consecutiveSyncErrors += 1;
               this.dispatch({
                 kind: "StatusCheckResult",
                 opId: eff.opId,

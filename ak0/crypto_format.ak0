@@ -191,6 +191,260 @@ export fn open_entry(
     }
 }
 
+fn draft_aad(account_id: Uuid, generation: i64, draft_id: Uuid) -> Bytes {
+    bytes_from_utf8(
+        str_concat(
+            str_concat("pwdmngr:v1:draft|", uuid_to_string(account_id)),
+            str_concat(
+                str_concat("|", i64_to_string(generation)),
+                str_concat("|", uuid_to_string(draft_id)),
+            ),
+        ),
+    )
+}
+
+/// A7/A25/A26: Encrypt one local-only draft under the vault key with distinct draft AAD.
+/// Drafts are never synced and never exported in backups.
+export fn seal_draft(
+    vault_key: Bytes,
+    account_id: Uuid,
+    generation: i64,
+    draft_id: Uuid,
+    plaintext_json: string,
+) -> Result<SealedBox, CryptoError> {
+    let nonce = csprng_bytes(24)?;
+    let aad = draft_aad(account_id, generation, draft_id);
+    let ct = aead_seal(vault_key, nonce, aad, bytes_from_utf8(plaintext_json))?;
+    Result::Ok(SealedBox { nonce: nonce, ciphertext: ct })
+}
+
+/// Decrypt and authenticate one local-only encrypted draft.
+export fn open_draft(
+    vault_key: Bytes,
+    account_id: Uuid,
+    generation: i64,
+    draft_id: Uuid,
+    nonce: Bytes,
+    ciphertext: Bytes,
+) -> Result<string, CryptoError> {
+    let aad = draft_aad(account_id, generation, draft_id);
+    let pt = aead_open(vault_key, nonce, aad, ciphertext)?;
+    match bytes_utf8(pt) {
+        Option::Some(text) => Result::Ok(text),
+        Option::None => Result::Err(CryptoError::InvalidParameters),
+    }
+}
+
+@json(camel_case)
+export struct PasswordGenOptions {
+    length: i64,
+    include_lower: bool,
+    include_upper: bool,
+    include_digits: bool,
+    include_symbols: bool,
+    exclude_lookalikes: bool,
+}
+
+@json(camel_case)
+export struct GeneratedPassword {
+    password: string,
+    strength_score: i64,
+    strength_rating: string,
+    entropy_bits: i64,
+}
+
+struct UniformDraw {
+    offset: i64,
+    value: i64,
+    accepted: bool,
+}
+
+struct PickAcc {
+    offset: i64,
+    chars: List<string>,
+}
+
+fn next_uniform(buf: Bytes, start_offset: i64, bound: i64) -> UniformDraw {
+    if bound <= 1 {
+        UniformDraw { offset: start_offset, value: 0, accepted: true }
+    } else {
+        let limit = (65536 / bound) * bound;
+        let attempts = [0, 1, 2, 3];
+        let res = for _ in attempts fold acc = UniformDraw { offset: start_offset, value: 0, accepted: false } {
+            if acc.accepted {
+                acc
+            } else {
+                let b0 = rand_byte(buf, acc.offset);
+                let b1 = rand_byte(buf, acc.offset + 1);
+                let raw = (b0 * 256) + b1;
+                if raw < limit {
+                    UniformDraw { offset: acc.offset + 2, value: raw % bound, accepted: true }
+                } else {
+                    UniformDraw { offset: acc.offset + 2, value: raw % bound, accepted: false }
+                }
+            }
+        };
+        res
+    }
+}
+
+fn list_swap_str(xs: List<string>, a: i64, b: i64) -> List<string> {
+    if a == b {
+        xs
+    } else {
+        let va = option_or(list_get(xs, a), "");
+        let vb = option_or(list_get(xs, b), "");
+        let empty: List<string> = [];
+        for idx in list_indices(xs) fold acc = empty {
+            if idx == a {
+                list_push(acc, vb)
+            } else if idx == b {
+                list_push(acc, va)
+            } else {
+                list_push(acc, option_or(list_get(xs, idx), ""))
+            }
+        }
+    }
+}
+
+/// Approximate 100 * log2(pool_size) for alphabet sizes 1..=96 using piecewise linear integer math.
+fn log2_x100(pool_size: i64) -> i64 {
+    if pool_size <= 1 {
+        0
+    } else if pool_size <= 8 {
+        (pool_size * 300) / 8
+    } else if pool_size <= 16 {
+        300 + (((pool_size - 8) * 100) / 8)
+    } else if pool_size <= 32 {
+        400 + (((pool_size - 16) * 100) / 16)
+    } else if pool_size <= 64 {
+        500 + (((pool_size - 32) * 100) / 32)
+    } else {
+        600 + (((pool_size - 64) * 100) / 64)
+    }
+}
+
+fn indices_128() -> List<i64> {
+    let base16 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let blocks8 = [0, 16, 32, 48, 64, 80, 96, 112];
+    let empty: List<i64> = [];
+    for blk in blocks8 fold acc = empty {
+        for off in base16 fold inner = acc {
+            list_push(inner, blk + off)
+        }
+    }
+}
+
+/// Offline CSPRNG password generator (not constrained by A40 master-password rules).
+/// Guarantees >= 1 char from every enabled group, applies lookalike exclusions (1, l, I, 0, O)
+/// throughout, rejects impossible settings, and shuffles uniformly via Fisher-Yates.
+export fn generate_password(opts: PasswordGenOptions) -> Result<GeneratedPassword, string> {
+    let lower_set = if opts.exclude_lookalikes {
+        "abcdefghijkmnopqrstuvwxyz"
+    } else {
+        "abcdefghijklmnopqrstuvwxyz"
+    };
+    let upper_set = if opts.exclude_lookalikes {
+        "ABCDEFGHJKLMNPQRSTUVWXYZ"
+    } else {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    };
+    let digit_set = if opts.exclude_lookalikes {
+        "23456789"
+    } else {
+        "0123456789"
+    };
+    let symbol_set = "!@#$%^&*()-_=+[]{};:,.<>?/~";
+
+    let g0: List<string> = [];
+    let g1 = if opts.include_lower { list_push(g0, lower_set) } else { g0 };
+    let g2 = if opts.include_upper { list_push(g1, upper_set) } else { g1 };
+    let g3 = if opts.include_digits { list_push(g2, digit_set) } else { g2 };
+    let groups = if opts.include_symbols { list_push(g3, symbol_set) } else { g3 };
+
+    let class_count = list_len(groups);
+    if opts.length < 4 || opts.length > 128 {
+        Result::Err("invalid_length")
+    } else if class_count == 0 {
+        Result::Err("no_character_classes_enabled")
+    } else if opts.length < class_count {
+        Result::Err("length_shorter_than_enabled_classes")
+    } else {
+        let pool = for g in groups fold p = "" { str_concat(p, g) };
+        let pool_len = str_len(pool);
+        match csprng_bytes(1024) {
+            Result::Err(_) => Result::Err("rng_failed"),
+            Result::Ok(rand_buf) => {
+                // Step 1: pick 1 guaranteed char from each enabled class
+                let init_chars: List<string> = [];
+                let seeded = for g in groups fold acc = PickAcc { offset: 0, chars: init_chars } {
+                    let g_len = str_len(g);
+                    let draw = next_uniform(rand_buf, acc.offset, g_len);
+                    let ch = option_or(str_char_at(g, draw.value), "");
+                    PickAcc { offset: draw.offset, chars: list_push(acc.chars, ch) }
+                };
+
+                // Step 2: fill remaining positions from combined pool
+                let rem = opts.length - class_count;
+                let filled = for idx in indices_128() fold acc = seeded {
+                    if idx < rem {
+                        let draw = next_uniform(rand_buf, acc.offset, pool_len);
+                        let ch = option_or(str_char_at(pool, draw.value), "");
+                        PickAcc { offset: draw.offset, chars: list_push(acc.chars, ch) }
+                    } else {
+                        acc
+                    }
+                };
+
+                // Step 3: Fisher-Yates shuffle
+                let shuffled = for step in indices_128() fold acc = filled {
+                    if step < opts.length - 1 {
+                        let i = (opts.length - 1) - step;
+                        let draw = next_uniform(rand_buf, acc.offset, i + 1);
+                        PickAcc {
+                            offset: draw.offset,
+                            chars: list_swap_str(acc.chars, i, draw.value),
+                        }
+                    } else {
+                        acc
+                    }
+                };
+
+                let pwd = for ch in shuffled.chars fold s = "" { str_concat(s, ch) };
+                let entropy = (opts.length * log2_x100(pool_len)) / 100;
+                let score = if entropy < 36 {
+                    1
+                } else if entropy < 60 {
+                    2
+                } else if entropy < 80 {
+                    3
+                } else if entropy < 110 {
+                    4
+                } else {
+                    5
+                };
+                let rating = if score == 1 {
+                    "very_weak"
+                } else if score == 2 {
+                    "weak"
+                } else if score == 3 {
+                    "fair"
+                } else if score == 4 {
+                    "strong"
+                } else {
+                    "very_strong"
+                };
+                Result::Ok(GeneratedPassword {
+                    password: pwd,
+                    strength_score: score,
+                    strength_rating: rating,
+                    entropy_bits: entropy,
+                })
+            },
+        }
+    }
+}
+
 fn is_password_blocklisted(password: string) -> bool {
     let low = str_to_lower_unicode(password);
     let weak_terms = [

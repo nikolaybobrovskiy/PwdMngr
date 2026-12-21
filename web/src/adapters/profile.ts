@@ -1,0 +1,145 @@
+/**
+ * A8 Single-Account Profile Guard & B12/R7 Camera/Photo Safety Guards.
+ *
+ * - Enforces at most one local family account per browser profile (A8).
+ * - Immediately stops active media tracks on app switch, lock, or cancel (B12/R7).
+ * - Rejects late-arriving photos / scan inputs if the vault locked while picker was open.
+ */
+
+export interface ActiveLocalProfile {
+  readonly accountId: string;
+  readonly username: string;
+  readonly deviceAuthId: string;
+  readonly apiBaseUrl: string;
+}
+
+export interface KeyValueStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+const PROFILE_STORAGE_KEY = "pwdmngr:v1:active-profile";
+
+export class SingleAccountProfileGuard {
+  private readonly storage: KeyValueStorageLike;
+
+  constructor(storage?: KeyValueStorageLike) {
+    if (storage) {
+      this.storage = storage;
+    } else if (typeof globalThis.localStorage !== "undefined") {
+      this.storage = globalThis.localStorage;
+    } else {
+      const mem = new Map<string, string>();
+      this.storage = {
+        getItem: (k) => mem.get(k) ?? null,
+        setItem: (k, v) => {
+          mem.set(k, v);
+        },
+        removeItem: (k) => {
+          mem.delete(k);
+        },
+      };
+    }
+  }
+
+  getActiveProfile(): ActiveLocalProfile | null {
+    const raw = this.storage.getItem(PROFILE_STORAGE_KEY);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<ActiveLocalProfile>;
+      if (
+        typeof parsed.accountId === "string" &&
+        typeof parsed.username === "string" &&
+        typeof parsed.deviceAuthId === "string" &&
+        typeof parsed.apiBaseUrl === "string"
+      ) {
+        return {
+          accountId: parsed.accountId,
+          username: parsed.username,
+          deviceAuthId: parsed.deviceAuthId,
+          apiBaseUrl: parsed.apiBaseUrl,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A8: Admit an account into this browser profile.
+   * Rejects admitting a different account_id until explicit sign-out & wipe clears the prior profile.
+   */
+  admitAccount(
+    profile: ActiveLocalProfile,
+  ): { readonly ok: true } | { readonly ok: false; readonly code: "another_account_present"; readonly activeAccountId: string } {
+    const existing = this.getActiveProfile();
+    if (existing && existing.accountId !== profile.accountId) {
+      return {
+        ok: false,
+        code: "another_account_present",
+        activeAccountId: existing.accountId,
+      };
+    }
+    this.storage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
+    return { ok: true };
+  }
+
+  clearProfile(): void {
+    this.storage.removeItem(PROFILE_STORAGE_KEY);
+  }
+}
+
+export interface StoppableTrack {
+  stop(): void;
+}
+
+export interface StoppableStream {
+  getTracks(): readonly StoppableTrack[];
+}
+
+/**
+ * B12 / R7: Immediately halts any active camera stream on app switch, lock, or cancel,
+ * and gates photo/scan acceptance on an uninterrupted unlocked session epoch.
+ */
+export class CameraSafetyGuard {
+  private readonly activeStreams = new Set<StoppableStream>();
+  public stoppedTrackCount = 0;
+
+  registerStream(stream: StoppableStream): void {
+    this.activeStreams.add(stream);
+  }
+
+  hasActiveCamera(): boolean {
+    return this.activeStreams.size > 0;
+  }
+
+  stopAll(): number {
+    let stoppedNow = 0;
+    for (const stream of this.activeStreams) {
+      for (const track of stream.getTracks()) {
+        try {
+          track.stop();
+          stoppedNow += 1;
+          this.stoppedTrackCount += 1;
+        } catch {
+          // ignore already-stopped track errors
+        }
+      }
+    }
+    this.activeStreams.clear();
+    return stoppedNow;
+  }
+
+  /**
+   * B12: Accept a selected photo ONLY if the vault stayed unlocked across the same session epoch.
+   */
+  canAcceptSelectedPhoto(
+    startedEpoch: number,
+    currentEpoch: number,
+    isUnlocked: boolean,
+  ): boolean {
+    return isUnlocked && startedEpoch === currentEpoch;
+  }
+}

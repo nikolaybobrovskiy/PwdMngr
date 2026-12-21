@@ -17,6 +17,8 @@
   --accent-text-dark: #0f172a;
   --danger-light: #b91c1c;
   --danger-dark: #f87171;
+  --ok-light: #15803d;
+  --ok-dark: #4ade80;
 
   --bg: var(--bg-light);
   --surface: var(--surface-light);
@@ -26,6 +28,7 @@
   --accent: var(--accent-light);
   --accent-text: var(--accent-text-light);
   --danger: var(--danger-light);
+  --ok: var(--ok-light);
 
   @media (prefers-color-scheme: dark) {
     --bg: var(--bg-dark);
@@ -36,6 +39,7 @@
     --accent: var(--accent-dark);
     --accent-text: var(--accent-text-dark);
     --danger: var(--danger-dark);
+    --ok: var(--ok-dark);
   }
 
   @supports (color: light-dark(white, black)) {
@@ -47,6 +51,7 @@
     --accent: light-dark(var(--accent-light), var(--accent-dark));
     --accent-text: light-dark(var(--accent-text-light), var(--accent-text-dark));
     --danger: light-dark(var(--danger-light), var(--danger-dark));
+    --ok: light-dark(var(--ok-light), var(--ok-dark));
   }
 
   accent-color: var(--accent);
@@ -64,12 +69,20 @@ body {
   line-height: 1.5;
 }
 
-.shell {
-  max-width: 48rem;
+h1, h2, h3, p {
+  margin: 0;
+}
+
+.shell,
+.vault-shell {
+  max-width: 56rem;
   margin: 0 auto;
-  padding: 1.5rem;
   display: grid;
   gap: 1rem;
+}
+
+.shell {
+  padding: 1.25rem;
 }
 
 .card {
@@ -88,17 +101,36 @@ body {
   align-items: center;
 }
 
-input {
+.space-between {
+  justify-content: space-between;
+}
+
+.checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  cursor: pointer;
+}
+
+input:not([type="checkbox"]):not([type="range"]),
+select,
+textarea {
   padding: 0.5rem 0.75rem;
   border: 1px solid var(--border);
   border-radius: 0.5rem;
   background: var(--bg);
   color: var(--text);
+  font: inherit;
   flex: 1 1 12rem;
 }
 
+textarea {
+  width: 100%;
+  resize: vertical;
+}
+
 button {
-  padding: 0.5rem 0.9rem;
+  padding: 0.45rem 0.85rem;
   border-radius: 0.5rem;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -113,6 +145,11 @@ button.primary {
   border-color: transparent;
 }
 
+button.danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
 .muted {
   color: var(--muted);
   font-size: 0.9rem;
@@ -121,6 +158,14 @@ button.primary {
 .banner-warn {
   color: var(--danger);
   font-weight: 600;
+}
+
+.conflict-banner {
+  border: 1px solid var(--danger);
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+  display: grid;
+  gap: 0.5rem;
 }
 
 .list {
@@ -134,5 +179,96 @@ button.primary {
 .list li {
   border: 1px solid var(--border);
   border-radius: 0.5rem;
-  padding: 0.5rem 0.75rem;
+  padding: 0.55rem 0.75rem;
+}
+
+.detail-grid,
+.form-grid {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.detail-row {
+  display: grid;
+  grid-template-columns: 9rem 1fr auto;
+  gap: 0.5rem;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.45rem;
+}
+
+.detail-label {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.detail-val {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.privacy-curtain {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: var(--bg);
+  color: var(--text);
+  display: grid;
+  place-items: center;
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+.privacy-curtain[hidden] {
+  display: none;
+}
+
+.modal-dialog {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  padding: 1.25rem;
+  max-width: 28rem;
+  width: calc(100% - 2rem);
+}
+
+.modal-dialog[open] {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.modal-dialog::backdrop {
+  background: rgb(0 0 0 / 55%);
+}
+
+.gen-candidate {
+  display: block;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--bg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 1.05rem;
+  word-break: break-all;
+  min-height: 2.5rem;
+}
+
+.strength-meter {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 0.35rem;
+}
+
+.strength-seg {
+  height: 0.45rem;
+  border-radius: 999px;
+  background: var(--border);
+}
+
+.strength-seg[data-active="true"] {
+  background: var(--ok);
 }

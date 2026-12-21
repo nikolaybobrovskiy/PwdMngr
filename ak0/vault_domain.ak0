@@ -1,0 +1,1115 @@
+profile data;
+
+import protocol;
+import crypto_format;
+
+/// Slice 1B Vault Domain (A1, A4, A8-A9, A16, A24-A26, B12, R7, R10):
+/// - All 7 vault entry types + personal bank list with Archive/Restore (A16)
+/// - In-WASM EN/RU case-insensitive search index, safe field-exclusion rules,
+///   favorites-first alphabetical O(N log N) ordering, masked list view models & recents
+/// - Encrypted local draft conflict detection & save planning (A25 outdated, A26 deleted)
+/// - Wall-clock idle/background lock timer policy (B12/R7) & A24 polling backoff
+/// - Offline voluntary sign-out warning checks (A8/A9)
+
+@json(string_enum)
+export enum EntryType {
+    WebsiteLogin,
+    PaymentCard,
+    Password,
+    SecureNote,
+    Code,
+    Passport,
+    SimpleNote,
+}
+
+@json(camel_case)
+export struct WebsiteLoginFields {
+    url: string,
+    username: string,
+    email: string,
+    password: string,
+    notes: string,
+}
+
+@json(camel_case, omit_null)
+export struct PaymentCardFields {
+    bank_id: Option<Uuid>,
+    cardholder: string,
+    card_number: string,
+    expiration: string,
+    cvv: string,
+    pin: string,
+    notes: string,
+}
+
+@json(camel_case)
+export struct PasswordFields {
+    username: string,
+    password: string,
+    notes: string,
+}
+
+@json(camel_case)
+export struct SecureNoteFields {
+    body: string,
+}
+
+@json(camel_case)
+export struct CodeFields {
+    code: string,
+    notes: string,
+}
+
+@json(camel_case)
+export struct PassportFields {
+    number: string,
+    passport_type: string,
+    issuing_country: string,
+    issuing_authority: string,
+    issuing_authority_code: string,
+    issue_date: string,
+    expiration_date: string,
+    place_of_birth: string,
+}
+
+@json(camel_case)
+export struct SimpleNoteFields {
+    body: string,
+}
+
+@json(camel_case, omit_null)
+export struct VaultEntryPayload {
+    schema_version: i64,
+    entry_type: EntryType,
+    title: string,
+    favorite: bool,
+    website: Option<WebsiteLoginFields>,
+    card: Option<PaymentCardFields>,
+    password: Option<PasswordFields>,
+    secure_note: Option<SecureNoteFields>,
+    code: Option<CodeFields>,
+    passport: Option<PassportFields>,
+    simple_note: Option<SimpleNoteFields>,
+}
+
+@json(camel_case)
+export struct BankPayload {
+    schema_version: i64,
+    name: string,
+    archived: bool,
+}
+
+@json(camel_case)
+export struct IndexedBank {
+    bank_id: Uuid,
+    change_seq: i64,
+    payload: BankPayload,
+}
+
+@json(camel_case)
+export struct BankChoice {
+    bank_id: Uuid,
+    name: string,
+    archived: bool,
+    selectable: bool,
+}
+
+@json(camel_case)
+export struct IndexedEntry {
+    entry_id: Uuid,
+    change_seq: i64,
+    edited_at: Instant,
+    payload: VaultEntryPayload,
+}
+
+@json(string_enum)
+export enum DraftConflictKind {
+    None,
+    Outdated,
+    Deleted,
+}
+
+@json(camel_case, omit_null)
+export struct DraftMeta {
+    draft_id: Uuid,
+    target_entry_id: Option<Uuid>,
+    base_server_version: i64,
+    updated_at: Instant,
+}
+
+@json(camel_case, omit_null)
+export struct DraftStatusItem {
+    draft_id: Uuid,
+    target_entry_id: Option<Uuid>,
+    updated_at: Instant,
+    conflict: DraftConflictStatus,
+}
+
+@json(camel_case)
+export struct SavedEntrySummary {
+    entry_id: Uuid,
+    is_deleted: bool,
+    change_seq: i64,
+}
+
+@json(camel_case, omit_null)
+export struct DraftPayload {
+    draft_id: Uuid,
+    target_entry_id: Option<Uuid>,
+    base_server_version: i64,
+    updated_at: Instant,
+    entry: VaultEntryPayload,
+}
+
+@json(tagged_enum, camel_case)
+export enum DraftConflictStatus {
+    Clean,
+    Outdated(base_server_version: i64, current_server_version: i64),
+    Deleted,
+}
+
+@json(string_enum)
+export enum DraftSaveIntent {
+    NormalSave,
+    ForceOverwriteOutdated,
+    SaveAsNewAfterDelete,
+}
+
+@json(tagged_enum, camel_case, omit_null)
+export enum DraftSaveDecision {
+    CommitOverwrite(entry_id: Uuid, delete_draft_id: Uuid, expected_server_version: i64, encoded_json: string),
+    CommitNewEntry(new_entry_id: Uuid, delete_draft_id: Uuid, encoded_json: string),
+    RequireOutdatedConfirm(base_server_version: i64, current_server_version: i64),
+    RequireDeletedAction,
+    Rejected(code: string),
+}
+
+@json(camel_case)
+export struct EntryListItem {
+    entry_id: Uuid,
+    entry_type: EntryType,
+    title: string,
+    subtitle: string,
+    favorite: bool,
+    change_seq: i64,
+    has_draft: bool,
+    draft_conflict: DraftConflictKind,
+}
+
+@json(camel_case, omit_null)
+export struct SearchRequest {
+    search_text: string,
+    type_filter: Option<EntryType>,
+    favorites_only: bool,
+    recent_entry_ids: List<Uuid>,
+}
+
+@json(camel_case)
+export struct SearchResponse {
+    items: List<EntryListItem>,
+    recents: List<EntryListItem>,
+}
+
+@json(camel_case)
+export struct LockTimerPolicy {
+    idle_timeout_ms: i64,
+    background_timeout_ms: i64,
+}
+
+@json(camel_case, omit_null)
+export struct LockTimerSnapshot {
+    last_user_activity_ms: i64,
+    hidden_since_ms: Option<i64>,
+    is_unlocked: bool,
+}
+
+@json(string_enum)
+export enum LockTimerAction {
+    StayUnlocked,
+    HideOnly,
+    LockIdleExpired,
+    LockBackgroundExpired,
+}
+
+@json(camel_case)
+export struct SignOutCheckResult {
+    requires_confirmation: bool,
+    outbox_count: i64,
+    draft_count: i64,
+}
+
+fn indices_64() -> List<i64> {
+    let base16 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let blocks4 = [0, 16, 32, 48];
+    let empty: List<i64> = [];
+    for blk in blocks4 fold acc = empty {
+        for off in base16 fold inner = acc {
+            list_push(inner, blk + off)
+        }
+    }
+}
+
+fn is_ascii_digit_ch(ch: string) -> bool {
+    ch == "0" || ch == "1" || ch == "2" || ch == "3" || ch == "4"
+        || ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9"
+}
+
+/// Extract strictly the last 4 ASCII digits of a payment card number (returns "" if fewer than 4 digits).
+export fn extract_card_last4(card_number: string) -> string {
+    let n = str_len(card_number);
+    let start = if n > 64 { n - 64 } else { 0 };
+    let digits = for off in indices_64() fold acc = "" {
+        let idx = start + off;
+        if idx < n {
+            let ch = option_or(str_char_at(card_number, idx), "");
+            if is_ascii_digit_ch(ch) {
+                str_concat(acc, ch)
+            } else {
+                acc
+            }
+        } else {
+            acc
+        }
+    };
+    let dn = str_len(digits);
+    if dn < 4 {
+        ""
+    } else {
+        str_slice_from(digits, dn - 4)
+    }
+}
+
+fn cut_before(s: string, sep: string) -> string {
+    match str_index_of_ci(s, sep) {
+        Option::Some(idx) => str_slice(s, 0, idx),
+        Option::None => s,
+    }
+}
+
+/// Extract safe normalized domain host from a website URL (never includes path/query/userinfo/port).
+export fn extract_url_domain(raw_url: string) -> string {
+    let low = str_to_lower_unicode(str_trim(raw_url));
+    if str_len(low) == 0 {
+        ""
+    } else {
+        let no_scheme = if str_starts_with(low, "https://") {
+            str_slice_from(low, 8)
+        } else if str_starts_with(low, "http://") {
+            str_slice_from(low, 7)
+        } else {
+            low
+        };
+        let authority = cut_before(cut_before(cut_before(no_scheme, "/"), "?"), "#");
+        let after_at = match str_index_of_ci(authority, "@") {
+            Option::Some(at_idx) => str_slice_from(authority, at_idx + 1),
+            Option::None => authority,
+        };
+        if str_starts_with(after_at, "[") {
+            after_at
+        } else {
+            cut_before(after_at, ":")
+        }
+    }
+}
+
+/// Validate and normalize a website URL before opening externally (strictly http/https only).
+export fn safe_open_url(raw_url: string) -> Option<string> {
+    let trimmed = str_trim(raw_url);
+    if str_len(trimmed) == 0
+        || str_has_control(trimmed)
+        || str_contains(trimmed, " ")
+        || str_contains(trimmed, "\t")
+        || str_contains(trimmed, "\n")
+    {
+        Option::None
+    } else {
+        let low = str_to_lower_unicode(trimmed);
+        if str_starts_with(low, "https://") || str_starts_with(low, "http://") {
+            let domain = extract_url_domain(trimmed);
+            if str_len(domain) > 0 {
+                Option::Some(trimmed)
+            } else {
+                Option::None
+            }
+        } else {
+            // Reject any other scheme (javascript:, data:, file:, vbscript:, etc.)
+            let before_slash = cut_before(trimmed, "/");
+            if str_contains(before_slash, ":") {
+                Option::None
+            } else if str_contains(before_slash, ".") {
+                Option::Some(str_concat("https://", trimmed))
+            } else {
+                Option::None
+            }
+        }
+    }
+}
+
+fn validate_card_bank(
+    bank_id: Option<Uuid>,
+    banks: Map<string, BankPayload>,
+    existing_entry: Option<VaultEntryPayload>,
+) -> Result<bool, string> {
+    match bank_id {
+        Option::None => Result::Ok(true),
+        Option::Some(bid) => match map_get(banks, uuid_to_string(bid)) {
+            Option::None => Result::Err("unknown_bank"),
+            Option::Some(bank) => {
+                if !bank.archived {
+                    Result::Ok(true)
+                } else {
+                    // A16: Allow keeping an already-linked archived bank when editing an existing card,
+                    // but forbid selecting an archived bank for a new card or changing to it.
+                    let kept_existing = match existing_entry {
+                        Option::None => false,
+                        Option::Some(prev) => match prev.card {
+                            Option::None => false,
+                            Option::Some(prev_card) => prev_card.bank_id == Option::Some(bid),
+                        },
+                    };
+                    if kept_existing {
+                        Result::Ok(true)
+                    } else {
+                        Result::Err("bank_archived")
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// Validate a VaultEntryPayload across all 7 types + A16 bank rules and return canonical JSON.
+export fn validate_and_encode_entry(
+    payload: VaultEntryPayload,
+    banks: Map<string, BankPayload>,
+    existing_entry: Option<VaultEntryPayload>,
+) -> Result<string, string> {
+    if str_len(str_trim(payload.title)) == 0 {
+        Result::Err("title_required")
+    } else {
+        match payload.entry_type {
+            EntryType::WebsiteLogin => match payload.website {
+                Option::None => Result::Err("missing_website_fields"),
+                Option::Some(w) => Result::Ok(json_encode(VaultEntryPayload {
+                    schema_version: 1,
+                    entry_type: EntryType::WebsiteLogin,
+                    title: payload.title,
+                    favorite: payload.favorite,
+                    website: Option::Some(w),
+                    card: Option::None,
+                    password: Option::None,
+                    secure_note: Option::None,
+                    code: Option::None,
+                    passport: Option::None,
+                    simple_note: Option::None,
+                })),
+            },
+            EntryType::PaymentCard => match payload.card {
+                Option::None => Result::Err("missing_card_fields"),
+                Option::Some(c) => match validate_card_bank(c.bank_id, banks, existing_entry) {
+                    Result::Err(err) => Result::Err(err),
+                    Result::Ok(_) => Result::Ok(json_encode(VaultEntryPayload {
+                        schema_version: 1,
+                        entry_type: EntryType::PaymentCard,
+                        title: payload.title,
+                        favorite: payload.favorite,
+                        website: Option::None,
+                        card: Option::Some(c),
+                        password: Option::None,
+                        secure_note: Option::None,
+                        code: Option::None,
+                        passport: Option::None,
+                        simple_note: Option::None,
+                    })),
+                },
+            },
+            EntryType::Password => match payload.password {
+                Option::None => Result::Err("missing_password_fields"),
+                Option::Some(p) => Result::Ok(json_encode(VaultEntryPayload {
+                    schema_version: 1,
+                    entry_type: EntryType::Password,
+                    title: payload.title,
+                    favorite: payload.favorite,
+                    website: Option::None,
+                    card: Option::None,
+                    password: Option::Some(p),
+                    secure_note: Option::None,
+                    code: Option::None,
+                    passport: Option::None,
+                    simple_note: Option::None,
+                })),
+            },
+            EntryType::SecureNote => match payload.secure_note {
+                Option::None => Result::Err("missing_secure_note_fields"),
+                Option::Some(sn) => Result::Ok(json_encode(VaultEntryPayload {
+                    schema_version: 1,
+                    entry_type: EntryType::SecureNote,
+                    title: payload.title,
+                    favorite: payload.favorite,
+                    website: Option::None,
+                    card: Option::None,
+                    password: Option::None,
+                    secure_note: Option::Some(sn),
+                    code: Option::None,
+                    passport: Option::None,
+                    simple_note: Option::None,
+                })),
+            },
+            EntryType::Code => match payload.code {
+                Option::None => Result::Err("missing_code_fields"),
+                Option::Some(cd) => Result::Ok(json_encode(VaultEntryPayload {
+                    schema_version: 1,
+                    entry_type: EntryType::Code,
+                    title: payload.title,
+                    favorite: payload.favorite,
+                    website: Option::None,
+                    card: Option::None,
+                    password: Option::None,
+                    secure_note: Option::None,
+                    code: Option::Some(cd),
+                    passport: Option::None,
+                    simple_note: Option::None,
+                })),
+            },
+            EntryType::Passport => match payload.passport {
+                Option::None => Result::Err("missing_passport_fields"),
+                Option::Some(pp) => Result::Ok(json_encode(VaultEntryPayload {
+                    schema_version: 1,
+                    entry_type: EntryType::Passport,
+                    title: payload.title,
+                    favorite: payload.favorite,
+                    website: Option::None,
+                    card: Option::None,
+                    password: Option::None,
+                    secure_note: Option::None,
+                    code: Option::None,
+                    passport: Option::Some(pp),
+                    simple_note: Option::None,
+                })),
+            },
+            EntryType::SimpleNote => match payload.simple_note {
+                Option::None => Result::Err("missing_simple_note_fields"),
+                Option::Some(n) => Result::Ok(json_encode(VaultEntryPayload {
+                    schema_version: 1,
+                    entry_type: EntryType::SimpleNote,
+                    title: payload.title,
+                    favorite: payload.favorite,
+                    website: Option::None,
+                    card: Option::None,
+                    password: Option::None,
+                    secure_note: Option::None,
+                    code: Option::None,
+                    passport: Option::None,
+                    simple_note: Option::Some(n),
+                })),
+            },
+        }
+    }
+}
+
+export fn decode_entry(plaintext_json: string) -> Result<VaultEntryPayload, string> {
+    let parsed: Result<VaultEntryPayload, JsonError> = json_parse(plaintext_json);
+    match parsed {
+        Result::Ok(p) => Result::Ok(p),
+        Result::Err(_) => Result::Err("invalid_entry_json"),
+    }
+}
+
+/// Validate a personal BankPayload (A16: editable name, archive/restore flag, never deleted).
+export fn validate_and_encode_bank(payload: BankPayload) -> Result<string, string> {
+    let trimmed = str_trim(payload.name);
+    if str_len(trimmed) == 0 {
+        Result::Err("bank_name_required")
+    } else {
+        Result::Ok(json_encode(BankPayload {
+            schema_version: 1,
+            name: trimmed,
+            archived: payload.archived,
+        }))
+    }
+}
+
+export fn decode_bank(plaintext_json: string) -> Result<BankPayload, string> {
+    let parsed: Result<BankPayload, JsonError> = json_parse(plaintext_json);
+    match parsed {
+        Result::Ok(b) => Result::Ok(b),
+        Result::Err(_) => Result::Err("invalid_bank_json"),
+    }
+}
+
+// --- O(N log N) stable key-based sorting via AK0/0.4 wasm-data builtins ---
+
+fn bank_sort_key(b: IndexedBank) -> string {
+    let prefix = if b.payload.archived { "1\t" } else { "0\t" };
+    str_concat(
+        str_concat(prefix, crypto_format.normalize_search(b.payload.name)),
+        str_concat("\t", uuid_to_string(b.bank_id)),
+    )
+}
+
+fn sort_banks(banks: List<IndexedBank>) -> List<IndexedBank> {
+    if list_len(banks) <= 1 {
+        banks
+    } else {
+        match list_get(banks, 0) {
+            Option::None => banks,
+            Option::Some(first) => {
+                let keys: List<string> = for b in banks { bank_sort_key(b) };
+                let perm = list_order_by_key(keys);
+                for idx in perm {
+                    option_or(list_get(banks, idx), first)
+                }
+            },
+        }
+    }
+}
+
+/// A16: Active banks alphabetically first, then archived banks alphabetically (for Bank Manager UI).
+export fn list_all_banks(banks: List<IndexedBank>) -> List<IndexedBank> {
+    sort_banks(banks)
+}
+
+/// A16: Banks available for a PaymentCard editor.
+/// Hides archived banks for new choices; includes `current_card_bank_id` as non-selectable archived if linked.
+export fn list_banks_for_picker(
+    banks: List<IndexedBank>,
+    current_card_bank_id: Option<Uuid>,
+) -> List<BankChoice> {
+    let sorted = sort_banks(banks);
+    let empty: List<BankChoice> = [];
+    for b in sorted fold acc = empty {
+        if !b.payload.archived {
+            list_push(acc, BankChoice {
+                bank_id: b.bank_id,
+                name: b.payload.name,
+                archived: false,
+                selectable: true,
+            })
+        } else if current_card_bank_id == Option::Some(b.bank_id) {
+            list_push(acc, BankChoice {
+                bank_id: b.bank_id,
+                name: b.payload.name,
+                archived: true,
+                selectable: false,
+            })
+        } else {
+            acc
+        }
+    }
+}
+
+// --- In-WASM EN/RU Search Index, Masking, Ordering & Recents ---
+
+struct TokenSplitAcc {
+    rem: string,
+    tokens: List<string>,
+}
+
+fn split_search_tokens(norm_query: string) -> List<string> {
+    if str_len(norm_query) == 0 {
+        []
+    } else {
+        let steps = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let empty: List<string> = [];
+        let res = for _ in steps fold acc = TokenSplitAcc { rem: norm_query, tokens: empty } {
+            if str_len(acc.rem) == 0 {
+                acc
+            } else {
+                match str_index_of_ci(acc.rem, " ") {
+                    Option::Some(sp) => {
+                        let tok = str_slice(acc.rem, 0, sp);
+                        let rest = str_slice_from(acc.rem, sp + 1);
+                        let next_toks = if str_len(tok) > 0 { list_push(acc.tokens, tok) } else { acc.tokens };
+                        TokenSplitAcc { rem: rest, tokens: next_toks }
+                    },
+                    Option::None => TokenSplitAcc {
+                        rem: "",
+                        tokens: list_push(acc.tokens, acc.rem),
+                    },
+                }
+            }
+        };
+        res.tokens
+    }
+}
+
+fn bank_name_for_id(bank_id: Option<Uuid>, banks: Map<string, BankPayload>) -> string {
+    match bank_id {
+        Option::None => "",
+        Option::Some(bid) => match map_get(banks, uuid_to_string(bid)) {
+            Option::Some(b) => b.name,
+            Option::None => "",
+        },
+    }
+}
+
+/// Strictly allowed searchable text per entry type (R10):
+/// Matches titles, usernames, email addresses, website domains, bank names, SimpleNote text,
+/// and PaymentCard last 4 digits ONLY. NEVER matches passwords, PINs, CVVs, codes,
+/// full card numbers, passport numbers, SecureNote bodies, or private notes.
+fn entry_search_corpus(payload: VaultEntryPayload, banks: Map<string, BankPayload>) -> string {
+    let base = crypto_format.normalize_search(payload.title);
+    match payload.entry_type {
+        EntryType::WebsiteLogin => match payload.website {
+            Option::None => base,
+            Option::Some(w) => {
+                let dom = extract_url_domain(w.url);
+                let u = crypto_format.normalize_search(w.username);
+                let em = crypto_format.normalize_search(w.email);
+                str_concat(
+                    str_concat(str_concat(base, " "), str_concat(dom, " ")),
+                    str_concat(str_concat(u, " "), em),
+                )
+            },
+        },
+        EntryType::PaymentCard => match payload.card {
+            Option::None => base,
+            Option::Some(c) => {
+                let bname = crypto_format.normalize_search(bank_name_for_id(c.bank_id, banks));
+                let last4 = extract_card_last4(c.card_number);
+                str_concat(str_concat(base, " "), str_concat(str_concat(bname, " "), last4))
+            },
+        },
+        EntryType::Password => match payload.password {
+            Option::None => base,
+            Option::Some(p) => str_concat(str_concat(base, " "), crypto_format.normalize_search(p.username)),
+        },
+        EntryType::SecureNote => base,
+        EntryType::Code => base,
+        EntryType::Passport => base,
+        EntryType::SimpleNote => match payload.simple_note {
+            Option::None => base,
+            Option::Some(n) => str_concat(str_concat(base, " "), crypto_format.normalize_search(n.body)),
+        },
+    }
+}
+
+/// Safe masked list subtitle (R10): never exposes passwords, CVVs, PINs, codes,
+/// full card numbers, passport numbers, or SecureNote text.
+fn build_entry_subtitle(payload: VaultEntryPayload, banks: Map<string, BankPayload>) -> string {
+    match payload.entry_type {
+        EntryType::WebsiteLogin => match payload.website {
+            Option::None => "",
+            Option::Some(w) => {
+                let dom = extract_url_domain(w.url);
+                let who = if str_len(str_trim(w.username)) > 0 { str_trim(w.username) } else { str_trim(w.email) };
+                if str_len(dom) > 0 && str_len(who) > 0 {
+                    str_concat(str_concat(dom, " · "), who)
+                } else if str_len(dom) > 0 {
+                    dom
+                } else {
+                    who
+                }
+            },
+        },
+        EntryType::PaymentCard => match payload.card {
+            Option::None => "",
+            Option::Some(c) => {
+                let bname = bank_name_for_id(c.bank_id, banks);
+                let last4 = extract_card_last4(c.card_number);
+                let masked = if str_len(last4) == 4 { str_concat("•••• ", last4) } else { "" };
+                if str_len(bname) > 0 && str_len(masked) > 0 {
+                    str_concat(str_concat(bname, " · "), masked)
+                } else if str_len(bname) > 0 {
+                    bname
+                } else {
+                    masked
+                }
+            },
+        },
+        EntryType::Password => match payload.password {
+            Option::None => "",
+            Option::Some(p) => str_trim(p.username),
+        },
+        EntryType::SecureNote => "",
+        EntryType::Code => "",
+        EntryType::Passport => "",
+        EntryType::SimpleNote => match payload.simple_note {
+            Option::None => "",
+            Option::Some(n) => {
+                let compact = str_collapse_whitespace(n.body);
+                if str_len(compact) > 80 {
+                    str_concat(str_slice(compact, 0, 79), "…")
+                } else {
+                    compact
+                }
+            },
+        },
+    }
+}
+
+fn corpus_matches_tokens(corpus: string, tokens: List<string>) -> bool {
+    for tok in tokens fold ok = true {
+        if !ok { false } else { str_contains(corpus, tok) }
+    }
+}
+
+fn entry_sort_key(item: EntryListItem) -> string {
+    let fav_p = if item.favorite { "0\t" } else { "1\t" };
+    str_concat(
+        str_concat(fav_p, crypto_format.normalize_search(item.title)),
+        str_concat("\t", uuid_to_string(item.entry_id)),
+    )
+}
+
+fn sort_entry_items(items: List<EntryListItem>) -> List<EntryListItem> {
+    if list_len(items) <= 1 {
+        items
+    } else {
+        match list_get(items, 0) {
+            Option::None => items,
+            Option::Some(first) => {
+                let keys: List<string> = for it in items { entry_sort_key(it) };
+                let perm = list_order_by_key(keys);
+                for idx in perm {
+                    option_or(list_get(items, idx), first)
+                }
+            },
+        }
+    }
+}
+
+/// A25/A26: Classify whether a local draft conflicts with the latest saved entry state.
+export fn classify_draft_conflict(
+    draft: DraftMeta,
+    saved: Option<SavedEntrySummary>,
+) -> DraftConflictStatus {
+    match draft.target_entry_id {
+        Option::None => DraftConflictStatus::Clean,
+        Option::Some(_) => match saved {
+            Option::None => DraftConflictStatus::Clean,
+            Option::Some(row) => {
+                if row.is_deleted {
+                    DraftConflictStatus::Deleted
+                } else if row.change_seq > draft.base_server_version {
+                    DraftConflictStatus::Outdated(draft.base_server_version, row.change_seq)
+                } else {
+                    DraftConflictStatus::Clean
+                }
+            },
+        },
+    }
+}
+
+fn conflict_kind_of(status: DraftConflictStatus) -> DraftConflictKind {
+    match status {
+        DraftConflictStatus::Clean => DraftConflictKind::None,
+        DraftConflictStatus::Outdated(_, _) => DraftConflictKind::Outdated,
+        DraftConflictStatus::Deleted => DraftConflictKind::Deleted,
+    }
+}
+
+/// A25/A26: Evaluate conflict status for all preserved local drafts (including drafts for deleted entries).
+export fn evaluate_all_drafts(
+    drafts: List<DraftMeta>,
+    saved_summaries: List<SavedEntrySummary>,
+) -> List<DraftStatusItem> {
+    let empty_smap: Map<string, SavedEntrySummary> = map_empty();
+    let smap = for s in saved_summaries fold m = empty_smap {
+        map_set(m, uuid_to_string(s.entry_id), s)
+    };
+    let empty_out: List<DraftStatusItem> = [];
+    for d in drafts fold acc = empty_out {
+        let saved = match d.target_entry_id {
+            Option::None => Option::None,
+            Option::Some(tid) => map_get(smap, uuid_to_string(tid)),
+        };
+        list_push(acc, DraftStatusItem {
+            draft_id: d.draft_id,
+            target_entry_id: d.target_entry_id,
+            updated_at: d.updated_at,
+            conflict: classify_draft_conflict(d, saved),
+        })
+    }
+}
+
+/// In-WASM unlocked search, filtering, favorites-first alphabetical ordering, and recents projection (R10).
+export fn search_vault_entries(
+    entries: List<IndexedEntry>,
+    banks: List<IndexedBank>,
+    drafts: List<DraftMeta>,
+    req: SearchRequest,
+) -> SearchResponse {
+    let empty_bmap: Map<string, BankPayload> = map_empty();
+    let bank_map = for b in banks fold bm = empty_bmap {
+        map_set(bm, uuid_to_string(b.bank_id), b.payload)
+    };
+
+    // Only index entries referenced by open drafts or recents (O(1) map size, avoids O(N^2) map copies on 2,000-entry vaults!).
+    let empty_need: Map<string, bool> = map_empty();
+    let need_drafts = for d in drafts fold nm = empty_need {
+        match d.target_entry_id {
+            Option::Some(tid) => map_set(nm, uuid_to_string(tid), true),
+            Option::None => nm,
+        }
+    };
+    let needed_ids = for rid in req.recent_entry_ids fold nm = need_drafts {
+        map_set(nm, uuid_to_string(rid), true)
+    };
+    let has_needed = !map_is_empty(needed_ids);
+
+    let empty_emap: Map<string, IndexedEntry> = map_empty();
+    let entry_map = if !has_needed {
+        empty_emap
+    } else {
+        for e in entries fold em = empty_emap {
+            let eid_s = uuid_to_string(e.entry_id);
+            if map_contains(needed_ids, eid_s) {
+                map_set(em, eid_s, e)
+            } else {
+                em
+            }
+        }
+    };
+
+    let empty_dmap: Map<string, DraftConflictKind> = map_empty();
+    let draft_conflicts = for d in drafts fold dm = empty_dmap {
+        match d.target_entry_id {
+            Option::None => dm,
+            Option::Some(tid) => {
+                let tid_s = uuid_to_string(tid);
+                let saved = match map_get(entry_map, tid_s) {
+                    Option::Some(ent) => Option::Some(SavedEntrySummary {
+                        entry_id: ent.entry_id,
+                        is_deleted: false,
+                        change_seq: ent.change_seq,
+                    }),
+                    Option::None => Option::None,
+                };
+                map_set(dm, tid_s, conflict_kind_of(classify_draft_conflict(d, saved)))
+            },
+        }
+    };
+
+    let norm_q = crypto_format.normalize_search(req.search_text);
+    let tokens = split_search_tokens(norm_q);
+    let flags: List<bool> = for e in entries {
+        let type_ok = match req.type_filter {
+            Option::None => true,
+            Option::Some(tf) => e.payload.entry_type == tf,
+        };
+        let fav_ok = !req.favorites_only || e.payload.favorite;
+        if type_ok && fav_ok {
+            let corpus = entry_search_corpus(e.payload, bank_map);
+            corpus_matches_tokens(corpus, tokens)
+        } else {
+            false
+        }
+    };
+    let matched_idx = list_filter_indices(flags);
+    let filtered: List<EntryListItem> = match list_get(entries, 0) {
+        Option::None => [],
+        Option::Some(first_ent) => for idx in matched_idx {
+            let e = option_or(list_get(entries, idx), first_ent);
+            let eid_s = uuid_to_string(e.entry_id);
+            let has_d = map_contains(draft_conflicts, eid_s);
+            let d_conf = option_or(map_get(draft_conflicts, eid_s), DraftConflictKind::None);
+            EntryListItem {
+                entry_id: e.entry_id,
+                entry_type: e.payload.entry_type,
+                title: e.payload.title,
+                subtitle: build_entry_subtitle(e.payload, bank_map),
+                favorite: e.payload.favorite,
+                change_seq: e.change_seq,
+                has_draft: has_d,
+                draft_conflict: d_conf,
+            }
+        },
+    };
+    let sorted_items = sort_entry_items(filtered);
+
+    // Build recents separately (up to 8 live entries in most-recent-first order, deduplicated).
+    let empty_seen: Map<string, bool> = map_empty();
+    let empty_rec: List<EntryListItem> = [];
+    let rec_acc = for rid in req.recent_entry_ids fold pair = RecentsAcc { seen: empty_seen, items: empty_rec } {
+        if list_len(pair.items) >= 8 {
+            pair
+        } else {
+            let rid_s = uuid_to_string(rid);
+            if map_contains(pair.seen, rid_s) {
+                pair
+            } else {
+                match map_get(entry_map, rid_s) {
+                    Option::None => pair,
+                    Option::Some(ent) => {
+                        let has_d = map_contains(draft_conflicts, rid_s);
+                        let d_conf = option_or(map_get(draft_conflicts, rid_s), DraftConflictKind::None);
+                        let item = EntryListItem {
+                            entry_id: ent.entry_id,
+                            entry_type: ent.payload.entry_type,
+                            title: ent.payload.title,
+                            subtitle: build_entry_subtitle(ent.payload, bank_map),
+                            favorite: ent.payload.favorite,
+                            change_seq: ent.change_seq,
+                            has_draft: has_d,
+                            draft_conflict: d_conf,
+                        };
+                        RecentsAcc {
+                            seen: map_set(pair.seen, rid_s, true),
+                            items: list_push(pair.items, item),
+                        }
+                    },
+                }
+            }
+        }
+    };
+
+    SearchResponse {
+        items: sorted_items,
+        recents: rec_acc.items,
+    }
+}
+
+struct RecentsAcc {
+    seen: Map<string, bool>,
+    items: List<EntryListItem>,
+}
+
+/// A17/A25/A26: Decide how a local draft save may proceed.
+/// - Rejects edits when vault is not Unlocked (e.g. A17 RestoreReadOnly or Locked).
+/// - Validates all 7 entry types + A16 bank rules before committing.
+/// - For A25 outdated drafts: requires ForceOverwriteOutdated bound to exact acknowledged_server_version.
+/// - For A26 deleted entries: NEVER allows overwrite; only SaveAsNewAfterDelete creates a fresh entry UUID.
+export fn plan_draft_save(
+    can_mutate: bool,
+    draft: DraftPayload,
+    saved: Option<SavedEntrySummary>,
+    existing_entry: Option<VaultEntryPayload>,
+    banks: Map<string, BankPayload>,
+    intent: DraftSaveIntent,
+    acknowledged_server_version: Option<i64>,
+) -> DraftSaveDecision {
+    if !can_mutate {
+        DraftSaveDecision::Rejected("edits_blocked")
+    } else {
+        let meta = DraftMeta {
+            draft_id: draft.draft_id,
+            target_entry_id: draft.target_entry_id,
+            base_server_version: draft.base_server_version,
+            updated_at: draft.updated_at,
+        };
+        let conflict = classify_draft_conflict(meta, saved);
+        match draft.target_entry_id {
+            Option::None => match validate_and_encode_entry(draft.entry, banks, Option::None) {
+                Result::Err(err) => DraftSaveDecision::Rejected(err),
+                Result::Ok(encoded) => match crypto_format.new_uuid_v4() {
+                    Result::Err(_) => DraftSaveDecision::Rejected("rng_failed"),
+                    Result::Ok(new_id) => DraftSaveDecision::CommitNewEntry(new_id, draft.draft_id, encoded),
+                },
+            },
+            Option::Some(target_id) => match conflict {
+                DraftConflictStatus::Deleted => match intent {
+                    DraftSaveIntent::SaveAsNewAfterDelete => {
+                        // A26: Create independent entry with fresh ID; original deleted ID stays tombstoned!
+                        // Existing entry is None because this is a brand-new entry (cannot pick an archived bank!).
+                        match validate_and_encode_entry(draft.entry, banks, Option::None) {
+                            Result::Err(err) => DraftSaveDecision::Rejected(err),
+                            Result::Ok(encoded) => match crypto_format.new_uuid_v4() {
+                                Result::Err(_) => DraftSaveDecision::Rejected("rng_failed"),
+                                Result::Ok(new_id) => DraftSaveDecision::CommitNewEntry(new_id, draft.draft_id, encoded),
+                            },
+                        }
+                    },
+                    _ => DraftSaveDecision::RequireDeletedAction,
+                },
+                DraftConflictStatus::Outdated(base_ver, cur_ver) => match intent {
+                    DraftSaveIntent::ForceOverwriteOutdated => {
+                        if acknowledged_server_version == Option::Some(cur_ver) {
+                            match validate_and_encode_entry(draft.entry, banks, existing_entry) {
+                                Result::Err(err) => DraftSaveDecision::Rejected(err),
+                                Result::Ok(encoded) => DraftSaveDecision::CommitOverwrite(
+                                    target_id,
+                                    draft.draft_id,
+                                    cur_ver,
+                                    encoded,
+                                ),
+                            }
+                        } else {
+                            // Another newer sync version arrived while user was confirming A25!
+                            DraftSaveDecision::RequireOutdatedConfirm(base_ver, cur_ver)
+                        }
+                    },
+                    _ => DraftSaveDecision::RequireOutdatedConfirm(base_ver, cur_ver),
+                },
+                DraftConflictStatus::Clean => {
+                    let expected_ver = match saved {
+                        Option::Some(s) => s.change_seq,
+                        Option::None => 0,
+                    };
+                    match validate_and_encode_entry(draft.entry, banks, existing_entry) {
+                        Result::Err(err) => DraftSaveDecision::Rejected(err),
+                        Result::Ok(encoded) => DraftSaveDecision::CommitOverwrite(
+                            target_id,
+                            draft.draft_id,
+                            expected_ver,
+                            encoded,
+                        ),
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// B12/R7: Validate per-device configurable idle and background lock timeouts.
+/// Defaults: 5 minutes idle (300_000 ms), 1 minute background (60_000 ms).
+export fn validate_lock_timer_policy(policy: LockTimerPolicy) -> Result<LockTimerPolicy, string> {
+    if policy.idle_timeout_ms < 10000 || policy.idle_timeout_ms > 3600000 {
+        Result::Err("invalid_idle_timeout")
+    } else if policy.background_timeout_ms < 0 || policy.background_timeout_ms > 3600000 {
+        Result::Err("invalid_background_timeout")
+    } else {
+        Result::Ok(policy)
+    }
+}
+
+/// B12/R7/A24: Wall-clock evaluation of idle and background timeouts (rechecked on resume;
+/// polling never updates `last_user_activity_ms`).
+export fn evaluate_lock_timers(
+    policy: LockTimerPolicy,
+    snap: LockTimerSnapshot,
+    now_ms: i64,
+) -> LockTimerAction {
+    if !snap.is_unlocked {
+        LockTimerAction::StayUnlocked
+    } else {
+        let bg_expired = match snap.hidden_since_ms {
+            Option::Some(hidden_at) => (now_ms - hidden_at) >= policy.background_timeout_ms,
+            Option::None => false,
+        };
+        if bg_expired {
+            LockTimerAction::LockBackgroundExpired
+        } else if (now_ms - snap.last_user_activity_ms) >= policy.idle_timeout_ms {
+            LockTimerAction::LockIdleExpired
+        } else {
+            match snap.hidden_since_ms {
+                Option::Some(_) => LockTimerAction::HideOnly,
+                Option::None => LockTimerAction::StayUnlocked,
+            }
+        }
+    }
+}
+
+/// A24: 60-second unlocked sync polling interval with bounded exponential backoff on errors.
+export fn compute_next_poll_delay_ms(consecutive_errors: i64) -> i64 {
+    if consecutive_errors <= 0 {
+        60000
+    } else if consecutive_errors == 1 {
+        120000
+    } else if consecutive_errors == 2 {
+        240000
+    } else {
+        300000
+    }
+}
+
+/// A8/A9: Live check of separate unsynced-change and unfinished-draft counts before sign-out.
+export fn check_sign_out(outbox_count: i64, draft_count: i64) -> SignOutCheckResult {
+    let oc = if outbox_count > 0 { outbox_count } else { 0 };
+    let dc = if draft_count > 0 { draft_count } else { 0 };
+    SignOutCheckResult {
+        requires_confirmation: oc > 0 || dc > 0,
+        outbox_count: oc,
+        draft_count: dc,
+    }
+}

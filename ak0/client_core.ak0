@@ -2,6 +2,7 @@ profile data;
 
 import protocol;
 import crypto_format;
+import vault_domain;
 
 /// Synchronous emit/receive client vault state machine (A1, A3, A5, A7, A10, A12, A17, A20-A24, A42-A43, §5).
 /// Runs inside a browser Web Worker; zero native AK0 async.
@@ -95,11 +96,30 @@ export enum ClientEvent {
     BackupExportConfirmed(watermark: protocol.BackupWatermark, now_utc: Instant),
     OnlineReauthSucceeded(new_device_auth_id: Uuid, new_password_version: i64, active_generation: i64),
     SignOutRequested(draft_count: i64, confirm_discard: bool),
+    SaveDraftRequested(
+        draft: vault_domain.DraftPayload,
+        saved: Option<vault_domain.SavedEntrySummary>,
+        existing_entry: Option<vault_domain.VaultEntryPayload>,
+        banks: Map<string, vault_domain.BankPayload>,
+        intent: vault_domain.DraftSaveIntent,
+        acknowledged_server_version: Option<i64>,
+        vault_key: Bytes,
+        now_utc: Instant,
+    ),
 }
 
 @json(tagged_enum, camel_case, omit_null)
 export enum HostEffect {
     CommitLocalSave(op_id: i64, epoch: i64, sync_op: protocol.SyncPushOp),
+    CommitGuardedLocalSave(
+        op_id: i64,
+        epoch: i64,
+        sync_op: protocol.SyncPushOp,
+        delete_draft_id: Uuid,
+        expected_server_version: Option<i64>,
+        require_not_deleted: bool,
+        require_draft_exists: bool,
+    ),
     ClearVaultMemory,
     CancelOp(op_id: i64),
     FetchStatus(op_id: i64, epoch: i64),
@@ -940,6 +960,108 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
                 }
             }
         },
+
+        ClientEvent::SaveDraftRequested(draft, saved, existing_entry, banks, intent, ack_ver, vault_key, now_utc) => {
+            let decision = vault_domain.plan_draft_save(
+                can_mutate_entries(st.mode),
+                draft,
+                saved,
+                existing_entry,
+                banks,
+                intent,
+                ack_ver,
+            );
+            match decision {
+                vault_domain.DraftSaveDecision::Rejected(code) =>
+                    StepOutput { next_state: st, effects: [HostEffect::NotifyUser(code)] },
+                vault_domain.DraftSaveDecision::RequireOutdatedConfirm(_, _) =>
+                    StepOutput { next_state: st, effects: [HostEffect::NotifyUser("draft_outdated_confirm_required")] },
+                vault_domain.DraftSaveDecision::RequireDeletedAction =>
+                    StepOutput { next_state: st, effects: [HostEffect::NotifyUser("draft_deleted_action_required")] },
+                vault_domain.DraftSaveDecision::CommitOverwrite(entry_id, draft_id, expected_ver, encoded_json) => {
+                    match crypto_format.new_uuid_v4() {
+                        Result::Err(_) => StepOutput { next_state: st, effects: [HostEffect::NotifyUser("rng_failed")] },
+                        Result::Ok(sync_op_id) => match crypto_format.seal_entry(
+                            vault_key,
+                            st.account_id,
+                            st.generation,
+                            entry_id,
+                            protocol.op_kind_tag(protocol.OpKind::UpsertEntry),
+                            encoded_json,
+                        ) {
+                            Result::Err(_) => StepOutput { next_state: st, effects: [HostEffect::NotifyUser("encrypt_failed")] },
+                            Result::Ok(boxed) => {
+                                let env = protocol.EncryptedEnvelope { nonce: boxed.nonce, ciphertext: boxed.ciphertext };
+                                let op_id = st.next_op_seq;
+                                let sync_op = protocol.SyncPushOp {
+                                    op_id: sync_op_id,
+                                    generation: st.generation,
+                                    entry_id: entry_id,
+                                    op_kind: protocol.OpKind::UpsertEntry,
+                                    edited_at: now_utc,
+                                    envelope: Option::Some(env),
+                                };
+                                StepOutput {
+                                    next_state: st with { next_op_seq: op_id + 1 },
+                                    effects: [HostEffect::CommitGuardedLocalSave(
+                                        op_id,
+                                        st.session_epoch,
+                                        sync_op,
+                                        draft_id,
+                                        Option::Some(expected_ver),
+                                        true,
+                                        false,
+                                    )],
+                                }
+                            },
+                        },
+                    }
+                },
+                vault_domain.DraftSaveDecision::CommitNewEntry(new_entry_id, draft_id, encoded_json) => {
+                    match crypto_format.new_uuid_v4() {
+                        Result::Err(_) => StepOutput { next_state: st, effects: [HostEffect::NotifyUser("rng_failed")] },
+                        Result::Ok(sync_op_id) => match crypto_format.seal_entry(
+                            vault_key,
+                            st.account_id,
+                            st.generation,
+                            new_entry_id,
+                            protocol.op_kind_tag(protocol.OpKind::UpsertEntry),
+                            encoded_json,
+                        ) {
+                            Result::Err(_) => StepOutput { next_state: st, effects: [HostEffect::NotifyUser("encrypt_failed")] },
+                            Result::Ok(boxed) => {
+                                let env = protocol.EncryptedEnvelope { nonce: boxed.nonce, ciphertext: boxed.ciphertext };
+                                let op_id = st.next_op_seq;
+                                let sync_op = protocol.SyncPushOp {
+                                    op_id: sync_op_id,
+                                    generation: st.generation,
+                                    entry_id: new_entry_id,
+                                    op_kind: protocol.OpKind::UpsertEntry,
+                                    edited_at: now_utc,
+                                    envelope: Option::Some(env),
+                                };
+                                let is_save_as_new = match intent {
+                                    vault_domain.DraftSaveIntent::SaveAsNewAfterDelete => true,
+                                    _ => false,
+                                };
+                                StepOutput {
+                                    next_state: st with { next_op_seq: op_id + 1 },
+                                    effects: [HostEffect::CommitGuardedLocalSave(
+                                        op_id,
+                                        st.session_epoch,
+                                        sync_op,
+                                        draft_id,
+                                        Option::None,
+                                        false,
+                                        is_save_as_new,
+                                    )],
+                                }
+                            },
+                        },
+                    }
+                },
+            }
+        },
     }
 }
 
@@ -1044,4 +1166,137 @@ export fn derive_account_kek(kdf_output: Bytes, account_id: Uuid) -> Result<Byte
 
 export fn derive_account_auth_verifier(kdf_output: Bytes, account_id: Uuid) -> Result<Bytes, CryptoError> {
     crypto_format.derive_auth_verifier(kdf_output, account_id)
+}
+
+// --- Slice 1B Exports (Vault entries, A16 banks, Search/Recents, CSPRNG password gen, Drafts, Timers, A24/A9) ---
+
+export fn generate_vault_password(
+    opts: crypto_format.PasswordGenOptions,
+) -> Result<crypto_format.GeneratedPassword, string> {
+    crypto_format.generate_password(opts)
+}
+
+export fn seal_local_draft(
+    vault_key: Bytes,
+    account_id: Uuid,
+    generation: i64,
+    draft_id: Uuid,
+    plaintext_json: string,
+) -> Result<protocol.EncryptedEnvelope, CryptoError> {
+    let boxed = crypto_format.seal_draft(vault_key, account_id, generation, draft_id, plaintext_json)?;
+    Result::Ok(protocol.EncryptedEnvelope { nonce: boxed.nonce, ciphertext: boxed.ciphertext })
+}
+
+export fn open_local_draft(
+    vault_key: Bytes,
+    account_id: Uuid,
+    generation: i64,
+    draft_id: Uuid,
+    env: protocol.EncryptedEnvelope,
+) -> Result<string, CryptoError> {
+    crypto_format.open_draft(vault_key, account_id, generation, draft_id, env.nonce, env.ciphertext)
+}
+
+export fn validate_and_encode_vault_entry(
+    payload: vault_domain.VaultEntryPayload,
+    banks: Map<string, vault_domain.BankPayload>,
+    existing_entry: Option<vault_domain.VaultEntryPayload>,
+) -> Result<string, string> {
+    vault_domain.validate_and_encode_entry(payload, banks, existing_entry)
+}
+
+export fn decode_vault_entry(plaintext_json: string) -> Result<vault_domain.VaultEntryPayload, string> {
+    vault_domain.decode_entry(plaintext_json)
+}
+
+export fn validate_and_encode_vault_bank(payload: vault_domain.BankPayload) -> Result<string, string> {
+    vault_domain.validate_and_encode_bank(payload)
+}
+
+export fn decode_vault_bank(plaintext_json: string) -> Result<vault_domain.BankPayload, string> {
+    vault_domain.decode_bank(plaintext_json)
+}
+
+export fn list_selectable_banks(
+    banks: List<vault_domain.IndexedBank>,
+    current_card_bank_id: Option<Uuid>,
+) -> List<vault_domain.BankChoice> {
+    vault_domain.list_banks_for_picker(banks, current_card_bank_id)
+}
+
+export fn list_managed_banks(banks: List<vault_domain.IndexedBank>) -> List<vault_domain.IndexedBank> {
+    vault_domain.list_all_banks(banks)
+}
+
+export fn search_vault(
+    entries: List<vault_domain.IndexedEntry>,
+    banks: List<vault_domain.IndexedBank>,
+    drafts: List<vault_domain.DraftMeta>,
+    req: vault_domain.SearchRequest,
+) -> vault_domain.SearchResponse {
+    vault_domain.search_vault_entries(entries, banks, drafts, req)
+}
+
+export fn validate_safe_url(raw_url: string) -> Option<string> {
+    vault_domain.safe_open_url(raw_url)
+}
+
+export fn extract_card_last_four(card_number: string) -> string {
+    vault_domain.extract_card_last4(card_number)
+}
+
+export fn check_draft_conflict(
+    draft: vault_domain.DraftMeta,
+    saved: Option<vault_domain.SavedEntrySummary>,
+) -> vault_domain.DraftConflictStatus {
+    vault_domain.classify_draft_conflict(draft, saved)
+}
+
+export fn evaluate_draft_statuses(
+    drafts: List<vault_domain.DraftMeta>,
+    saved_summaries: List<vault_domain.SavedEntrySummary>,
+) -> List<vault_domain.DraftStatusItem> {
+    vault_domain.evaluate_all_drafts(drafts, saved_summaries)
+}
+
+export fn plan_draft_save_action(
+    can_mutate: bool,
+    draft: vault_domain.DraftPayload,
+    saved: Option<vault_domain.SavedEntrySummary>,
+    existing_entry: Option<vault_domain.VaultEntryPayload>,
+    banks: Map<string, vault_domain.BankPayload>,
+    intent: vault_domain.DraftSaveIntent,
+    acknowledged_server_version: Option<i64>,
+) -> vault_domain.DraftSaveDecision {
+    vault_domain.plan_draft_save(
+        can_mutate,
+        draft,
+        saved,
+        existing_entry,
+        banks,
+        intent,
+        acknowledged_server_version,
+    )
+}
+
+export fn validate_vault_lock_policy(
+    policy: vault_domain.LockTimerPolicy,
+) -> Result<vault_domain.LockTimerPolicy, string> {
+    vault_domain.validate_lock_timer_policy(policy)
+}
+
+export fn evaluate_vault_lock_timers(
+    policy: vault_domain.LockTimerPolicy,
+    snap: vault_domain.LockTimerSnapshot,
+    now_ms: i64,
+) -> vault_domain.LockTimerAction {
+    vault_domain.evaluate_lock_timers(policy, snap, now_ms)
+}
+
+export fn next_sync_poll_delay_ms(consecutive_errors: i64) -> i64 {
+    vault_domain.compute_next_poll_delay_ms(consecutive_errors)
+}
+
+export fn check_sign_out_warning(outbox_count: i64, draft_count: i64) -> vault_domain.SignOutCheckResult {
+    vault_domain.check_sign_out(outbox_count, draft_count)
 }

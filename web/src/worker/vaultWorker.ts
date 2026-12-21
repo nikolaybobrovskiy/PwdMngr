@@ -4,7 +4,21 @@ import {
   loadClientCore,
   type ClientCore,
   type ClientState,
-  type protocol_OpKind,
+  type crypto_format_GeneratedPassword,
+  type crypto_format_PasswordGenOptions,
+  type vault_domain_BankChoice,
+  type vault_domain_DraftConflictStatus,
+  type vault_domain_DraftPayload,
+  type vault_domain_DraftSaveDecision,
+  type vault_domain_DraftSaveIntent,
+  type vault_domain_DraftStatusItem,
+  type vault_domain_EntryListItem,
+  type vault_domain_EntryType,
+  type vault_domain_IndexedBank,
+  type vault_domain_IndexedEntry,
+  type vault_domain_LockTimerAction,
+  type vault_domain_LockTimerPolicy,
+  type vault_domain_SignOutCheckResult,
 } from "../../../generated/ak0/ClientCore/ClientCore.ts";
 import { IdbAccountStore } from "../adapters/idb.ts";
 import { deriveArgon2idDisposable } from "../adapters/kdf.ts";
@@ -12,7 +26,8 @@ import { VaultRuntime } from "./vaultRuntime.ts";
 
 /**
  * Dedicated Web Worker hosting synchronous ClientCore.wasm + disposable ak0_wasm_kdf.wasm (A1).
- * Keeps all vault key material and plaintext encryption inside the worker isolate.
+ * Keeps all vault key material, decrypted search index, drafts, and plaintext encryption
+ * inside the worker isolate; runs A24 60s polling and wall-clock idle lock checks.
  */
 
 export type WorkerCommand =
@@ -28,23 +43,199 @@ export type WorkerCommand =
   | { readonly type: "unlock"; readonly password: string; readonly memoryKib?: number }
   | { readonly type: "lock" }
   | { readonly type: "set_online"; readonly online: boolean }
-  | { readonly type: "save_entry"; readonly title: string; readonly secret: string }
   | { readonly type: "sync_now" }
-  | { readonly type: "list_entries" };
+  | {
+      readonly type: "search";
+      readonly searchText: string;
+      readonly typeFilter: vault_domain_EntryType | null;
+      readonly favoritesOnly: boolean;
+    }
+  | { readonly type: "open_entry"; readonly entryId: string }
+  | { readonly type: "open_draft"; readonly draftId: string }
+  | { readonly type: "save_draft"; readonly draft: vault_domain_DraftPayload }
+  | { readonly type: "discard_draft"; readonly draftId: string }
+  | {
+      readonly type: "save_draft_entry";
+      readonly draft: vault_domain_DraftPayload;
+      readonly intent: vault_domain_DraftSaveIntent;
+      readonly acknowledgedServerVersion: number | null;
+    }
+  | { readonly type: "delete_entry"; readonly entryId: string }
+  | {
+      readonly type: "save_bank";
+      readonly bankId: string | null;
+      readonly name: string;
+      readonly archived: boolean;
+    }
+  | { readonly type: "list_selectable_banks"; readonly currentCardBankId: string | null }
+  | { readonly type: "generate_password"; readonly options: crypto_format_PasswordGenOptions }
+  | { readonly type: "clear_password_preview" }
+  | { readonly type: "set_lock_policy"; readonly policy: vault_domain_LockTimerPolicy }
+  | { readonly type: "user_activity" }
+  | { readonly type: "visibility_hidden" }
+  | { readonly type: "visibility_visible" }
+  | { readonly type: "check_sign_out" }
+  | { readonly type: "sign_out"; readonly confirmDiscard: boolean };
+
+export type WorkerMessage =
+  | {
+      readonly type: "state";
+      readonly ready?: boolean;
+      readonly online?: boolean;
+      readonly state: ClientState;
+      readonly unlocked: boolean;
+      readonly privacyHidden: boolean;
+      readonly backupCovered: boolean;
+      readonly lockPolicy: vault_domain_LockTimerPolicy;
+      readonly nextPollDelayMs: number;
+      readonly notifications: readonly string[];
+      readonly kdfMs?: number;
+      readonly kdfPeakMiB?: number;
+      readonly items?: readonly vault_domain_EntryListItem[];
+      readonly recents?: readonly vault_domain_EntryListItem[];
+      readonly banks?: readonly vault_domain_IndexedBank[];
+      readonly draftStatuses?: readonly vault_domain_DraftStatusItem[];
+    }
+  | {
+      readonly type: "entry_detail";
+      readonly entry: vault_domain_IndexedEntry;
+      readonly bankName: string | null;
+      readonly bankArchived: boolean;
+      readonly safeUrl: string | null;
+      readonly draft: vault_domain_DraftPayload | null;
+      readonly conflict: vault_domain_DraftConflictStatus;
+      readonly selectableBanks: readonly vault_domain_BankChoice[];
+    }
+  | {
+      readonly type: "draft_detail";
+      readonly draft: vault_domain_DraftPayload;
+      readonly conflict: vault_domain_DraftConflictStatus;
+      readonly selectableBanks: readonly vault_domain_BankChoice[];
+    }
+  | {
+      readonly type: "selectable_banks";
+      readonly banks: readonly vault_domain_BankChoice[];
+    }
+  | {
+      readonly type: "save_result";
+      readonly ok: boolean;
+      readonly entryId?: string;
+      readonly decision?: vault_domain_DraftSaveDecision;
+      readonly txConflict?: "Outdated" | "Deleted" | "DraftAlreadyConsumed";
+      readonly currentServerVersion?: number;
+    }
+  | {
+      readonly type: "password_generated";
+      readonly ok: boolean;
+      readonly generated?: crypto_format_GeneratedPassword;
+      readonly code?: string;
+    }
+  | {
+      readonly type: "visibility_result";
+      readonly action: vault_domain_LockTimerAction;
+      readonly unlocked: boolean;
+      readonly privacyHidden: boolean;
+    }
+  | {
+      readonly type: "sign_out_check";
+      readonly check: vault_domain_SignOutCheckResult;
+    }
+  | {
+      readonly type: "error";
+      readonly code: string;
+    };
 
 let core: ClientCore | null = null;
 let runtime: VaultRuntime | null = null;
 let kdfBytes: ArrayBuffer | null = null;
 let currentAccountId = "";
+let lastSearch: {
+  searchText: string;
+  typeFilter: vault_domain_EntryType | null;
+  favoritesOnly: boolean;
+} = { searchText: "", typeFilter: null, favoritesOnly: false };
 
-function postSnapshot(extra?: Record<string, unknown>): void {
+let pollTimerId: ReturnType<typeof setTimeout> | null = null;
+let idleTimerId: ReturnType<typeof setInterval> | null = null;
+
+function stopTimers(): void {
+  if (pollTimerId !== null) {
+    clearTimeout(pollTimerId);
+    pollTimerId = null;
+  }
+  if (idleTimerId !== null) {
+    clearInterval(idleTimerId);
+    idleTimerId = null;
+  }
+}
+
+function scheduleNextPoll(): void {
+  if (pollTimerId !== null) {
+    clearTimeout(pollTimerId);
+    pollTimerId = null;
+  }
+  if (!runtime || !runtime.isUnlockedInMemory()) return;
+  const delay = runtime.getNextPollDelayMs();
+  pollTimerId = setTimeout(async () => {
+    pollTimerId = null;
+    if (!runtime || !runtime.isUnlockedInMemory()) return;
+    // A24: Poll tick NEVER resets the idle lock timer!
+    runtime.pollTick();
+    await runtime.whenIdle();
+    await postFullView();
+    scheduleNextPoll();
+  }, delay);
+}
+
+function startTimers(): void {
+  stopTimers();
+  if (!runtime || !runtime.isUnlockedInMemory()) return;
+  scheduleNextPoll();
+  idleTimerId = setInterval(async () => {
+    if (!runtime || !runtime.isUnlockedInMemory()) {
+      stopTimers();
+      return;
+    }
+    const action = runtime.checkIdleTimer();
+    if (action === "LockIdleExpired" || action === "LockBackgroundExpired") {
+      stopTimers();
+      await runtime.whenIdle();
+      await postFullView();
+    }
+  }, 5_000);
+}
+
+function postSnapshot(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>): void {
   if (!runtime) return;
-  self.postMessage({
+  const msg: WorkerMessage = {
     type: "state",
     state: runtime.getState(),
     unlocked: runtime.isUnlockedInMemory(),
+    privacyHidden: runtime.isPrivacyHidden(),
     backupCovered: runtime.isBackupCovered(),
+    lockPolicy: runtime.getLockPolicy(),
+    nextPollDelayMs: runtime.getNextPollDelayMs(),
     notifications: runtime.notifications.slice(-10),
+    ...extra,
+  };
+  self.postMessage(msg);
+}
+
+async function postFullView(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>): Promise<void> {
+  if (!runtime) return;
+  if (!runtime.isUnlockedInMemory()) {
+    stopTimers();
+    postSnapshot({ items: [], recents: [], banks: [], draftStatuses: [], ...extra });
+    return;
+  }
+  const searchRes = runtime.searchVault(lastSearch);
+  const banks = runtime.listManagedBanks();
+  const draftStatuses = await runtime.listDraftStatuses();
+  postSnapshot({
+    items: searchRes.items,
+    recents: searchRes.recents,
+    banks,
+    draftStatuses,
     ...extra,
   });
 }
@@ -53,6 +244,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
   const cmd = event.data;
   try {
     if (cmd.type === "init") {
+      stopTimers();
       const [coreResp, kdfResp] = await Promise.all([
         fetch(cmd.clientWasmUrl),
         fetch(cmd.kdfWasmUrl),
@@ -101,81 +293,290 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         onStateChange: () => postSnapshot(),
         onNotify: () => postSnapshot(),
       });
+      await runtime.setLockPolicy(await store.getLockPolicy());
       postSnapshot({ ready: true });
       return;
     }
 
     if (!runtime || !core || !kdfBytes) {
-      self.postMessage({ type: "error", code: "WORKER_NOT_INITIALIZED" });
+      self.postMessage({ type: "error", code: "WORKER_NOT_INITIALIZED" } satisfies WorkerMessage);
       return;
     }
 
-    if (cmd.type === "unlock") {
-      const salt = new TextEncoder().encode(currentAccountId.slice(0, 16));
-      const kdf = await deriveArgon2idDisposable(kdfBytes, cmd.password, salt, {
-        memoryKib: cmd.memoryKib ?? 32768,
-        iterations: 2,
-        parallelism: 1,
-      });
-      const kekRes = core.deriveAccountKek(bytesToBase64(kdf.key), currentAccountId);
-      kdf.key.fill(0);
-      if (!kekRes.ok) {
-        self.postMessage({ type: "error", code: "KDF_DERIVE_FAILED" });
+    switch (cmd.type) {
+      case "unlock": {
+        const salt = new TextEncoder().encode(currentAccountId.slice(0, 16));
+        const kdf = await deriveArgon2idDisposable(kdfBytes, cmd.password, salt, {
+          memoryKib: cmd.memoryKib ?? 32768,
+          iterations: 2,
+          parallelism: 1,
+        });
+        const kekRes = core.deriveAccountKek(bytesToBase64(kdf.key), currentAccountId);
+        kdf.key.fill(0);
+        if (!kekRes.ok) {
+          self.postMessage({ type: "error", code: "KDF_DERIVE_FAILED" } satisfies WorkerMessage);
+          return;
+        }
+        runtime.unlockWithVaultKey(kekRes.value);
+        await runtime.hydrateUnlockedCache();
+        // A24: Check for remote changes on unlock
+        runtime.triggerSync();
+        await runtime.whenIdle();
+        if (runtime.isUnlockedInMemory()) {
+          startTimers();
+        }
+        await postFullView({
+          kdfMs: Math.round(kdf.durationMs),
+          kdfPeakMiB: Math.round((kdf.peakMemoryBytes / (1024 * 1024)) * 10) / 10,
+        });
         return;
       }
-      runtime.unlockWithVaultKey(kekRes.value);
-      await runtime.whenIdle();
-      postSnapshot({
-        kdfMs: Math.round(kdf.durationMs),
-        kdfPeakMiB: Math.round((kdf.peakMemoryBytes / (1024 * 1024)) * 10) / 10,
-      });
-      return;
-    }
 
-    if (cmd.type === "lock") {
-      runtime.lock();
-      await runtime.whenIdle();
-      postSnapshot();
-      return;
-    }
-
-    if (cmd.type === "set_online") {
-      runtime.setOnline(cmd.online);
-      postSnapshot({ online: cmd.online });
-      return;
-    }
-
-    if (cmd.type === "save_entry") {
-      const idRes = core.generateNewUuid();
-      if (!idRes.ok) {
-        self.postMessage({ type: "error", code: "UUID_FAILED" });
+      case "lock": {
+        stopTimers();
+        runtime.lock();
+        await runtime.whenIdle();
+        await postFullView();
         return;
       }
-      const kind: protocol_OpKind = "UpsertEntry";
-      runtime.saveEntry(
-        idRes.value,
-        kind,
-        JSON.stringify({ title: cmd.title, secret: cmd.secret }),
-      );
-      await runtime.whenIdle();
-      const entries = runtime.isUnlockedInMemory() ? await runtime.decryptStoredEntries() : [];
-      postSnapshot({ entries });
-      return;
-    }
 
-    if (cmd.type === "sync_now") {
-      runtime.triggerSync();
-      await runtime.whenIdle();
-      const entries = runtime.isUnlockedInMemory() ? await runtime.decryptStoredEntries() : [];
-      postSnapshot({ entries });
-      return;
-    }
+      case "set_online": {
+        runtime.setOnline(cmd.online);
+        if (cmd.online) {
+          // A24: Check on reconnect (status-only if locked; full sync if unlocked)
+          runtime.triggerSyncNow();
+          await runtime.whenIdle();
+          if (runtime.isUnlockedInMemory()) scheduleNextPoll();
+        }
+        await postFullView({ online: cmd.online });
+        return;
+      }
 
-    if (cmd.type === "list_entries") {
-      const entries = runtime.isUnlockedInMemory() ? await runtime.decryptStoredEntries() : [];
-      postSnapshot({ entries });
+      case "sync_now": {
+        runtime.triggerSyncNow();
+        await runtime.whenIdle();
+        if (runtime.isUnlockedInMemory()) scheduleNextPoll();
+        await postFullView();
+        return;
+      }
+
+      case "search": {
+        lastSearch = {
+          searchText: cmd.searchText,
+          typeFilter: cmd.typeFilter,
+          favoritesOnly: cmd.favoritesOnly,
+        };
+        await postFullView();
+        return;
+      }
+
+      case "open_entry": {
+        const detail = await runtime.openEntryDetail(cmd.entryId);
+        if (!detail) {
+          self.postMessage({ type: "error", code: "ENTRY_NOT_FOUND" } satisfies WorkerMessage);
+          return;
+        }
+        const currentCardBankId =
+          detail.entry.payload.entryType === "PaymentCard"
+            ? (detail.entry.payload.card?.bankId ?? null)
+            : null;
+        const msg: WorkerMessage = {
+          type: "entry_detail",
+          entry: detail.entry,
+          bankName: detail.bankName,
+          bankArchived: detail.bankArchived,
+          safeUrl: detail.safeUrl,
+          draft: detail.draft,
+          conflict: detail.conflict,
+          selectableBanks: runtime.listSelectableBanks(currentCardBankId),
+        };
+        self.postMessage(msg);
+        await postFullView();
+        return;
+      }
+
+      case "open_draft": {
+        const draft = runtime.getDecryptedDraft(cmd.draftId);
+        if (!draft) {
+          self.postMessage({ type: "error", code: "DRAFT_NOT_FOUND" } satisfies WorkerMessage);
+          return;
+        }
+        const statuses = await runtime.listDraftStatuses();
+        const found = statuses.find((s) => s.draftId === cmd.draftId);
+        const cardBankId =
+          draft.entry.entryType === "PaymentCard" ? (draft.entry.card?.bankId ?? null) : null;
+        const msg: WorkerMessage = {
+          type: "draft_detail",
+          draft,
+          conflict: found?.conflict ?? { kind: "Clean" },
+          selectableBanks: runtime.listSelectableBanks(cardBankId),
+        };
+        self.postMessage(msg);
+        return;
+      }
+
+      case "save_draft": {
+        const res = await runtime.saveLocalDraft(cmd.draft);
+        if (!res.ok) {
+          self.postMessage({ type: "error", code: res.code } satisfies WorkerMessage);
+          return;
+        }
+        await postFullView();
+        return;
+      }
+
+      case "discard_draft": {
+        await runtime.discardDraft(cmd.draftId);
+        await postFullView();
+        return;
+      }
+
+      case "save_draft_entry": {
+        const res = await runtime.saveDraftEntry({
+          draft: cmd.draft,
+          intent: cmd.intent,
+          acknowledgedServerVersion: cmd.acknowledgedServerVersion,
+        });
+        if (res.ok) {
+          self.postMessage({
+            type: "save_result",
+            ok: true,
+            entryId: res.entryId,
+          } satisfies WorkerMessage);
+        } else if ("decision" in res) {
+          self.postMessage({
+            type: "save_result",
+            ok: false,
+            decision: res.decision,
+          } satisfies WorkerMessage);
+        } else {
+          self.postMessage({
+            type: "save_result",
+            ok: false,
+            txConflict: res.txConflict,
+            currentServerVersion: res.currentServerVersion,
+          } satisfies WorkerMessage);
+        }
+        await postFullView();
+        return;
+      }
+
+      case "delete_entry": {
+        runtime.deleteEntry(cmd.entryId);
+        await runtime.whenIdle();
+        await postFullView();
+        return;
+      }
+
+      case "save_bank": {
+        const res = await runtime.saveBank({
+          bankId: cmd.bankId,
+          name: cmd.name,
+          archived: cmd.archived,
+        });
+        if (!res.ok) {
+          self.postMessage({ type: "error", code: res.code } satisfies WorkerMessage);
+          return;
+        }
+        await postFullView();
+        return;
+      }
+
+      case "list_selectable_banks": {
+        self.postMessage({
+          type: "selectable_banks",
+          banks: runtime.listSelectableBanks(cmd.currentCardBankId),
+        } satisfies WorkerMessage);
+        return;
+      }
+
+      case "generate_password": {
+        const res = runtime.generatePassword(cmd.options);
+        if (res.ok) {
+          self.postMessage({
+            type: "password_generated",
+            ok: true,
+            generated: res.generated,
+          } satisfies WorkerMessage);
+        } else {
+          self.postMessage({
+            type: "password_generated",
+            ok: false,
+            code: res.code,
+          } satisfies WorkerMessage);
+        }
+        return;
+      }
+
+      case "clear_password_preview": {
+        runtime.clearPasswordGeneratorPreview();
+        return;
+      }
+
+      case "set_lock_policy": {
+        const res = await runtime.setLockPolicy(cmd.policy);
+        if (!res.ok) {
+          self.postMessage({ type: "error", code: res.code } satisfies WorkerMessage);
+          return;
+        }
+        postSnapshot();
+        return;
+      }
+
+      case "user_activity": {
+        runtime.recordUserActivity();
+        return;
+      }
+
+      case "visibility_hidden": {
+        const action = runtime.onVisibilityHidden();
+        if (action === "LockBackgroundExpired" || action === "LockIdleExpired") {
+          stopTimers();
+        }
+        self.postMessage({
+          type: "visibility_result",
+          action,
+          unlocked: runtime.isUnlockedInMemory(),
+          privacyHidden: runtime.isPrivacyHidden(),
+        } satisfies WorkerMessage);
+        await postFullView();
+        return;
+      }
+
+      case "visibility_visible": {
+        const action = runtime.onVisibilityVisible();
+        await runtime.whenIdle();
+        if (action === "LockBackgroundExpired" || action === "LockIdleExpired") {
+          stopTimers();
+        } else if (runtime.isUnlockedInMemory()) {
+          startTimers();
+        }
+        self.postMessage({
+          type: "visibility_result",
+          action,
+          unlocked: runtime.isUnlockedInMemory(),
+          privacyHidden: runtime.isPrivacyHidden(),
+        } satisfies WorkerMessage);
+        await postFullView();
+        return;
+      }
+
+      case "check_sign_out": {
+        const check = await runtime.checkSignOutLive();
+        self.postMessage({ type: "sign_out_check", check } satisfies WorkerMessage);
+        return;
+      }
+
+      case "sign_out": {
+        const { state } = await runtime.signOutLive(cmd.confirmDiscard);
+        if (state.mode === "SignedOut") {
+          stopTimers();
+        }
+        await postFullView();
+        return;
+      }
     }
   } catch {
-    self.postMessage({ type: "error", code: "WORKER_OPERATION_FAILED" });
+    self.postMessage({ type: "error", code: "WORKER_OPERATION_FAILED" } satisfies WorkerMessage);
   }
 };

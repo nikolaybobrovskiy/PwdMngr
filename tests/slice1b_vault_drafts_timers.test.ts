@@ -1,0 +1,1051 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  loadClientCore,
+  type Base64Bytes,
+  type ClientCore,
+  type ClientState,
+  type vault_domain_DraftPayload,
+  type vault_domain_VaultEntryPayload,
+} from "../generated/ak0/ClientCore/ClientCore.ts";
+import { loadWorkerCore } from "../generated/ak0/WorkerCore/WorkerCore.ts";
+import { InMemoryAccountStore } from "../web/src/adapters/idb.ts";
+import { CameraSafetyGuard, SingleAccountProfileGuard } from "../web/src/adapters/profile.ts";
+import { InMemoryTabLockBroker } from "../web/src/adapters/tabLock.ts";
+import { VaultRuntime, type FetchLike } from "../web/src/worker/vaultRuntime.ts";
+import { createWorkerHandler } from "../worker/src/app.ts";
+import type { PrivacySafeLogEntry, WorkerEnv } from "../worker/src/types.ts";
+import { SqliteD1Database } from "./helpers/sqlite_d1.ts";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const migrationPath = path.join(root, "worker", "migrations", "0001_init.sql");
+const clientWasmBytes = fs.readFileSync(
+  path.join(root, "generated", "ak0", "ClientCore", "ClientCore.wasm"),
+);
+const workerWasmBytes = fs.readFileSync(
+  path.join(root, "generated", "ak0", "WorkerCore", "WorkerCore.wasm"),
+);
+
+async function createTestHarness(initialNow = "2026-07-01T10:00:00Z") {
+  let currentNow = new Date(initialNow);
+  const db = new SqliteD1Database(":memory:");
+  db.applyMigrationFile(migrationPath);
+  const workerCore = await loadWorkerCore(workerWasmBytes);
+  const clientCore = await loadClientCore(clientWasmBytes);
+  const logs: PrivacySafeLogEntry[] = [];
+
+  const env: WorkerEnv = {
+    DB: db,
+    TICKET_HMAC_KEY: "slice1b-synthetic-hmac-secret-0123456789",
+    MIN_SYNC_VERSION: "1",
+    ALLOW_TEST_BOOTSTRAP: "true",
+    now: () => currentNow,
+    logSink: (entry) => logs.push(entry),
+  };
+  const appOutage = { enabled: false };
+  const handler = createWorkerHandler(async () => workerCore);
+  const fetchFn: FetchLike = async (input, init) => {
+    if (appOutage.enabled) {
+      return new Response(JSON.stringify({ code: "SERVICE_UNAVAILABLE" }), {
+        status: 503,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const req = input instanceof Request ? input : new Request(String(input), init);
+    return handler(req, env);
+  };
+
+  async function bootstrapDevice(
+    label: string,
+    vaultKeyB64?: Base64Bytes,
+    existingAccountId?: string,
+  ) {
+    const resp = await fetchFn("https://pwdmngr.test/api/test/bootstrap", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ accountId: existingAccountId, deviceLabel: label }),
+    });
+    assert.equal(resp.status, 201);
+    const data = (await resp.json()) as {
+      accountId: string;
+      deviceAuthId: string;
+      token: string;
+    };
+    const vk = vaultKeyB64 ?? (() => {
+      const r = clientCore.generateNewVaultKey();
+      assert.equal(r.ok, true);
+      if (!r.ok) throw new Error("rng failed");
+      return r.value;
+    })();
+    const store = new InMemoryAccountStore();
+    const initialState: ClientState = {
+      accountId: data.accountId,
+      deviceAuthId: data.deviceAuthId,
+      mode: "Locked",
+      sessionEpoch: 1,
+      generation: 1,
+      lastSeq: 0,
+      latestSavedServerSeq: 0,
+      passwordVersion: 1,
+      clientSyncVersion: 1,
+      syncPausedUpdate: false,
+      activeSyncOpId: null,
+      pendingOp: null,
+      serverCoveredSeq: 0,
+      restoreBaselineSeq: 0,
+      localExport: null,
+      outboxCount: 0,
+      outboxMaxSeq: 0,
+      nextOpSeq: 1,
+    };
+    const rt = new VaultRuntime({
+      core: clientCore,
+      store,
+      apiBaseUrl: "https://pwdmngr.test",
+      bearerToken: data.token,
+      initialState,
+      fetchFn,
+      now: () => currentNow,
+    });
+    rt.unlockWithVaultKey(vk);
+    await rt.hydrateUnlockedCache();
+    return { rt, store, accountId: data.accountId, deviceAuthId: data.deviceAuthId, vaultKeyB64: vk };
+  }
+
+  return {
+    db,
+    clientCore,
+    fetchFn,
+    logs,
+    bootstrapDevice,
+    setNow(isoOrMs: string | number) {
+      currentNow = new Date(isoOrMs);
+    },
+    advanceMs(ms: number) {
+      currentNow = new Date(currentNow.getTime() + ms);
+    },
+    getNowMs() {
+      return currentNow.getTime();
+    },
+    setServerOutage(on: boolean) {
+      appOutage.enabled = on;
+    },
+    close() {
+      db.close();
+    },
+  };
+}
+
+function makeDraft(
+  core: ClientCore,
+  entry: vault_domain_VaultEntryPayload,
+  opts?: { draftId?: string; targetEntryId?: string | null; baseServerVersion?: number; updatedAt?: string },
+): vault_domain_DraftPayload {
+  const idRes = core.generateNewUuid();
+  assert.equal(idRes.ok, true);
+  if (!idRes.ok) throw new Error("uuid failed");
+  return {
+    draftId: opts?.draftId ?? idRes.value,
+    targetEntryId: opts?.targetEntryId ?? null,
+    baseServerVersion: opts?.baseServerVersion ?? 0,
+    updatedAt: opts?.updatedAt ?? "2026-07-01T10:00:00Z",
+    entry,
+  };
+}
+
+test("Slice 1B: All 7 entry types + A16 bank rename/archive/restore & offline card-link race + safe URL", async () => {
+  const h = await createTestHarness();
+  try {
+    const devA = await h.bootstrapDevice("phone-A");
+    const devB = await h.bootstrapDevice("laptop-B", devA.vaultKeyB64, devA.accountId);
+
+    // 1. Create two personal banks on Device A (EN & RU incl. Ё)
+    const b1 = await devA.rt.saveBank({ name: "Сбер Ёлка", archived: false });
+    assert.equal(b1.ok, true);
+    if (!b1.ok) throw new Error("bank1 failed");
+    const b2 = await devA.rt.saveBank({ name: "Alpha Synthetic Bank", archived: false });
+    assert.equal(b2.ok, true);
+    if (!b2.ok) throw new Error("bank2 failed");
+
+    // 2. Save all 7 entry types via draft-save pipeline
+    const entries: vault_domain_VaultEntryPayload[] = [
+      {
+        schemaVersion: 1,
+        entryType: "WebsiteLogin",
+        title: "Family Cloud Portal",
+        favorite: true,
+        website: {
+          url: "https://portal.example.org/signin?token=secretquery",
+          username: "nikolay_demo",
+          email: "demo.member@example.org",
+          password: "LoginSecretPass#99!",
+          notes: "PrivateRecoveryHintWord",
+        },
+      },
+      {
+        schemaVersion: 1,
+        entryType: "PaymentCard",
+        title: "Daily Debit Card",
+        favorite: false,
+        card: {
+          bankId: b1.bankId,
+          cardholder: "IVAN IVANOV",
+          cardNumber: "4000 1234 5678 4242",
+          expiration: "12/29",
+          cvv: "987",
+          pin: "4321",
+          notes: "CardPrivateMemo",
+        },
+      },
+      {
+        schemaVersion: 1,
+        entryType: "Password",
+        title: "Home Router WiFi",
+        favorite: false,
+        password: {
+          username: "router_admin",
+          password: "RouterUltraSecret#77",
+          notes: "RouterNoteHidden",
+        },
+      },
+      {
+        schemaVersion: 1,
+        entryType: "SecureNote",
+        title: "Safe Combination Title",
+        favorite: true,
+        secureNote: {
+          body: "TopSecretVaultComboWord999",
+        },
+      },
+      {
+        schemaVersion: 1,
+        entryType: "Code",
+        title: "Building Entrance",
+        favorite: false,
+        code: {
+          code: "7744#88",
+          notes: "CodePrivateNote",
+        },
+      },
+      {
+        schemaVersion: 1,
+        entryType: "Passport",
+        title: "Foreign Passport Ёжик",
+        favorite: false,
+        passport: {
+          number: "75 9998881",
+          passportType: "P",
+          issuingCountry: "RUS",
+          issuingAuthority: "MVD 77001",
+          issuingAuthorityCode: "770-001",
+          issueDate: "2022-03-10",
+          expirationDate: "2032-03-10",
+          placeOfBirth: "MOSCOW",
+        },
+      },
+      {
+        schemaVersion: 1,
+        entryType: "SimpleNote",
+        title: "Список покупок",
+        favorite: false,
+        simpleNote: {
+          body: "Купить молоко и свежий хлеб в Ёлочке рядом с домом",
+        },
+      },
+    ];
+
+    const savedIds: string[] = [];
+    for (const payload of entries) {
+      const draft = makeDraft(h.clientCore, payload);
+      await devA.rt.saveLocalDraft(draft);
+      const res = await devA.rt.saveDraftEntry({ draft });
+      assert.equal(res.ok, true, `Failed to save ${payload.entryType}`);
+      if (!res.ok) throw new Error("save failed");
+      savedIds.push(res.entryId);
+    }
+
+    // Sync Device A -> Server -> Device B
+    devA.rt.triggerSyncNow();
+    await devA.rt.whenIdle();
+    devB.rt.triggerSyncNow();
+    await devB.rt.whenIdle();
+    await devB.rt.hydrateUnlockedCache();
+
+    // Verify all 7 entries & both banks synced to Device B cleanly
+    const searchAllB = devB.rt.searchVault({});
+    assert.equal(searchAllB.items.length, 7);
+    assert.equal(devB.rt.listManagedBanks().length, 2);
+
+    // 3. A16 Bank Rename: updates linked PaymentCard display & search WITHOUT rewriting card record!
+    const cardId = savedIds[1];
+    const cardBeforeRename = await devB.rt.openEntryDetail(cardId);
+    assert.ok(cardBeforeRename);
+    assert.equal(cardBeforeRename.bankName, "Сбер Ёлка");
+    const cardSeqBefore = cardBeforeRename.entry.changeSeq;
+
+    h.advanceMs(2_000);
+    const ren = await devB.rt.saveBank({ bankId: b1.bankId, name: "Сбер Новый", archived: false });
+    assert.equal(ren.ok, true);
+    const cardAfterRename = await devB.rt.openEntryDetail(cardId);
+    assert.ok(cardAfterRename);
+    assert.equal(cardAfterRename.bankName, "Сбер Новый");
+    assert.equal(cardAfterRename.entry.changeSeq, cardSeqBefore, "card record must NOT be rewritten on bank rename");
+    assert.equal(devB.rt.searchVault({ searchText: "сбер новый" }).items.length, 1);
+
+    // 4. A16 Bank Archive & Restore: hidden from new card choices, rejected on new cards, kept on linked card!
+    h.advanceMs(2_000);
+    await devB.rt.saveBank({ bankId: b1.bankId, name: "Сбер Новый", archived: true });
+    const newCardChoices = devB.rt.listSelectableBanks(null);
+    assert.equal(newCardChoices.some((c) => c.bankId === b1.bankId), false, "archived bank hidden from new card choices");
+    const linkedCardChoices = devB.rt.listSelectableBanks(b1.bankId);
+    assert.equal(
+      linkedCardChoices.some((c) => c.bankId === b1.bankId && c.archived && !c.selectable),
+      true,
+      "linked card still displays archived bank",
+    );
+
+    // Attempting to save a BRAND NEW card linked to archived bank fails with bank_archived
+    const badNewCard = makeDraft(h.clientCore, {
+      schemaVersion: 1,
+      entryType: "PaymentCard",
+      title: "New Card Archived Bank",
+      favorite: false,
+      card: { bankId: b1.bankId, cardholder: "", cardNumber: "1111 2222 3333 4444", expiration: "", cvv: "", pin: "", notes: "" },
+    });
+    const badRes = await devB.rt.saveDraftEntry({ draft: badNewCard });
+    assert.equal(badRes.ok, false);
+    assert.ok("decision" in badRes && badRes.decision.kind === "Rejected" && badRes.decision.code === "bank_archived");
+
+    // Editing EXISTING linked card while keeping its archived bank succeeds (A16)
+    const editLinked = makeDraft(
+      h.clientCore,
+      {
+        ...cardAfterRename.entry.payload,
+        title: "Daily Debit Card Updated",
+      },
+      { draftId: cardId, targetEntryId: cardId, baseServerVersion: cardSeqBefore },
+    );
+    await devB.rt.saveLocalDraft(editLinked);
+    const keepLinkedRes = await devB.rt.saveDraftEntry({ draft: editLinked });
+    assert.equal(keepLinkedRes.ok, true, "existing linked card may keep its archived bank");
+
+    // Restore archived bank -> selectable again!
+    h.advanceMs(2_000);
+    await devB.rt.saveBank({ bankId: b1.bankId, name: "Сбер Новый", archived: false });
+    assert.equal(devB.rt.listSelectableBanks(null).some((c) => c.bankId === b1.bankId), true);
+
+    // 5. A16 Offline Card Link Race: Device A archives Bank 2 offline while Device B links a card to Bank 2 offline
+    devA.rt.setOnline(false);
+    devB.rt.setOnline(false);
+    h.advanceMs(2_000);
+    await devA.rt.saveBank({ bankId: b2.bankId, name: "Alpha Synthetic Bank", archived: true });
+    const raceCardDraft = makeDraft(h.clientCore, {
+      schemaVersion: 1,
+      entryType: "PaymentCard",
+      title: "Offline Linked Card",
+      favorite: false,
+      card: { bankId: b2.bankId, cardholder: "TEST", cardNumber: "5555 6666 7777 8888", expiration: "01/30", cvv: "123", pin: "0000", notes: "" },
+    });
+    await devB.rt.saveLocalDraft(raceCardDraft);
+    const raceCardSaved = await devB.rt.saveDraftEntry({ draft: raceCardDraft });
+    assert.equal(raceCardSaved.ok, true);
+    if (!raceCardSaved.ok) throw new Error("offline card save failed");
+
+    devA.rt.setOnline(true);
+    devB.rt.setOnline(true);
+    devA.rt.triggerSyncNow();
+    await devA.rt.whenIdle();
+    devB.rt.triggerSyncNow();
+    await devB.rt.whenIdle();
+    devA.rt.triggerSyncNow();
+    await devA.rt.whenIdle();
+
+    const raceDetailOnA = await devA.rt.openEntryDetail(raceCardSaved.entryId);
+    assert.ok(raceDetailOnA);
+    assert.equal(raceDetailOnA.bankName, "Alpha Synthetic Bank");
+    assert.equal(raceDetailOnA.bankArchived, true, "offline race card displays archived bank cleanly");
+
+    // 6. Safe URL validation (http/https only; rejects javascript:, data:, file:)
+    assert.equal(h.clientCore.validateSafeUrl("https://portal.example.org/login"), "https://portal.example.org/login");
+    assert.equal(h.clientCore.validateSafeUrl("example.com/vault"), "https://example.com/vault");
+    assert.equal(h.clientCore.validateSafeUrl("javascript:alert(1)"), null);
+    assert.equal(h.clientCore.validateSafeUrl("data:text/html,<script>1</script>"), null);
+    assert.equal(h.clientCore.validateSafeUrl("file:///etc/passwd"), null);
+    assert.equal(h.clientCore.validateSafeUrl("https://bad host.com"), null);
+  } finally {
+    h.close();
+  }
+});
+
+test("Slice 1B: In-WASM EN/RU search index, strict secret exclusion, favorites-first O(N log N) sort & recents", async () => {
+  const h = await createTestHarness();
+  try {
+    const dev = await h.bootstrapDevice("search-dev");
+    dev.rt.setOnline(false);
+
+    const bRes = await dev.rt.saveBank({ name: "Тинькофф Ёлка", archived: false });
+    assert.equal(bRes.ok, true);
+    if (!bRes.ok) throw new Error("bank failed");
+
+    const add = async (payload: vault_domain_VaultEntryPayload) => {
+      const d = makeDraft(h.clientCore, payload);
+      const r = await dev.rt.saveDraftEntry({ draft: d });
+      assert.equal(r.ok, true);
+      if (!r.ok) throw new Error("save failed");
+      return r.entryId;
+    };
+
+    const loginId = await add({
+      schemaVersion: 1,
+      entryType: "WebsiteLogin",
+      title: "Zebra Login",
+      favorite: true,
+      website: {
+        url: "https://mail.family-demo.example/auth?secret_param=LEAK_URL_QUERY",
+        username: "ivan_petrov",
+        email: "ivan@family-demo.example",
+        password: "NEVER_MATCH_THIS_PASSWORD",
+        notes: "NEVER_MATCH_LOGIN_NOTES",
+      },
+    });
+    const cardId = await add({
+      schemaVersion: 1,
+      entryType: "PaymentCard",
+      title: "Apple Pay Card",
+      favorite: false,
+      card: {
+        bankId: bRes.bankId,
+        cardholder: "SECRET_HOLDER_NAME",
+        cardNumber: "4111 2222 3333 9876",
+        expiration: "09/28",
+        cvv: "654",
+        pin: "7890",
+        notes: "NEVER_MATCH_CARD_NOTES",
+      },
+    });
+    const secureNoteId = await add({
+      schemaVersion: 1,
+      entryType: "SecureNote",
+      title: "Alpha Secure Note",
+      favorite: true,
+      secureNote: { body: "NEVER_MATCH_SECURE_NOTE_BODY_XYZ" },
+    });
+    const codeId = await add({
+      schemaVersion: 1,
+      entryType: "Code",
+      title: "Door Code",
+      favorite: false,
+      code: { code: "99887766", notes: "NEVER_MATCH_CODE_NOTES" },
+    });
+    const passportId = await add({
+      schemaVersion: 1,
+      entryType: "Passport",
+      title: "Internal Passport",
+      favorite: false,
+      passport: {
+        number: "4509 112233",
+        passportType: "RF",
+        issuingCountry: "RUS",
+        issuingAuthority: "UFMS",
+        issuingAuthorityCode: "770-099",
+        issueDate: "2020-01-01",
+        expirationDate: "",
+        placeOfBirth: "KAZAN",
+      },
+    });
+    const simpleNoteId = await add({
+      schemaVersion: 1,
+      entryType: "SimpleNote",
+      title: "Рецепт пирога",
+      favorite: false,
+      simpleNote: { body: "Мука, яблоки, сахар и корица Ёлка" },
+    });
+
+    // 1. Positive matches across ALL allowed fields (EN + RU + multi-token + last 4 digits)
+    assert.equal(dev.rt.searchVault({ searchText: "mail.family-demo.example" }).items[0]?.entryId, loginId);
+    assert.equal(dev.rt.searchVault({ searchText: "ivan_petrov" }).items[0]?.entryId, loginId);
+    assert.equal(dev.rt.searchVault({ searchText: "ivan@family-demo" }).items[0]?.entryId, loginId);
+    assert.equal(dev.rt.searchVault({ searchText: "тинькофф 9876" }).items[0]?.entryId, cardId);
+    assert.equal(dev.rt.searchVault({ searchText: "ЁЛКА 9876" }).items[0]?.entryId, cardId);
+    assert.equal(dev.rt.searchVault({ searchText: "яблоки корица" }).items[0]?.entryId, simpleNoteId);
+    assert.equal(dev.rt.searchVault({ searchText: "alpha secure" }).items[0]?.entryId, secureNoteId);
+
+    // 2. STRICT NEGATIVE SECURITY CHECKS: NEVER match passwords, PINs, CVVs, first-12 card digits, codes, passport numbers, SecureNote bodies, notes, or URL query!
+    for (const forbidden of [
+      "NEVER_MATCH_THIS_PASSWORD",
+      "NEVER_MATCH_LOGIN_NOTES",
+      "LEAK_URL_QUERY",
+      "4111",
+      "2222",
+      "3333",
+      "654",
+      "7890",
+      "NEVER_MATCH_CARD_NOTES",
+      "NEVER_MATCH_SECURE_NOTE_BODY_XYZ",
+      "99887766",
+      "NEVER_MATCH_CODE_NOTES",
+      "4509",
+      "112233",
+    ]) {
+      assert.equal(
+        dev.rt.searchVault({ searchText: forbidden }).items.length,
+        0,
+        `Forbidden secret term MUST NOT match search: ${forbidden}`,
+      );
+    }
+
+    // 3. List item subtitle masking check
+    const all = dev.rt.searchVault({});
+    const byId = new Map(all.items.map((i) => [i.entryId, i]));
+    assert.equal(byId.get(secureNoteId)?.subtitle, "", "SecureNote shows title ONLY in list");
+    assert.equal(byId.get(codeId)?.subtitle, "", "Code shows title ONLY in list");
+    assert.equal(byId.get(passportId)?.subtitle, "", "Passport shows title ONLY in list");
+    assert.equal(byId.get(cardId)?.subtitle, "Тинькофф Ёлка · •••• 9876");
+    assert.ok(byId.get(simpleNoteId)?.subtitle.includes("яблоки"), "SimpleNote shows preview in list");
+
+    // 4. Favorites-first alphabetical ordering
+    const orderedTitles = all.items.map((i) => i.title);
+    assert.deepEqual(orderedTitles, [
+      "Alpha Secure Note", // favorite, A
+      "Zebra Login",       // favorite, Z
+      "Apple Pay Card",    // non-fav, A
+      "Door Code",         // non-fav, D
+      "Internal Passport", // non-fav, I
+      "Рецепт пирога",     // non-fav, Cyrillic
+    ]);
+    assert.equal(dev.rt.searchVault({ favoritesOnly: true }).items.length, 2);
+    assert.equal(dev.rt.searchVault({ typeFilter: "PaymentCard" }).items.length, 1);
+
+    // 5. Recents: local-only (zero outbox mutations!), most-recent-first, removed on delete, cleared on lock
+    const outboxBeforeOpen = dev.rt.getState().outboxCount;
+    await dev.rt.openEntryDetail(cardId);
+    await dev.rt.openEntryDetail(loginId);
+    await dev.rt.openEntryDetail(cardId); // duplicate moves to top
+    assert.equal(dev.rt.getState().outboxCount, outboxBeforeOpen, "opening entries for recents must NOT create sync outbox ops");
+    assert.deepEqual(
+      dev.rt.searchVault({}).recents.map((r) => r.entryId),
+      [cardId, loginId],
+    );
+
+    // Deleting an entry removes it from recents
+    dev.rt.deleteEntry(cardId);
+    await dev.rt.whenIdle();
+    assert.deepEqual(
+      dev.rt.searchVault({}).recents.map((r) => r.entryId),
+      [loginId],
+    );
+
+    // Locking clears all in-memory decrypted entries, recents, and search results
+    dev.rt.lock();
+    assert.equal(dev.rt.searchVault({}).items.length, 0);
+    assert.equal(dev.rt.searchVault({}).recents.length, 0);
+
+    // 6. Verify O(N log N) iterative merge sort handles 2,000 entries (A23 target!) accurately & fast
+    const synthetic2000 = Array.from({ length: 2000 }, (_, i) => ({
+      entryId: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
+      changeSeq: i + 1,
+      editedAt: "2026-07-01T10:00:00Z",
+      payload: {
+        schemaVersion: 1,
+        entryType: "SimpleNote" as const,
+        title: `Item ${String(2000 - i).padStart(4, "0")}`,
+        favorite: i % 100 === 0,
+        simpleNote: { body: "benchmark body" },
+      },
+    }));
+    const t0 = performance.now();
+    const res2000 = h.clientCore.searchVault(synthetic2000, [], [], {
+      searchText: "",
+      typeFilter: null,
+      favoritesOnly: false,
+      recentEntryIds: [],
+    });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(res2000.items.length, 2000);
+    // First 20 must be favorites sorted ascending, followed by remaining 1,980 sorted ascending
+    assert.equal(res2000.items.slice(0, 20).every((x) => x.favorite), true);
+    assert.equal(res2000.items.slice(20).every((x) => !x.favorite), true);
+    for (let i = 1; i < 20; i++) {
+      assert.ok(res2000.items[i - 1].title < res2000.items[i].title);
+    }
+    for (let i = 21; i < 2000; i++) {
+      assert.ok(res2000.items[i - 1].title < res2000.items[i].title);
+    }
+    assert.ok(elapsedMs < 250, `2,000-entry WASM search+sort should be fast, got ${elapsedMs.toFixed(1)}ms`);
+  } finally {
+    h.close();
+  }
+});
+
+test("Slice 1B: Offline CSPRNG password generator (guarantees, exclusions, impossible settings, lock discard)", async () => {
+  const h = await createTestHarness();
+  try {
+    const dev = await h.bootstrapDevice("gen-dev");
+    const defaultOpts = {
+      length: 15,
+      includeLower: true,
+      includeUpper: true,
+      includeDigits: true,
+      includeSymbols: true,
+      excludeLookalikes: true,
+    };
+
+    const seen = new Set<string>();
+    for (let i = 0; i < 25; i++) {
+      const res = dev.rt.generatePassword(defaultOpts);
+      assert.equal(res.ok, true);
+      if (!res.ok) throw new Error("gen failed");
+      const pwd = res.generated.password;
+      assert.equal([...pwd].length, 15);
+      assert.match(pwd, /[a-z]/, "must contain >= 1 lowercase");
+      assert.match(pwd, /[A-Z]/, "must contain >= 1 uppercase");
+      assert.match(pwd, /[0-9]/, "must contain >= 1 digit");
+      assert.match(pwd, /[!@#$%^&*()\-_=+\[\]{};:,.<>?\/~]/, "must contain >= 1 symbol");
+      assert.doesNotMatch(pwd, /[1lI0O]/, "lookalikes 1, l, I, 0, O must be excluded");
+      assert.ok(res.generated.strengthScore >= 4 && res.generated.strengthScore <= 5);
+      seen.add(pwd);
+    }
+    assert.equal(seen.size, 25, "25 CSPRNG 15-char generations must be distinct");
+
+    // Independent class toggles (digits-only, no lookalikes -> only 2..9)
+    const digitsOnly = dev.rt.generatePassword({
+      length: 8,
+      includeLower: false,
+      includeUpper: false,
+      includeDigits: true,
+      includeSymbols: false,
+      excludeLookalikes: true,
+    });
+    assert.equal(digitsOnly.ok, true);
+    if (!digitsOnly.ok) throw new Error("digitsOnly failed");
+    assert.match(digitsOnly.generated.password, /^[2-9]{8}$/);
+    assert.equal(digitsOnly.generated.strengthScore, 1);
+
+    // Impossible settings rejected cleanly
+    assert.deepEqual(
+      h.clientCore.generateVaultPassword({ ...defaultOpts, length: 3 }),
+      { ok: false, error: "invalid_length" },
+    );
+    assert.deepEqual(
+      h.clientCore.generateVaultPassword({ ...defaultOpts, length: 129 }),
+      { ok: false, error: "invalid_length" },
+    );
+    assert.deepEqual(
+      h.clientCore.generateVaultPassword({
+        length: 12,
+        includeLower: false,
+        includeUpper: false,
+        includeDigits: false,
+        includeSymbols: false,
+        excludeLookalikes: true,
+      }),
+      { ok: false, error: "no_character_classes_enabled" },
+    );
+
+    // Preview discarded immediately on app hide and on lock (zero history)
+    assert.ok(dev.rt.getPasswordGeneratorPreview());
+    dev.rt.onVisibilityHidden(h.getNowMs());
+    assert.equal(dev.rt.getPasswordGeneratorPreview(), null, "preview discarded on visibility hidden");
+    dev.rt.onVisibilityVisible(h.getNowMs() + 5_000);
+    dev.rt.generatePassword(defaultOpts);
+    assert.ok(dev.rt.getPasswordGeneratorPreview());
+    dev.rt.lock();
+    assert.equal(dev.rt.getPasswordGeneratorPreview(), null, "preview discarded on lock");
+  } finally {
+    h.close();
+  }
+});
+
+test("Slice 1B: Encrypted drafts + A25 outdated draft + mid-confirm race + A26 deleted entry Save-as-new & Discard", async () => {
+  const h = await createTestHarness();
+  try {
+    const devA = await h.bootstrapDevice("draft-phone-A");
+    const devB = await h.bootstrapDevice("draft-laptop-B", devA.vaultKeyB64, devA.accountId);
+
+    // Create initial entry on Device A & sync to Device B (seq 1)
+    const origPayload: vault_domain_VaultEntryPayload = {
+      schemaVersion: 1,
+      entryType: "Password",
+      title: "Shared Router",
+      favorite: false,
+      password: { username: "admin", password: "v1-password", notes: "" },
+    };
+    const initDraft = makeDraft(h.clientCore, origPayload);
+    await devA.rt.saveLocalDraft(initDraft);
+    const created = await devA.rt.saveDraftEntry({ draft: initDraft });
+    assert.equal(created.ok, true);
+    if (!created.ok) throw new Error("init create failed");
+    const entryId = created.entryId;
+
+    // Normal save must atomically delete the draft!
+    assert.equal((await devA.store.listDrafts()).length, 0);
+
+    devA.rt.triggerSyncNow();
+    await devA.rt.whenIdle();
+    devB.rt.triggerSyncNow();
+    await devB.rt.whenIdle();
+
+    const detailA = await devA.rt.openEntryDetail(entryId);
+    assert.ok(detailA);
+    assert.equal(detailA.entry.changeSeq, 1);
+
+    // 1. Device A starts editing -> saves encrypted local draft (never touches outbox, distinct AAD!)
+    const outboxBeforeDraft = (await devA.store.readOutbox(50)).length;
+    const draftA: vault_domain_DraftPayload = {
+      draftId: entryId,
+      targetEntryId: entryId,
+      baseServerVersion: 1,
+      updatedAt: "2026-07-01T10:05:00Z",
+      entry: {
+        ...origPayload,
+        password: { username: "admin", password: "deviceA-unfinished-draft", notes: "draft note" },
+      },
+    };
+    assert.deepEqual(await devA.rt.saveLocalDraft(draftA), { ok: true });
+    assert.equal((await devA.store.readOutbox(50)).length, outboxBeforeDraft, "drafts MUST NEVER enter outbox");
+
+    // Distinct draft AAD check: opening stored draft ciphertext with entry AAD fails AuthFailed!
+    const storedDraft = (await devA.store.listDrafts())[0];
+    assert.deepEqual(
+      h.clientCore.openVaultEntry(
+        devA.vaultKeyB64,
+        devA.accountId,
+        1,
+        storedDraft.draftId,
+        "UpsertEntry",
+        storedDraft.envelope,
+      ),
+      { ok: false, error: "AuthFailed" },
+    );
+
+    // Draft survives lock + unlock on Device A
+    devA.rt.lock();
+    assert.equal(devA.rt.getDecryptedDraft(entryId), null);
+    devA.rt.unlockWithVaultKey(devA.vaultKeyB64);
+    await devA.rt.hydrateUnlockedCache();
+    assert.equal(devA.rt.getDecryptedDraft(entryId)?.entry.password?.password, "deviceA-unfinished-draft");
+
+    // 2. A25 Outdated Draft: Device B updates entry -> seq 2 -> Device A pulls seq 2
+    h.advanceMs(5_000);
+    const editB1 = makeDraft(
+      h.clientCore,
+      { ...origPayload, password: { username: "admin", password: "deviceB-v2-password", notes: "" } },
+      { draftId: entryId, targetEntryId: entryId, baseServerVersion: 1, updatedAt: "2026-07-01T10:05:05Z" },
+    );
+    await devB.rt.saveLocalDraft(editB1);
+    assert.equal((await devB.rt.saveDraftEntry({ draft: editB1 })).ok, true);
+    devB.rt.triggerSyncNow();
+    await devB.rt.whenIdle();
+
+    devA.rt.triggerSyncNow();
+    await devA.rt.whenIdle();
+
+    // Device A's saved entry updated to seq 2, draft PRESERVED and flagged Outdated(1, 2)!
+    const reopenedA = await devA.rt.openEntryDetail(entryId);
+    assert.ok(reopenedA);
+    assert.equal(reopenedA.entry.changeSeq, 2);
+    assert.equal(reopenedA.entry.payload.password?.password, "deviceB-v2-password");
+    assert.equal(reopenedA.draft?.entry.password?.password, "deviceA-unfinished-draft");
+    assert.deepEqual(reopenedA.conflict, {
+      kind: "Outdated",
+      baseServerVersion: 1,
+      currentServerVersion: 2,
+    });
+
+    // NormalSave MUST block with RequireOutdatedConfirm(1, 2)
+    const normalAttempt = await devA.rt.saveDraftEntry({ draft: draftA, intent: "NormalSave" });
+    assert.equal(normalAttempt.ok, false);
+    assert.ok("decision" in normalAttempt && normalAttempt.decision.kind === "RequireOutdatedConfirm");
+
+    // 3. A25 Mid-confirmation race: Device B pushes seq 3 BEFORE Device A confirms Save anyway for seq 2!
+    h.advanceMs(5_000);
+    const editB2 = makeDraft(
+      h.clientCore,
+      { ...origPayload, password: { username: "admin", password: "deviceB-v3-password", notes: "" } },
+      { draftId: entryId, targetEntryId: entryId, baseServerVersion: 2, updatedAt: "2026-07-01T10:05:10Z" },
+    );
+    await devB.rt.saveLocalDraft(editB2);
+    assert.equal((await devB.rt.saveDraftEntry({ draft: editB2 })).ok, true);
+    devB.rt.triggerSyncNow();
+    await devB.rt.whenIdle();
+    devA.rt.triggerSyncNow();
+    await devA.rt.whenIdle();
+
+    // Stale confirmation for version 2 MUST fail with RequireOutdatedConfirm(1, 3)!
+    const staleConfirm = await devA.rt.saveDraftEntry({
+      draft: draftA,
+      intent: "ForceOverwriteOutdated",
+      acknowledgedServerVersion: 2,
+    });
+    assert.equal(staleConfirm.ok, false);
+    assert.deepEqual(
+      "decision" in staleConfirm ? staleConfirm.decision : null,
+      { kind: "RequireOutdatedConfirm", baseServerVersion: 1, currentServerVersion: 3 },
+    );
+
+    // Fresh confirmation for version 3 succeeds, deletes draft atomically, and commits overwrite!
+    h.advanceMs(5_000);
+    const confirmedOverwrite = await devA.rt.saveDraftEntry({
+      draft: draftA,
+      intent: "ForceOverwriteOutdated",
+      acknowledgedServerVersion: 3,
+    });
+    assert.equal(confirmedOverwrite.ok, true);
+    assert.equal((await devA.store.listDrafts()).length, 0);
+    devA.rt.triggerSyncNow();
+    await devA.rt.whenIdle();
+    devB.rt.triggerSyncNow();
+    await devB.rt.whenIdle();
+    assert.equal((await devB.rt.openEntryDetail(entryId))?.entry.payload.password?.password, "deviceA-unfinished-draft");
+
+    // 4. A26 Deleted Entry Race: Device A has a draft; Device B deletes entry; Device A pulls deletion!
+    const draftBeforeDelete: vault_domain_DraftPayload = {
+      draftId: entryId,
+      targetEntryId: entryId,
+      baseServerVersion: 4,
+      updatedAt: "2026-07-01T10:06:00Z",
+      entry: {
+        ...origPayload,
+        title: "Rescued Router Config",
+        password: { username: "admin", password: "unsaved-rescue-pw", notes: "" },
+      },
+    };
+    await devA.rt.saveLocalDraft(draftBeforeDelete);
+
+    h.advanceMs(5_000);
+    devB.rt.deleteEntry(entryId);
+    await devB.rt.whenIdle();
+    devB.rt.triggerSyncNow();
+    await devB.rt.whenIdle();
+    devA.rt.triggerSyncNow();
+    await devA.rt.whenIdle();
+
+    // Original entry is deleted tombstone; draft is PRESERVED and flagged Deleted!
+    assert.equal((await devA.store.getEntry(entryId))?.isDeleted, true);
+    const draftStatuses = await devA.rt.listDraftStatuses();
+    assert.equal(draftStatuses.length, 1);
+    assert.deepEqual(draftStatuses[0].conflict, { kind: "Deleted" });
+
+    // BOTH NormalSave AND ForceOverwriteOutdated MUST be blocked on a deleted entry (NEVER overwrite deletion!)
+    const tryNormal = await devA.rt.saveDraftEntry({ draft: draftBeforeDelete, intent: "NormalSave" });
+    assert.equal(tryNormal.ok, false);
+    assert.deepEqual("decision" in tryNormal ? tryNormal.decision : null, { kind: "RequireDeletedAction" });
+
+    const tryForce = await devA.rt.saveDraftEntry({
+      draft: draftBeforeDelete,
+      intent: "ForceOverwriteOutdated",
+      acknowledgedServerVersion: 5,
+    });
+    assert.equal(tryForce.ok, false);
+    assert.deepEqual("decision" in tryForce ? tryForce.decision : null, { kind: "RequireDeletedAction" });
+
+    // Save as new creates an independent entry with a fresh UUID, deletes old draft, leaves deleted ID untouched!
+    h.advanceMs(5_000);
+    const saveNew = await devA.rt.saveDraftEntry({
+      draft: draftBeforeDelete,
+      intent: "SaveAsNewAfterDelete",
+    });
+    assert.equal(saveNew.ok, true);
+    if (!saveNew.ok) throw new Error("save as new failed");
+    assert.notEqual(saveNew.entryId, entryId, "Save as new MUST mint a fresh entry UUID");
+    assert.equal((await devA.store.getEntry(entryId))?.isDeleted, true, "original deleted ID remains tombstone");
+    assert.equal((await devA.store.listDrafts()).length, 0, "old draft deleted atomically");
+
+    // Save-as-new idempotency guard: duplicate SaveAsNewAfterDelete for already-consumed draft creates ZERO extra entries!
+    const dupSaveNew = await devA.rt.saveDraftEntry({
+      draft: draftBeforeDelete,
+      intent: "SaveAsNewAfterDelete",
+    });
+    assert.equal(dupSaveNew.ok, false);
+    assert.equal("txConflict" in dupSaveNew ? dupSaveNew.txConflict : null, "DraftAlreadyConsumed");
+
+    // Only the 1 newly rescued entry exists live on Device A (original stays tombstoned)
+    assert.equal(devA.rt.searchVault({}).items.length, 1);
+    assert.equal(devA.rt.searchVault({}).items[0].entryId, saveNew.entryId);
+  } finally {
+    h.close();
+  }
+});
+
+test("Slice 1B: B12/R7 privacy curtain, camera stop, wall-clock idle/bg timers, A24 60s poll, A8/A9 sign-out & A11 tab lock", async () => {
+  const h = await createTestHarness("2026-07-01T12:00:00Z");
+  try {
+    const dev = await h.bootstrapDevice("timer-dev");
+
+    // 1. B12 / R7: Camera stop + privacy curtain + resume BEFORE timeout vs lock AFTER timeout
+    const cameraGuard = new CameraSafetyGuard();
+    let trackStopped = false;
+    cameraGuard.registerStream({
+      getTracks: () => [{ stop: () => { trackStopped = true; } }],
+    });
+    assert.equal(cameraGuard.hasActiveCamera(), true);
+
+    const epochBeforeHide = dev.rt.getState().sessionEpoch;
+    cameraGuard.stopAll();
+    const hideAction = dev.rt.onVisibilityHidden(h.getNowMs());
+    assert.equal(trackStopped, true, "camera tracks stopped immediately on app switch");
+    assert.equal(cameraGuard.hasActiveCamera(), false);
+    assert.equal(hideAction, "HideOnly");
+    assert.equal(dev.rt.isPrivacyHidden(), true);
+    assert.equal(dev.rt.isUnlockedInMemory(), true, "remains unlocked before 60s background timeout");
+
+    // Return after 30s (< 60s background timeout) -> resumes unlocked with same epoch (photo still accepted!)
+    h.advanceMs(30_000);
+    const resumeEarly = dev.rt.onVisibilityVisible(h.getNowMs());
+    assert.equal(resumeEarly, "StayUnlocked");
+    assert.equal(dev.rt.isPrivacyHidden(), false);
+    assert.equal(dev.rt.isUnlockedInMemory(), true);
+    assert.equal(
+      cameraGuard.canAcceptSelectedPhoto(epochBeforeHide, dev.rt.getState().sessionEpoch, dev.rt.isUnlockedInMemory()),
+      true,
+    );
+
+    // Switch away again, simulate OS sleep for 61s (>= 60s default background timeout) -> locks immediately on return!
+    const draft = makeDraft(h.clientCore, {
+      schemaVersion: 1,
+      entryType: "SimpleNote",
+      title: "Draft Across Background Lock",
+      favorite: false,
+      simpleNote: { body: "preserved encrypted draft" },
+    });
+    await dev.rt.saveLocalDraft(draft);
+    dev.rt.onVisibilityHidden(h.getNowMs());
+    h.advanceMs(61_000);
+    const resumeLate = dev.rt.onVisibilityVisible(h.getNowMs());
+    assert.equal(resumeLate, "LockBackgroundExpired");
+    assert.equal(dev.rt.isUnlockedInMemory(), false);
+    assert.equal(dev.rt.getState().mode, "Locked");
+    assert.equal(
+      cameraGuard.canAcceptSelectedPhoto(epochBeforeHide, dev.rt.getState().sessionEpoch, dev.rt.isUnlockedInMemory()),
+      false,
+      "photo arriving after lock MUST be rejected (B12)",
+    );
+    // Encrypted draft preserved across background lock!
+    assert.equal((await dev.store.listDrafts()).length, 1);
+
+    // 2. Idle timeout (5 min) + A24 rule: 60-second polling MUST NEVER reset the idle lock timer!
+    dev.rt.unlockWithVaultKey(dev.vaultKeyB64);
+    await dev.rt.hydrateUnlockedCache();
+    assert.equal(dev.rt.getNextPollDelayMs(), 60_000);
+
+    for (let min = 1; min <= 4; min++) {
+      h.advanceMs(60_000);
+      dev.rt.pollTick();
+      await dev.rt.whenIdle();
+      assert.equal(dev.rt.checkIdleTimer(h.getNowMs()), "StayUnlocked");
+      assert.equal(dev.rt.isUnlockedInMemory(), true);
+    }
+    // At minute 5 (300,000 ms elapsed since unlock with ONLY poll ticks and zero user activity) -> MUST lock!
+    h.advanceMs(60_000);
+    dev.rt.pollTick();
+    await dev.rt.whenIdle();
+    assert.equal(dev.rt.checkIdleTimer(h.getNowMs()), "LockIdleExpired");
+    assert.equal(dev.rt.isUnlockedInMemory(), false);
+
+    // 3. A24 Polling exponential backoff on server/network errors + reset on Sync Now
+    dev.rt.unlockWithVaultKey(dev.vaultKeyB64);
+    h.setServerOutage(true);
+    dev.rt.pollTick();
+    await dev.rt.whenIdle();
+    assert.equal(dev.rt.getNextPollDelayMs(), 120_000);
+    dev.rt.pollTick();
+    await dev.rt.whenIdle();
+    assert.equal(dev.rt.getNextPollDelayMs(), 240_000);
+    dev.rt.pollTick();
+    await dev.rt.whenIdle();
+    assert.equal(dev.rt.getNextPollDelayMs(), 300_000);
+    h.setServerOutage(false);
+    dev.rt.triggerSyncNow();
+    await dev.rt.whenIdle();
+    assert.equal(dev.rt.getNextPollDelayMs(), 60_000);
+
+    // 4. Configurable lock policy validation (valid & invalid boundaries)
+    assert.deepEqual(
+      await dev.rt.setLockPolicy({ idleTimeoutMs: 5_000, backgroundTimeoutMs: 60_000 }),
+      { ok: false, code: "invalid_idle_timeout" },
+    );
+    assert.deepEqual(
+      await dev.rt.setLockPolicy({ idleTimeoutMs: 60_000, backgroundTimeoutMs: 0 }),
+      { ok: true },
+    );
+    assert.deepEqual(await dev.store.getLockPolicy(), { idleTimeoutMs: 60_000, backgroundTimeoutMs: 0 });
+
+    // 5. A8 Single-Account Profile Guard
+    const profileGuard = new SingleAccountProfileGuard();
+    assert.equal(
+      profileGuard.admitAccount({
+        accountId: dev.accountId,
+        username: "member_one",
+        deviceAuthId: dev.deviceAuthId,
+        apiBaseUrl: "https://pwdmngr.test",
+      }).ok,
+      true,
+    );
+    const secondAdmit = profileGuard.admitAccount({
+      accountId: "99999999-9999-4999-8999-999999999999",
+      username: "member_two",
+      deviceAuthId: "88888888-8888-4888-8888-888888888888",
+      apiBaseUrl: "https://pwdmngr.test",
+    });
+    assert.equal(secondAdmit.ok, false);
+    if (!secondAdmit.ok) {
+      assert.equal(secondAdmit.code, "another_account_present");
+    }
+
+    // 6. A9 Voluntary Offline Sign-Out Warning (separate outbox & draft counts, cancel vs discard offline)
+    dev.rt.setOnline(false);
+    // Create 1 unsynced outbox save (while 1 encrypted draft already exists from above!)
+    const unsyncedDraft = makeDraft(h.clientCore, {
+      schemaVersion: 1,
+      entryType: "Code",
+      title: "Offline Unsynced Entry",
+      favorite: false,
+      code: { code: "1122", notes: "" },
+    });
+    assert.equal((await dev.rt.saveDraftEntry({ draft: unsyncedDraft })).ok, true);
+
+    const check = await dev.rt.checkSignOutLive();
+    assert.equal(check.requiresConfirmation, true);
+    assert.equal(check.outboxCount, 1, "separate unsynced change count");
+    assert.equal(check.draftCount, 1, "separate unfinished draft count");
+
+    // Cancel sign-out -> vault & local work remain 100% intact
+    const cancelled = await dev.rt.signOutLive(false);
+    assert.equal(cancelled.state.mode, "Unlocked");
+    assert.equal(dev.store.wiped, false);
+
+    // Explicit Sign out and discard -> completes OFFLINE, wipes all local data & allows second account
+    const discarded = await dev.rt.signOutLive(true);
+    assert.equal(discarded.state.mode, "SignedOut");
+    assert.equal(dev.store.wiped, true);
+    assert.equal((await dev.store.listDrafts()).length, 0);
+    assert.equal((await dev.store.listEntries()).length, 0);
+    profileGuard.clearProfile();
+    assert.equal(
+      profileGuard.admitAccount({
+        accountId: "99999999-9999-4999-8999-999999999999",
+        username: "member_two",
+        deviceAuthId: "88888888-8888-4888-8888-888888888888",
+        apiBaseUrl: "https://pwdmngr.test",
+      }).ok,
+      true,
+    );
+
+    // 7. A11 Exclusive Window Lock (second tab stays locked until first tab releases!)
+    const broker = new InMemoryTabLockBroker();
+    const tab1 = await broker.tryAcquire();
+    assert.equal(tab1.acquired, true);
+    const tab2Blocked = await broker.tryAcquire();
+    assert.equal(tab2Blocked.acquired, false, "second tab MUST stay locked while first holds exclusive lock");
+    tab1.release();
+    const tab2AfterRelease = await broker.tryAcquire();
+    assert.equal(tab2AfterRelease.acquired, true, "second tab unlocks cleanly once first releases");
+    tab2AfterRelease.release();
+  } finally {
+    h.close();
+  }
+});
