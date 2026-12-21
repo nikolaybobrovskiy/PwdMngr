@@ -37,6 +37,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   font-family: system-ui, -apple-system, sans-serif;
@@ -87,6 +91,20 @@ h1, h2, h3, p {
 
 .space-between {
   justify-content: space-between;
+}
+
+.pref-bar {
+  gap: 0.75rem;
+}
+
+.pref-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.pref-field select {
+  flex: 0 0 auto;
 }
 
 .checkbox-row {
@@ -147,6 +165,10 @@ button.danger {
 .banner-warn {
   color: var(--danger);
   font-weight: 600;
+}
+
+.banner-warn:empty {
+  display: none;
 }
 
 .reminder-banner {

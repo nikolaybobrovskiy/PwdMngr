@@ -143,12 +143,20 @@ const header = el("section", { className: "card" });
 const headerTop = el("div", { className: "row space-between" });
 const h1 = el("h1", { text: i18n.t("appTitle") });
 
-const prefBar = el("div", { className: "row" });
+const prefBar = el("div", { className: "row pref-bar" });
+const langField = el("label", { className: "pref-field" });
+const langLabelSpan = el("span", { className: "muted", text: i18n.t("languageLabel") });
 const langSelect = document.createElement("select");
 langSelect.ariaLabel = i18n.t("languageLabel");
+langField.append(langLabelSpan, langSelect);
+
+const themeField = el("label", { className: "pref-field" });
+const themeLabelSpan = el("span", { className: "muted", text: i18n.t("themeLabel") });
 const themeSelect = document.createElement("select");
 themeSelect.ariaLabel = i18n.t("themeLabel");
-prefBar.append(langSelect, themeSelect);
+themeField.append(themeLabelSpan, themeSelect);
+
+prefBar.append(langField, themeField);
 headerTop.append(h1, prefBar);
 
 const statusLine = el("p", { className: "muted", text: i18n.t("notConnected") });
@@ -338,6 +346,10 @@ function populateLocalizedChrome(): void {
   signOutTitle.textContent = i18n.t("signOutTitle");
   signOutCancelBtn.textContent = i18n.t("cancelBtn");
   signOutDiscardBtn.textContent = i18n.t("signOutDiscardBtn");
+  langLabelSpan.textContent = i18n.t("languageLabel");
+  langSelect.ariaLabel = i18n.t("languageLabel");
+  themeLabelSpan.textContent = i18n.t("themeLabel");
+  themeSelect.ariaLabel = i18n.t("themeLabel");
 
   const prevLang = i18n.getPreference();
   langSelect.replaceChildren();

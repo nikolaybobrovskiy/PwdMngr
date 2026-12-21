@@ -363,6 +363,25 @@ async def run_e2e(
             # Clear any leftover localStorage state before running test
             await cdp.eval_js("try { localStorage.clear(); } catch {}")
 
+            # 4b. Verify [hidden] elements are actually display:none before unlock
+            pre_unlock_hidden = await cdp.eval_js(
+                """(() => {
+                    const shell = document.querySelector('.vault-shell');
+                    const hiddenNodes = [...document.querySelectorAll('[hidden]')];
+                    const leaked = hiddenNodes
+                        .filter(el => getComputedStyle(el).display !== 'none')
+                        .map(el => el.className || el.tagName);
+                    return {
+                        shellHidden: !!shell?.hidden,
+                        shellDisplay: shell ? getComputedStyle(shell).display : null,
+                        leaked,
+                    };
+                })()"""
+            )
+            assert pre_unlock_hidden["shellHidden"] is True, pre_unlock_hidden
+            assert pre_unlock_hidden["shellDisplay"] == "none", pre_unlock_hidden
+            assert pre_unlock_hidden["leaked"] == [], pre_unlock_hidden
+
             # 5. Pre-unlock offline EN/RU i18n & Light/Dark theme switching
             i18n_theme = await cdp.eval_js(
                 """(() => {
@@ -456,6 +475,19 @@ async def run_e2e(
                 timeout_sec=20.0,
             )
             report["unlockStatus"] = unlock_status
+
+            # 8b. Verify conditional empty banners/cards inside .vault-shell stay hidden
+            post_unlock_hidden = await cdp.eval_js(
+                """(() => {
+                    const hiddenNodes = [...document.querySelectorAll('.vault-shell [hidden]')];
+                    const leaked = hiddenNodes
+                        .filter(el => getComputedStyle(el).display !== 'none')
+                        .map(el => el.className || el.tagName);
+                    return { hiddenCount: hiddenNodes.length, leaked };
+                })()"""
+            )
+            assert post_unlock_hidden["hiddenCount"] >= 4, post_unlock_hidden
+            assert post_unlock_hidden["leaked"] == [], post_unlock_hidden
 
             # 9. Create WebsiteLogin entry with Cyrillic title + Offline CSPRNG Password Generator <dialog>
             await cdp.eval_js(
