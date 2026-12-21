@@ -12,6 +12,12 @@ export interface ActiveLocalProfile {
   readonly deviceAuthId: string;
   readonly apiBaseUrl: string;
   readonly bearerToken?: string;
+  readonly kdfSalt?: string;
+  readonly kdfMemoryKib?: number;
+  readonly kdfIterations?: number;
+  readonly kdfParallelism?: number;
+  readonly passwordVersion?: number;
+  readonly wrappedVaultKey?: { readonly nonce: string; readonly ciphertext: string };
 }
 
 export interface KeyValueStorageLike {
@@ -55,12 +61,23 @@ export class SingleAccountProfileGuard {
         typeof parsed.deviceAuthId === "string" &&
         typeof parsed.apiBaseUrl === "string"
       ) {
+        const wvk = parsed.wrappedVaultKey;
+        const validWrapped =
+          wvk && typeof wvk.nonce === "string" && typeof wvk.ciphertext === "string"
+            ? { nonce: wvk.nonce, ciphertext: wvk.ciphertext }
+            : undefined;
         return {
           accountId: parsed.accountId,
           username: parsed.username,
           deviceAuthId: parsed.deviceAuthId,
           apiBaseUrl: parsed.apiBaseUrl,
           ...(typeof parsed.bearerToken === "string" ? { bearerToken: parsed.bearerToken } : {}),
+          ...(typeof parsed.kdfSalt === "string" ? { kdfSalt: parsed.kdfSalt } : {}),
+          ...(typeof parsed.kdfMemoryKib === "number" ? { kdfMemoryKib: parsed.kdfMemoryKib } : {}),
+          ...(typeof parsed.kdfIterations === "number" ? { kdfIterations: parsed.kdfIterations } : {}),
+          ...(typeof parsed.kdfParallelism === "number" ? { kdfParallelism: parsed.kdfParallelism } : {}),
+          ...(typeof parsed.passwordVersion === "number" ? { passwordVersion: parsed.passwordVersion } : {}),
+          ...(validWrapped ? { wrappedVaultKey: validWrapped } : {}),
         };
       }
       return null;

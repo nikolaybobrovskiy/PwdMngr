@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 import {
+  base64ToBytes,
   bytesToBase64,
   loadClientCore,
   type backup_format_BackupHeaderInfo,
@@ -12,6 +13,7 @@ import {
   type crypto_format_GeneratedPassword,
   type crypto_format_PasswordGenOptions,
   type crypto_format_PasswordPolicyResult,
+  type protocol_EncryptedEnvelope,
   type vault_domain_BankChoice,
   type vault_domain_DraftConflictStatus,
   type vault_domain_DraftPayload,
@@ -47,6 +49,31 @@ export type WorkerCommand =
       readonly accountId: string;
       readonly deviceAuthId: string;
       readonly bearerToken: string;
+      readonly clientWasmUrl: string;
+      readonly kdfWasmUrl: string;
+      readonly kdfSalt?: Base64Bytes;
+      readonly kdfMemoryKib?: number;
+      readonly kdfIterations?: number;
+      readonly kdfParallelism?: number;
+      readonly passwordVersion?: number;
+      readonly wrappedVaultKey?: protocol_EncryptedEnvelope;
+    }
+  | {
+      readonly type: "register_with_invite";
+      readonly apiBaseUrl: string;
+      readonly inviteToken: string;
+      readonly username: string;
+      readonly password: string;
+      readonly deviceLabel: string;
+      readonly clientWasmUrl: string;
+      readonly kdfWasmUrl: string;
+    }
+  | {
+      readonly type: "online_sign_in";
+      readonly apiBaseUrl: string;
+      readonly username: string;
+      readonly password: string;
+      readonly deviceLabel: string;
       readonly clientWasmUrl: string;
       readonly kdfWasmUrl: string;
     }
@@ -292,6 +319,20 @@ export type WorkerMessage =
       readonly code?: string;
     }
   | {
+      readonly type: "auth_completed";
+      readonly accountId: string;
+      readonly username: string;
+      readonly deviceAuthId: string;
+      readonly apiBaseUrl: string;
+      readonly bearerToken: string;
+      readonly kdfSalt: Base64Bytes;
+      readonly kdfMemoryKib: number;
+      readonly kdfIterations: number;
+      readonly kdfParallelism: number;
+      readonly passwordVersion: number;
+      readonly wrappedVaultKey: protocol_EncryptedEnvelope;
+    }
+  | {
       readonly type: "error";
       readonly code: string;
     };
@@ -300,6 +341,29 @@ let core: ClientCore | null = null;
 let runtime: VaultRuntime | null = null;
 let kdfBytes: ArrayBuffer | null = null;
 let currentAccountId = "";
+let currentKdfConfig: {
+  readonly saltB64: Base64Bytes;
+  readonly memoryKib: number;
+  readonly iterations: number;
+  readonly parallelism: number;
+  readonly wrappedVaultKey: protocol_EncryptedEnvelope;
+} | null = null;
+
+async function ensureWasmLoaded(clientWasmUrl: string, kdfWasmUrl: string): Promise<{ core: ClientCore; kdfBytes: ArrayBuffer }> {
+  if (!core || !kdfBytes) {
+    const [coreResp, kdfResp] = await Promise.all([
+      fetch(clientWasmUrl),
+      fetch(kdfWasmUrl),
+    ]);
+    const [coreBuf, kdfBuf] = await Promise.all([
+      coreResp.arrayBuffer(),
+      kdfResp.arrayBuffer(),
+    ]);
+    kdfBytes = kdfBuf;
+    core = await loadClientCore(coreBuf);
+  }
+  return { core, kdfBytes };
+}
 let lastSearch: {
   searchText: string;
   typeFilter: vault_domain_EntryType | null;
@@ -398,19 +462,339 @@ async function postFullView(extra?: Partial<Extract<WorkerMessage, { type: "stat
 self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
   const cmd = event.data;
   try {
+    if (cmd.type === "register_with_invite") {
+      stopTimers();
+      const { core: loadedCore, kdfBytes: loadedKdf } = await ensureWasmLoaded(
+        cmd.clientWasmUrl,
+        cmd.kdfWasmUrl,
+      );
+      const pwPolicy = loadedCore.checkMasterPassword(cmd.password);
+      if (!pwPolicy.ok) {
+        self.postMessage({
+          type: "error",
+          code: pwPolicy.isBlocklisted ? "password_blocklisted" : "password_policy_failed",
+        } satisfies WorkerMessage);
+        return;
+      }
+      const acctRes = loadedCore.generateNewUuid();
+      const vkRes = loadedCore.generateNewVaultKey();
+      const saltRes = loadedCore.generateNewKdfSalt();
+      if (!acctRes.ok || !vkRes.ok || !saltRes.ok) {
+        self.postMessage({ type: "error", code: "RNG_FAILED" } satisfies WorkerMessage);
+        return;
+      }
+      const accountId = acctRes.value;
+      const kdfMemoryKib = 32768;
+      const kdfIterations = 3;
+      const kdfParallelism = 1;
+      const kdf = await deriveArgon2idDisposable(
+        loadedKdf,
+        cmd.password,
+        base64ToBytes(saltRes.value),
+        { memoryKib: kdfMemoryKib, iterations: kdfIterations, parallelism: kdfParallelism },
+      );
+      const kdfB64 = bytesToBase64(kdf.key);
+      kdf.key.fill(0);
+      const kekRes = loadedCore.deriveAccountKek(kdfB64, accountId);
+      const authRes = loadedCore.deriveAccountAuthVerifier(kdfB64, accountId);
+      if (!kekRes.ok || !authRes.ok) {
+        self.postMessage({ type: "error", code: "KDF_DERIVE_FAILED" } satisfies WorkerMessage);
+        return;
+      }
+      const wrappedRes = loadedCore.wrapAccountVaultKey(kekRes.value, accountId, 1, vkRes.value);
+      if (!wrappedRes.ok) {
+        self.postMessage({ type: "error", code: "WRAP_FAILED" } satisfies WorkerMessage);
+        return;
+      }
+      const apiBaseUrl = cmd.apiBaseUrl.replace(/\/+$/, "");
+      const regResp = await fetch(`${apiBaseUrl}/api/auth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          token: cmd.inviteToken.trim(),
+          accountId,
+          username: cmd.username.trim(),
+          kdfSalt: saltRes.value,
+          kdfMemoryKib,
+          kdfIterations,
+          kdfParallelism,
+          authVerifier: authRes.value,
+          wrappedVaultKey: wrappedRes.value,
+          deviceLabel: cmd.deviceLabel,
+        }),
+      });
+      const regBody = (await regResp.json().catch(() => ({}))) as {
+        code?: string;
+        accountId?: string;
+        username?: string;
+        deviceAuthId?: string;
+        token?: string;
+        passwordVersion?: number;
+      };
+      if (!regResp.ok || !regBody.deviceAuthId || !regBody.token || !regBody.accountId) {
+        self.postMessage({
+          type: "error",
+          code: regBody.code ?? `REGISTER_FAILED_${regResp.status}`,
+        } satisfies WorkerMessage);
+        return;
+      }
+      currentAccountId = regBody.accountId;
+      currentKdfConfig = {
+        saltB64: saltRes.value,
+        memoryKib: kdfMemoryKib,
+        iterations: kdfIterations,
+        parallelism: kdfParallelism,
+        wrappedVaultKey: wrappedRes.value,
+      };
+      const store = new IdbAccountStore(currentAccountId);
+      const initialState: ClientState = {
+        accountId: currentAccountId,
+        deviceAuthId: regBody.deviceAuthId,
+        mode: "Locked",
+        sessionEpoch: 1,
+        generation: 1,
+        lastSeq: 0,
+        latestSavedServerSeq: 0,
+        passwordVersion: regBody.passwordVersion ?? 1,
+        clientSyncVersion: 1,
+        syncPausedUpdate: false,
+        activeSyncOpId: null,
+        pendingOp: null,
+        serverCoveredSeq: 0,
+        restoreBaselineSeq: 0,
+        localExport: null,
+        outboxCount: 0,
+        outboxMaxSeq: 0,
+        nextOpSeq: 1,
+      };
+      runtime = new VaultRuntime({
+        core: loadedCore,
+        store,
+        apiBaseUrl,
+        bearerToken: regBody.token,
+        initialState,
+        onStateChange: () => postSnapshot(),
+        onNotify: () => postSnapshot(),
+        onOcrSuggestion: (suggestion, metrics) => {
+          self.postMessage({
+            type: "card_ocr_suggestion",
+            suggestion,
+            ...(metrics ? { metrics } : {}),
+          } satisfies WorkerMessage);
+        },
+      });
+      runtime.localKdfSaltB64 = saltRes.value;
+      runtime.localWrappedVaultKey = wrappedRes.value;
+      runtime.unlockWithVaultKey(vkRes.value);
+      await runtime.hydrateUnlockedCache();
+      await runtime.hydrateDeviceAuthState();
+      startTimers();
+      self.postMessage({
+        type: "auth_completed",
+        accountId: currentAccountId,
+        username: regBody.username ?? cmd.username.trim(),
+        deviceAuthId: regBody.deviceAuthId,
+        apiBaseUrl,
+        bearerToken: regBody.token,
+        kdfSalt: saltRes.value,
+        kdfMemoryKib,
+        kdfIterations,
+        kdfParallelism,
+        passwordVersion: regBody.passwordVersion ?? 1,
+        wrappedVaultKey: wrappedRes.value,
+      } satisfies WorkerMessage);
+      await postFullView({
+        ready: true,
+        kdfMs: Math.round(kdf.durationMs),
+        kdfPeakMiB: Math.round((kdf.peakMemoryBytes / (1024 * 1024)) * 10) / 10,
+      });
+      return;
+    }
+
+    if (cmd.type === "online_sign_in") {
+      stopTimers();
+      const { core: loadedCore, kdfBytes: loadedKdf } = await ensureWasmLoaded(
+        cmd.clientWasmUrl,
+        cmd.kdfWasmUrl,
+      );
+      const apiBaseUrl = cmd.apiBaseUrl.replace(/\/+$/, "");
+      const paramsResp = await fetch(`${apiBaseUrl}/api/auth/kdf-params`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: cmd.username.trim() }),
+      });
+      const paramsBody = (await paramsResp.json().catch(() => ({}))) as {
+        code?: string;
+        accountId?: string;
+        kdfSalt?: Base64Bytes;
+        kdfMemoryKib?: number;
+        kdfIterations?: number;
+        kdfParallelism?: number;
+        passwordVersion?: number;
+      };
+      if (!paramsResp.ok || !paramsBody.accountId || !paramsBody.kdfSalt) {
+        self.postMessage({
+          type: "error",
+          code: paramsBody.code ?? `SIGNIN_PARAMS_FAILED_${paramsResp.status}`,
+        } satisfies WorkerMessage);
+        return;
+      }
+      const kdfMemoryKib = paramsBody.kdfMemoryKib ?? 32768;
+      const kdfIterations = paramsBody.kdfIterations ?? 3;
+      const kdfParallelism = paramsBody.kdfParallelism ?? 1;
+      const kdf = await deriveArgon2idDisposable(
+        loadedKdf,
+        cmd.password,
+        base64ToBytes(paramsBody.kdfSalt),
+        { memoryKib: kdfMemoryKib, iterations: kdfIterations, parallelism: kdfParallelism },
+      );
+      const kdfB64 = bytesToBase64(kdf.key);
+      kdf.key.fill(0);
+      const kekRes = loadedCore.deriveAccountKek(kdfB64, paramsBody.accountId);
+      const authRes = loadedCore.deriveAccountAuthVerifier(kdfB64, paramsBody.accountId);
+      if (!kekRes.ok || !authRes.ok) {
+        self.postMessage({ type: "error", code: "KDF_DERIVE_FAILED" } satisfies WorkerMessage);
+        return;
+      }
+      const loginResp = await fetch(`${apiBaseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          accountId: paramsBody.accountId,
+          authVerifier: authRes.value,
+          deviceLabel: cmd.deviceLabel,
+        }),
+      });
+      const loginBody = (await loginResp.json().catch(() => ({}))) as {
+        code?: string;
+        accountId?: string;
+        username?: string;
+        deviceAuthId?: string;
+        token?: string;
+        activeGeneration?: number;
+        passwordVersion?: number;
+        wrappedVaultKey?: protocol_EncryptedEnvelope;
+      };
+      if (
+        !loginResp.ok ||
+        !loginBody.accountId ||
+        !loginBody.deviceAuthId ||
+        !loginBody.token ||
+        !loginBody.wrappedVaultKey
+      ) {
+        self.postMessage({
+          type: "error",
+          code: loginBody.code ?? `LOGIN_FAILED_${loginResp.status}`,
+        } satisfies WorkerMessage);
+        return;
+      }
+      const pwVer = loginBody.passwordVersion ?? paramsBody.passwordVersion ?? 1;
+      const unwrapped = loadedCore.unwrapAccountVaultKey(
+        kekRes.value,
+        loginBody.accountId,
+        pwVer,
+        loginBody.wrappedVaultKey,
+      );
+      if (!unwrapped.ok) {
+        self.postMessage({ type: "error", code: "UNWRAP_VAULT_KEY_FAILED" } satisfies WorkerMessage);
+        return;
+      }
+      currentAccountId = loginBody.accountId;
+      currentKdfConfig = {
+        saltB64: paramsBody.kdfSalt,
+        memoryKib: kdfMemoryKib,
+        iterations: kdfIterations,
+        parallelism: kdfParallelism,
+        wrappedVaultKey: loginBody.wrappedVaultKey,
+      };
+      const store = new IdbAccountStore(currentAccountId);
+      const meta = await store.getMeta();
+      const outbox = await store.readOutbox(1000);
+      const outboxMaxSeq = outbox.reduce((m, r) => (r.seq > m ? r.seq : m), 0);
+      const initialState: ClientState = {
+        accountId: currentAccountId,
+        deviceAuthId: loginBody.deviceAuthId,
+        mode: "Locked",
+        sessionEpoch: 1,
+        generation: meta.generation || (loginBody.activeGeneration ?? 1),
+        lastSeq: meta.lastSeq,
+        latestSavedServerSeq: meta.latestSavedServerSeq,
+        passwordVersion: pwVer,
+        clientSyncVersion: 1,
+        syncPausedUpdate: false,
+        activeSyncOpId: null,
+        pendingOp: meta.pendingOp?.ticket ?? null,
+        serverCoveredSeq: 0,
+        restoreBaselineSeq: 0,
+        localExport: null,
+        outboxCount: outbox.length,
+        outboxMaxSeq,
+        nextOpSeq: 1,
+      };
+      runtime = new VaultRuntime({
+        core: loadedCore,
+        store,
+        apiBaseUrl,
+        bearerToken: loginBody.token,
+        initialState,
+        initialPendingSignature: meta.pendingOp?.signature ?? null,
+        onStateChange: () => postSnapshot(),
+        onNotify: () => postSnapshot(),
+        onOcrSuggestion: (suggestion, metrics) => {
+          self.postMessage({
+            type: "card_ocr_suggestion",
+            suggestion,
+            ...(metrics ? { metrics } : {}),
+          } satisfies WorkerMessage);
+        },
+      });
+      runtime.localKdfSaltB64 = paramsBody.kdfSalt;
+      runtime.localWrappedVaultKey = loginBody.wrappedVaultKey;
+      await runtime.setLockPolicy(await store.getLockPolicy());
+      await runtime.hydrateDeviceAuthState();
+      runtime.unlockWithVaultKey(unwrapped.value);
+      await runtime.hydrateUnlockedCache();
+      runtime.triggerSyncNow();
+      await runtime.whenIdle();
+      if (runtime.isUnlockedInMemory()) {
+        startTimers();
+      }
+      self.postMessage({
+        type: "auth_completed",
+        accountId: currentAccountId,
+        username: loginBody.username ?? cmd.username.trim(),
+        deviceAuthId: loginBody.deviceAuthId,
+        apiBaseUrl,
+        bearerToken: loginBody.token,
+        kdfSalt: paramsBody.kdfSalt,
+        kdfMemoryKib,
+        kdfIterations,
+        kdfParallelism,
+        passwordVersion: pwVer,
+        wrappedVaultKey: loginBody.wrappedVaultKey,
+      } satisfies WorkerMessage);
+      await postFullView({
+        ready: true,
+        kdfMs: Math.round(kdf.durationMs),
+        kdfPeakMiB: Math.round((kdf.peakMemoryBytes / (1024 * 1024)) * 10) / 10,
+      });
+      return;
+    }
+
     if (cmd.type === "init") {
       stopTimers();
-      const [coreResp, kdfResp] = await Promise.all([
-        fetch(cmd.clientWasmUrl),
-        fetch(cmd.kdfWasmUrl),
-      ]);
-      const [coreBuf, kdfBuf] = await Promise.all([
-        coreResp.arrayBuffer(),
-        kdfResp.arrayBuffer(),
-      ]);
-      kdfBytes = kdfBuf;
-      core = await loadClientCore(coreBuf);
+      await ensureWasmLoaded(cmd.clientWasmUrl, cmd.kdfWasmUrl);
       currentAccountId = cmd.accountId;
+      currentKdfConfig =
+        cmd.kdfSalt && cmd.wrappedVaultKey
+          ? {
+              saltB64: cmd.kdfSalt,
+              memoryKib: cmd.kdfMemoryKib ?? 32768,
+              iterations: cmd.kdfIterations ?? 3,
+              parallelism: cmd.kdfParallelism ?? 1,
+              wrappedVaultKey: cmd.wrappedVaultKey,
+            }
+          : null;
 
       const store = new IdbAccountStore(cmd.accountId);
       const meta = await store.getMeta();
@@ -425,7 +809,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         generation: meta.generation,
         lastSeq: meta.lastSeq,
         latestSavedServerSeq: meta.latestSavedServerSeq,
-        passwordVersion: 1,
+        passwordVersion: cmd.passwordVersion ?? 1,
         clientSyncVersion: 1,
         syncPausedUpdate: false,
         activeSyncOpId: null,
@@ -439,7 +823,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       };
 
       runtime = new VaultRuntime({
-        core,
+        core: core!,
         store,
         apiBaseUrl: cmd.apiBaseUrl,
         bearerToken: cmd.bearerToken,
@@ -455,6 +839,10 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           } satisfies WorkerMessage);
         },
       });
+      if (currentKdfConfig) {
+        runtime.localKdfSaltB64 = currentKdfConfig.saltB64;
+        runtime.localWrappedVaultKey = currentKdfConfig.wrappedVaultKey;
+      }
       await runtime.setLockPolicy(await store.getLockPolicy());
       await runtime.hydrateDeviceAuthState();
       postSnapshot({ ready: true });
@@ -468,11 +856,13 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
 
     switch (cmd.type) {
       case "unlock": {
-        const salt = new TextEncoder().encode(currentAccountId.slice(0, 16));
+        const salt = currentKdfConfig
+          ? base64ToBytes(currentKdfConfig.saltB64)
+          : new TextEncoder().encode(currentAccountId.slice(0, 16));
         const kdf = await deriveArgon2idDisposable(kdfBytes, cmd.password, salt, {
-          memoryKib: cmd.memoryKib ?? 32768,
-          iterations: 2,
-          parallelism: 1,
+          memoryKib: currentKdfConfig?.memoryKib ?? (cmd.memoryKib ?? 32768),
+          iterations: currentKdfConfig?.iterations ?? 2,
+          parallelism: currentKdfConfig?.parallelism ?? 1,
         });
         const kekRes = core.deriveAccountKek(bytesToBase64(kdf.key), currentAccountId);
         kdf.key.fill(0);
@@ -480,7 +870,21 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           self.postMessage({ type: "error", code: "KDF_DERIVE_FAILED" } satisfies WorkerMessage);
           return;
         }
-        runtime.unlockWithVaultKey(kekRes.value);
+        let vaultKeyB64: Base64Bytes = kekRes.value;
+        if (currentKdfConfig) {
+          const unwrapped = core.unwrapAccountVaultKey(
+            kekRes.value,
+            currentAccountId,
+            runtime.getState().passwordVersion,
+            currentKdfConfig.wrappedVaultKey,
+          );
+          if (!unwrapped.ok) {
+            self.postMessage({ type: "error", code: "fresh_auth_failed" } satisfies WorkerMessage);
+            return;
+          }
+          vaultKeyB64 = unwrapped.value;
+        }
+        runtime.unlockWithVaultKey(vaultKeyB64);
         await runtime.hydrateUnlockedCache();
         // A24: Check for remote changes on unlock
         runtime.triggerSync();

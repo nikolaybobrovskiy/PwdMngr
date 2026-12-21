@@ -3,6 +3,8 @@
 * **Date:** 2026-12-21
 * **App Version:** `0.2.0-gate2`
 * **Pinned AK0 Compiler:** `I:\Projects\AgentKernelLab` commit `5fb98193629f16ab8ba47d452d0e76aa57b0934a` (`AK0/0.4`)
+* **Cloudflare Staging D1:** `pwdmngr-staging-db` (`154685b3-77b4-44d6-be50-e87d479755a6`, schema `0001_init.sql` applied remotely on account `55c8a1be9de8059bfcb30676fc8ca21c`)
+* **Target Staging URL:** `https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev` *(pending one-time local `wrangler login` + `wrangler secret put TICKET_HMAC_KEY --env staging` + `wrangler deploy --env staging`)*
 * **Test Data Policy:** Synthetic fictional records only; zero real family credentials or vault data.
 
 ---
@@ -13,60 +15,71 @@
 | --- | --- | --- |
 | TypeScript (`web` + `worker`) | `npm --prefix web run typecheck && npm --prefix worker run typecheck` | **0 errors** |
 | Full AK0 + Worker + D1 + Gate 1 & Gate 2 Suite | `npm run test:all` | **35 / 35 passed** |
-| Gate 2 Offline Bilingual Card OCR Benchmark | `npm run bench:ocr` | **PASS** (100% synthetic precision, `3.15 ms` p50, `3.46 MiB` peak, `4.3 kB` gz) |
-| A23 Capacity & R5 Log-Hygiene Benchmark | `npm run bench:a23` | **PASS** (D1 reads `0.255%`, writes `4.1%`, Worker p99 `< 10 ms`, `0` canary leaks) |
-| Production PWA Build | `npm --prefix web run build` | **PASS** (`ClientCore.wasm` `154.7 kB` gz, `ak0_wasm_kdf.wasm` `16.4 kB` gz, `ocrWorker` `4.3 kB` gz) |
-| Real Chrome PWA E2E (Dedicated Profile `I:\temp\ChromeHermes`) | `npm run test:e2e:chrome` | **PASS** (WebAuthn PRF cold offline unlock/export + `<canvas>` offline card OCR + R5 clean) |
+| Gate 2 Offline Bilingual Card OCR Benchmark | `npm run bench:ocr` | **PASS** (100% synthetic precision, `3.36 ms` p50, `3.46 MiB` peak, `4.3 kB` gz) |
+| A23 Capacity & R5 Log-Hygiene Benchmark | `npm run bench:a23` | **PASS** (D1 reads `0.255%`, writes `4.1%`, Worker p99 `5.69 ms`, `0` canary leaks across 612 logs) |
+| Production PWA Build + SW Precache Injection | `npm --prefix web run build` | **PASS** (`12` precached offline assets incl. `ClientCore.wasm` `154.7 kB` gz, `ak0_wasm_kdf.wasm` `16.4 kB` gz, `ocrWorker` `4.3 kB` gz, icons) |
+| Cloudflare `workerd` Dry-Run & Staging Smoke | `npm --prefix worker run deploy:staging:dry` + `node scripts/staging-smoke.ts` | **PASS** (`201.55 KiB` raw / `58.37 KiB` gz, strict CSP + `_headers` verified, two-device sync + A17/A22 cancel + gen 2 restore passed on real `workerd` + D1) |
+| Real **Windows Chrome** E2E on `workerd` (`I:\temp\ChromeHermes`) | `npm run test:e2e:chrome:workerd` | **PASS** (`Chrome/158.0.8127.38`, `Argon2id 37 ms`, OCR `20.1 ms`, true CDP Airplane Mode SW cold reload + WebAuthn PRF offline unlock/export) |
+| Real **Windows Edge** E2E on `workerd` (isolated temp profile) | `npm run test:e2e:edge:workerd` | **PASS** (`Edg/159.0.4402.72`, `Argon2id 50 ms`, OCR `22.2 ms`, true CDP Airplane Mode SW cold reload + WebAuthn PRF offline unlock/export) |
 
 ---
 
 ## 2. Offline Bilingual Payment-Card OCR (Latin + Cyrillic)
 
 * **Architecture:** Replaceable `CardOcrEngine` adapter (`web/src/adapters/cardOcr.ts`) behind AK0 emit/receive `RunCardOcr(op_id, epoch)` / `CancelOp(op_id)` / `AcceptCardOcrResult` / `DiscardCardOcrResult` (`ak0/client_core.ak0`, `ak0/card_ocr.ak0`).
-* **Bundled Engine Footprint:** `17,990 B` raw / `4,315 B` gzip (`ocrWorker-*.js`) — **zero external CDN fetches or remote OCR calls** (100% airplane-mode functional).
-* **Benchmark Results (`640×404` synthetic ISO/IEC 7810 ID-1 cards, 20 scans):**
-  * **Latency:** p50 `3.15 ms`, p95 `34.54 ms`, max `34.54 ms` (`20.9 ms` on live Windows Chrome `<canvas>` Consolas font rendering).
-  * **Peak Transient Working Memory:** `3.46 MiB` (pixel buffers zeroized in `finally` immediately after scan or cancel).
-  * **Accuracy & Safety:**
-    * Latin + Cyrillic (including `Ё`) front & back card recognition + two-side suggestion merge verified.
-    * Luhn mod-10 validation in AK0; uncertain or invalid fields remain blank (`null`).
-    * **A16 Active Banks Only:** Archived personal banks are never suggested by OCR (`archivedBankLeaks = 0`).
-    * **Manual CVV & PIN Only:** `CardOcrSuggestion` physically omits CVV and PIN fields (`cvvPinLeaks = 0`).
-    * **B12 / R7 Safety:** Locking, hiding, or cancelling immediately aborts in-flight OCR, terminates disposable workers, stops active camera tracks (`CameraSafetyGuard`), zeroizes raw pixel buffers, and drops any late OCR results via AK0 `(op_id, session_epoch)` fencing.
+* **Bundled Engine Footprint:** `17,990 B` raw / `4,315 B` gzip (`ocrWorker-*.js`), precached inside Service Worker Cache Storage on first load — **zero external CDN fetches or remote OCR calls** (100% airplane-mode functional).
+* **Measured Results (`640×404` synthetic cards):**
+  * **Node benchmark (20 scans):** p50 `3.36 ms`, p95/max `18.06 ms`, peak working memory `3.46 MiB`.
+  * **Real Browser `<canvas>` PNG scans:** `20.1 ms` on Windows Chrome 158, `22.2 ms` on Windows Edge 159.
+  * **Safety:** Luhn mod-10 validation in AK0, A16 active-only bank matching (`archivedBankLeaks = 0`), CVV/PIN physically omitted from `CardOcrSuggestion` (`cvvPinLeaks = 0`), 100% RGBA pixel buffer zeroization in `finally`, and B12/R7 cancellation + epoch fencing on lock/hide.
 
 ---
 
 ## 3. Optional Device Authentication (A14 / A15 / A13 / A27 / A42 / A43)
 
-* **Cryptographic Binding (`ak0/crypto_format.ak0`):** Vault key is wrapped via XChaCha20-Poly1305 under HKDF-SHA256 derived from the WebAuthn PRF 32-byte secret with AAD `pwdmngr:v1:device-auth|<account_id>|<device_auth_id>|<password_version>`. Neither raw PRF output, vault key, nor OS PIN is ever stored in IndexedDB.
-* **AK0 Policy Enforcement (`evaluate_device_auth_action`):**
-  * **Allowed:** Offline local unlock (`Locked` mode only) and offline backup export authorization (`Unlocked` or A17 `RestoreReadOnly`).
-  * **Strictly Forbidden:** Online sign-in, online restore (A12/A13), master-password change (A38), device revocation (A13), permanent member deletion (A28).
-  * **Enrollment Preconditions (A14/A15):** Off by default; requires verified environment (`environmentVerified == true`), unlocked vault, fresh master-password check, explicit OS PIN disclosure acceptance, and an epoch-fenced fresh OS WebAuthn check (cancelled checks or late replies after lock never enroll).
-  * **Lifecycle Compliance:** Disabling while unlocked requires no extra check (A15). Confirmed restore preserves enrollment (§3). A43 uncertain password change holds enrollment blocked without auto-unlocking and preserves it if server resolves `DefinitivelyNotCommitted` (destroying it on `Committed`). A27/A42 password changes, B8 disablement block, A20 deletion, A21 revocation, and A8/A9 sign-out all enforce exact §3 matrix behavior.
+* **Cryptographic Binding (`ak0/crypto_format.ak0`):** Vault key wrapped via XChaCha20-Poly1305 under HKDF-SHA256 derived from the WebAuthn PRF 32-byte secret with AAD `pwdmngr:v1:device-auth|<account_id>|<device_auth_id>|<password_version>`.
+* **AK0 Policy Enforcement (`evaluate_device_auth_action`):** Allowed strictly for offline local unlock (`Locked` mode) and offline backup export (`Unlocked` / A17 `RestoreReadOnly`); strictly forbidden for online sign-in, online restore, master-password change, device revocation, and permanent member deletion.
+* **Verified Real-Browser Cold Airplane Mode Flows:** Both Windows Chrome `158.0.8127.38` and Windows Edge `159.0.4402.72` verified CTAP2.1 WebAuthn PRF enrollment → Lock → CDP `Network.emulateNetworkConditions(offline=true)` cold reload from Service Worker Cache → Offline PRF Unlock → IndexedDB decryption → Offline PRF Backup Export → zero-prompt Disable.
 
 ---
 
 ## 4. A6 Device & Browser Verification Matrix
 
-| Platform | Environment | Exact Version Tested | Core PWA + Offline Restart | Offline Card OCR | WebAuthn PRF Device Auth (A14/A15) | Gate 2 Enrollment Default |
+| Platform | Environment | Exact Version Tested | Core PWA + Airplane Mode SW Launch | Offline Card OCR | WebAuthn PRF Device Auth (A14/A15) | Gate 2 Enrollment Default |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Windows** | Chrome (Desktop / Headless CDP Virtual CTAP2.1 PRF) | `Chrome/158.0.8127.38` on Windows | **Verified** (`test:e2e:chrome`) | **Verified** (`20.9 ms` canvas PNG) | **Verified** (cold offline unlock + offline export + zero-prompt disable) | Allowed when platform UV+PRF probe passes |
-| **Windows** | Edge | *Pending physical Edge pass* | Expected parity (Chromium) | Expected parity | *Verify Windows Hello offline restart on target device* | Allowed when platform UV+PRF probe passes |
-| **Android** | Chrome & Installed PWA | *Pending physical Android pass* | *Verify weakest-phone airplane mode* | *Benchmark weakest phone RAM/latency* | *Verify Android Biometric + PRF offline restart* | Allowed when platform UV+PRF probe passes |
-| **macOS** | Chrome | *Pending physical macOS pass* | Expected parity (Chromium) | Expected parity | *Verify Touch ID + PRF offline restart* | Allowed when platform UV+PRF probe passes |
+| **Windows** | Chrome (Desktop / Headless CDP Virtual CTAP2.1 PRF on `workerd`) | `Chrome/158.0.8127.38` | **Verified** (`12` SW cached assets, offline reload PASS) | **Verified** (`20.1 ms` canvas PNG) | **Verified** (cold Airplane Mode unlock + export + disable) | Allowed when platform UV+PRF probe passes |
+| **Windows** | Edge (Desktop / Headless CDP Virtual CTAP2.1 PRF on `workerd`) | `Edg/159.0.4402.72` | **Verified** (`12` SW cached assets, offline reload PASS) | **Verified** (`22.2 ms` canvas PNG) | **Verified** (cold Airplane Mode unlock + export + disable) | Allowed when platform UV+PRF probe passes |
+| **Android** | Chrome & Installed PWA | *Pending physical Android pass* | *Test via staging HTTPS URL in Airplane Mode* | *Benchmark weakest phone RAM/latency* | *Verify Android Biometric + PRF offline restart* | Allowed when platform UV+PRF probe passes |
+| **macOS** | Chrome | *Pending physical macOS pass* | *Test via staging HTTPS URL* | *Verify canvas/camera* | *Verify Touch ID + PRF offline restart* | Allowed when platform UV+PRF probe passes |
 | **macOS** | Safari | *Pending physical macOS pass* | *Verify Safari Web Worker + IDB* | *Verify Safari canvas/camera* | *Verify Safari PRF offline restart* | **Disabled (fail-closed) until verified** |
-| **iPhone / iPad** | Safari & Installed Home Screen PWA | *Pending physical iOS/iPadOS pass* | *Verify disposable KDF 32–64 MiB memory reclaim* | *Verify iOS camera stop on app switch* | *Verify Home Screen PWA PRF offline restart* | **Disabled (fail-closed) until verified** |
+| **iPhone / iPad** | Safari & Installed Home Screen PWA | *Pending physical iOS/iPadOS pass* | *Verify Home Screen install + disposable KDF 32–64 MiB reclaim* | *Verify iOS camera stop on app switch* | *Verify Home Screen PWA PRF offline restart* | **Disabled (fail-closed) until verified** |
 
-> **Fail-Closed Safety:** `classifyA6Platform` in `web/src/adapters/deviceAuth.ts` explicitly sets `gate2PrfVerified = false` on unverified platforms (including iOS/macOS Safari Home Screen PWAs) so optional device authentication stays hidden until verified on physical hardware; master-password unlock always works everywhere.
+> **Fail-Closed Safety:** `classifyA6Platform` in `web/src/adapters/deviceAuth.ts` explicitly sets `gate2PrfVerified = false` on unverified platforms (including iOS/iPadOS/macOS Safari Home Screen PWAs) so optional device authentication stays hidden until verified on physical hardware; master-password unlock always works everywhere.
 
 ---
 
-## 5. Backup Backward-Compatibility, Rollback Rehearsal & Security Sign-Off (B6, R4, R5)
+## 5. Live Cloudflare Staging Deployment & Physical Device Checklist
 
-* **Backup Backward Compatibility (B6):** Verified offline validation of current encrypted v1, plaintext v1, and legacy v0 (`format_version: 0`) backup files, plus non-mutating rejection (`unsupported_future_version`) of future `format_version: 2` files.
-* **App Upgrade & Rollback Rehearsal (R4):** Verified `MIN_SYNC_VERSION = "2"` pauses sync on a rolled-back v1 client while preserving full local unlock, reading, editing, unfinished drafts, outbox ops, and offline backup export/validation; upgrading back to v2 checks vault generation first and either syncs preserved edits (same generation) or cleanly wipes stale prior-generation data without replay (newer generation).
-* **Log & Diagnostics Privacy Review (R5 / B3 / R11):**
-  * Distinctive canary secrets, master passwords, entry titles, entry IDs, account IDs, and device IDs verified absent (`0` leaks) across **612** A23 Worker logs, **10** live Chrome E2E Worker logs, and the local-only Diagnostics UI panel.
-  * Zero third-party analytics, zero externally hosted scripts, zero automatic diagnostic uploads, and zero retained/uploaded card images.
-* **Pre-Production Hardware Gate Before Admitting Real Family Data:** Run the synthetic-data smoke checklist on physical Windows Edge, macOS Safari/Chrome, Android Chrome PWA (weakest family phone in airplane mode), and iPhone/iPad installed Home Screen PWA (verifying disposable Argon2id KDF memory reclaim and iOS camera stop on app switch) before enabling production Cloudflare Worker deployment for real accounts.
+1. **Authenticate Wrangler locally (one-time browser OAuth):**
+   ```powershell
+   npx --prefix worker wrangler login
+   ```
+2. **Set a random staging HMAC secret & deploy `pwdmngr-staging` (`ALLOW_TEST_BOOTSTRAP="true"`, synthetic data ONLY):**
+   ```powershell
+   Push-Location worker
+   npx wrangler secret put TICKET_HMAC_KEY --env staging
+   npx wrangler deploy --env staging
+   Pop-Location
+   ```
+   > **Public URL Notice:** `https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev` is public by default unless placed behind Cloudflare Access. Use synthetic test data only; never enter real family credentials on staging.
+3. **Verify live staging Worker + D1 + Chrome + Edge automatically:**
+   ```powershell
+   npm run smoke:staging -- https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev
+   python tests/pwa_e2e_chrome.py --browser chrome --url https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev
+   python tests/pwa_e2e_chrome.py --browser edge --url https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev
+   ```
+4. **Physical-device synthetic checklist (iPhone/iPad Home Screen PWA, Android Chrome PWA, macOS Safari/Chrome):**
+   * Open the HTTPS staging URL, install to Home Screen / Install App, verify icons (`icon-192.png`/`icon-512.png`) and standalone window.
+   * Tap **Bootstrap Synthetic Account** (or expand **Online Sign-In / Invite Register** to join the same synthetic vault across two devices) and **Unlock**; record Argon2id timing and verify iOS memory stays stable after disposable KDF drop.
+   * Enable **Airplane Mode**, force-close and relaunch the installed PWA, verify offline unlock, search, card photo/camera scan (verifying camera stops immediately on app switch), and encrypted backup export/validation.
+   * Reconnect and verify two-device delta sync and privacy-safe Diagnostics (zero secrets).

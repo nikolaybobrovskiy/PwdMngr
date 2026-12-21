@@ -197,6 +197,69 @@ connectRow.append(
 );
 connectCard.append(apiInput, passInput, connectRow);
 
+// Multi-device Online Sign-In & Invite Registration panel (kept inside <details> so existing quick controls stay uncluttered)
+const onlineAuthDetails = document.createElement("details");
+const onlineAuthSummary = el("summary", {
+  className: "muted",
+  text: "Online Sign-In / Invite Register (Multi-Device)",
+});
+const onlineAuthForm = el("div", { className: "row" });
+const authUserInput = el("input", { placeholder: "Username (e.g. demo-admin)" });
+const authInviteInput = el("input", { placeholder: "Invite token (only for new registration)" });
+const onlineSignInBtn = el("button", { text: "Online sign in" });
+const registerInviteBtn = el("button", { text: "Register with invite" });
+onlineAuthForm.append(authUserInput, authInviteInput, onlineSignInBtn, registerInviteBtn);
+onlineAuthDetails.append(onlineAuthSummary, onlineAuthForm);
+connectCard.append(onlineAuthDetails);
+
+onlineSignInBtn.addEventListener("click", async () => {
+  bannerEl.textContent = "";
+  const existing = profileGuard.getActiveProfile();
+  if (existing && existing.username !== authUserInput.value.trim().toLowerCase()) {
+    bannerEl.textContent = i18n.t("singleAccountBlocked");
+    return;
+  }
+  const handle = await tryAcquireExclusiveUnlockLock();
+  if (!handle.acquired) {
+    bannerEl.textContent = i18n.t("tabLockBlocked");
+    return;
+  }
+  lockHandle = handle;
+  send({
+    type: "online_sign_in",
+    apiBaseUrl: apiInput.value.trim().replace(/\/+$/, ""),
+    username: authUserInput.value.trim(),
+    password: passInput.value,
+    deviceLabel: navigator.userAgent.slice(0, 48),
+    clientWasmUrl,
+    kdfWasmUrl,
+  });
+});
+
+registerInviteBtn.addEventListener("click", async () => {
+  bannerEl.textContent = "";
+  if (profileGuard.getActiveProfile()) {
+    bannerEl.textContent = i18n.t("singleAccountBlocked");
+    return;
+  }
+  const handle = await tryAcquireExclusiveUnlockLock();
+  if (!handle.acquired) {
+    bannerEl.textContent = i18n.t("tabLockBlocked");
+    return;
+  }
+  lockHandle = handle;
+  send({
+    type: "register_with_invite",
+    apiBaseUrl: apiInput.value.trim().replace(/\/+$/, ""),
+    inviteToken: authInviteInput.value.trim(),
+    username: authUserInput.value.trim(),
+    password: passInput.value,
+    deviceLabel: navigator.userAgent.slice(0, 48),
+    clientWasmUrl,
+    kdfWasmUrl,
+  });
+});
+
 // Main Vault Container (hidden while locked)
 const vaultShell = el("div", { className: "vault-shell" });
 vaultShell.hidden = true;
@@ -873,6 +936,29 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     return;
   }
 
+  if (msg.type === "auth_completed") {
+    const admit = profileGuard.admitAccount({
+      accountId: msg.accountId,
+      username: msg.username,
+      deviceAuthId: msg.deviceAuthId,
+      apiBaseUrl: msg.apiBaseUrl,
+      bearerToken: msg.bearerToken,
+      kdfSalt: msg.kdfSalt,
+      kdfMemoryKib: msg.kdfMemoryKib,
+      kdfIterations: msg.kdfIterations,
+      kdfParallelism: msg.kdfParallelism,
+      passwordVersion: msg.passwordVersion,
+      wrappedVaultKey: msg.wrappedVaultKey,
+    });
+    if (!admit.ok) {
+      bannerEl.textContent = i18n.t("singleAccountBlocked");
+    } else {
+      authInviteInput.value = "";
+      onlineAuthDetails.open = false;
+    }
+    return;
+  }
+
   if (msg.type === "visibility_result") {
     isUnlocked = msg.unlocked;
     if (!msg.unlocked) {
@@ -1272,5 +1358,11 @@ if (existingLocalProfile) {
     bearerToken: existingLocalProfile.bearerToken ?? "",
     clientWasmUrl,
     kdfWasmUrl,
+    ...(existingLocalProfile.kdfSalt ? { kdfSalt: existingLocalProfile.kdfSalt } : {}),
+    ...(existingLocalProfile.kdfMemoryKib !== undefined ? { kdfMemoryKib: existingLocalProfile.kdfMemoryKib } : {}),
+    ...(existingLocalProfile.kdfIterations !== undefined ? { kdfIterations: existingLocalProfile.kdfIterations } : {}),
+    ...(existingLocalProfile.kdfParallelism !== undefined ? { kdfParallelism: existingLocalProfile.kdfParallelism } : {}),
+    ...(existingLocalProfile.passwordVersion !== undefined ? { passwordVersion: existingLocalProfile.passwordVersion } : {}),
+    ...(existingLocalProfile.wrappedVaultKey ? { wrappedVaultKey: existingLocalProfile.wrappedVaultKey } : {}),
   });
 }

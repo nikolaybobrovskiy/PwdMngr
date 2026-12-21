@@ -43,6 +43,9 @@ export type LogSink = (entry: PrivacySafeLogEntry) => void;
 
 export interface WorkerEnv {
   readonly DB: D1DatabaseLike;
+  readonly ASSETS?: {
+    fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+  };
   readonly TICKET_HMAC_KEY: string;
   readonly MIN_SYNC_VERSION?: string;
   readonly ALLOW_TEST_BOOTSTRAP?: string;

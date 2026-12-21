@@ -2,12 +2,18 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "pwdmngr-worker",
   "main": "src/index.ts",
-  "compatibility_date": "2026-12-20",
+  "compatibility_date": "2026-12-21",
   "observability": {
     "enabled": true,
     "traces": {
       "enabled": true
     }
+  },
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
   },
   "vars": {
     "MIN_SYNC_VERSION": "1",
@@ -27,5 +33,23 @@
       "globs": ["**/*.wasm"],
       "fallthrough": false
     }
-  ]
+  ],
+  "env": {
+    "staging": {
+      "name": "pwdmngr-staging",
+      "workers_dev": true,
+      "vars": {
+        "MIN_SYNC_VERSION": "1",
+        "ALLOW_TEST_BOOTSTRAP": "true"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "pwdmngr-staging-db",
+          "database_id": "154685b3-77b4-44d6-be50-e87d479755a6",
+          "migrations_dir": "migrations"
+        }
+      ]
+    }
+  }
 }

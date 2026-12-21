@@ -1,4 +1,2 @@
-# Copy to .dev.vars for local Wrangler dev ONLY (never commit .dev.vars)
-TICKET_HMAC_KEY=replace-with-local-dev-random-hex-key-at-least-32-bytes
-ALLOW_TEST_BOOTSTRAP=true
-CORS_ORIGIN=http://localhost:5173
+# Copy to .dev.vars for local wrangler dev testing (never commit real secrets)
+TICKET_HMAC_KEY=synthetic-local-dev-hmac-key-replace-me

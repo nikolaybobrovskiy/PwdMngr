@@ -1,11 +1,16 @@
 {
   "name": "pwdmngr-worker",
-  "version": "0.0.1-gate0",
+  "version": "0.2.0-gate2",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev --local",
+    "dev:staging": "wrangler dev --env staging --local",
     "migrate:local": "wrangler d1 migrations apply pwdmngr-db --local",
+    "migrate:staging:local": "wrangler d1 migrations apply pwdmngr-staging-db --env staging --local",
+    "migrate:staging:remote": "wrangler d1 migrations apply pwdmngr-staging-db --env staging --remote",
+    "deploy:staging:dry": "wrangler deploy --env staging --dry-run",
+    "deploy:staging": "wrangler deploy --env staging",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

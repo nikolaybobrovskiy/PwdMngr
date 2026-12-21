@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
 """
-Real headless Chrome PWA E2E verification for PwdMngr (Gate 1 — Slice 1D).
+Real headless Chrome & Edge PWA E2E verification for PwdMngr (Gate 1 + Gate 2 + Staging).
 
-Strictly enforces the dedicated Chrome profile policy:
-- Uses ONLY user-data-dir I:\\temp\\ChromeHermes
-- Checks BOTH lockfile AND Win32_Process before launching
-- Launches directly to chrome://version with --allow-chrome-scheme-url
-- Verifies #profile_path parent directory matches I:\\temp\\ChromeHermes BEFORE navigating to the PWA
-- Best-effort CDP Browser.close + unconditional process/lockfile/port release verification
+Browser Profile Policies:
+- Chrome (`--browser chrome`): STRICTLY enforces dedicated profile `I:\\temp\\ChromeHermes`:
+  - Checks BOTH lockfile AND Win32_Process before launching
+  - Launches directly to chrome://version with --allow-chrome-scheme-url
+  - Verifies #profile_path parent directory matches `I:\\temp\\ChromeHermes` BEFORE task navigation
+  - Best-effort CDP Browser.close + unconditional process/lockfile/port release verification
+- Edge (`--browser edge`): Uses an isolated temporary directory `I:\\temp\\EdgePwdMngrE2E`
+  (never touches the user's ordinary Edge profile), verifies #profile_path on edge://version,
+  shuts down only its owned msedge.exe process, and deletes the temporary directory on exit.
+
+Backends:
+- `--backend node` (default): local single-origin Node server (`tests/pwa_e2e_server.ts`)
+- `--backend workerd`: real Cloudflare `workerd` (`npx wrangler dev --env staging --local`)
+- `--url <URL>`: existing live HTTPS staging URL (e.g. `https://pwdmngr-staging.<subdomain>.workers.dev`)
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -26,8 +36,9 @@ from typing import Any
 import websockets
 
 CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-PROFILE_ROOT = r"I:\temp\ChromeHermes"
-PROFILE_ROOT_ARG = "I:/temp/ChromeHermes"
+CHROME_PROFILE_ROOT = r"I:\temp\ChromeHermes"
+EDGE_EXE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+EDGE_TEMP_PROFILE_ROOT = r"I:\temp\EdgePwdMngrE2E"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -43,16 +54,21 @@ def is_port_open(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def check_profile_in_use(filter_port: int | None = None) -> tuple[bool, list[str]]:
-    lockfile = Path(PROFILE_ROOT) / "lockfile"
+def check_profile_in_use(
+    proc_name: str,
+    profile_root: str,
+    profile_marker: str,
+    filter_port: int | None = None,
+) -> tuple[bool, list[str]]:
+    lockfile = Path(profile_root) / "lockfile"
     lock_exists = lockfile.exists()
 
-    ps_filter = "$_.CommandLine -like '*ChromeHermes*'"
+    ps_filter = f"$_.CommandLine -like '*{profile_marker}*'"
     if filter_port is not None:
         ps_filter += f" -and $_.CommandLine -like '*--remote-debugging-port={filter_port}*'"
 
     ps_cmd = (
-        "Get-CimInstance Win32_Process -Filter \"name='chrome.exe'\" | "
+        f"Get-CimInstance Win32_Process -Filter \"name='{proc_name}'\" | "
         f"Where-Object {{ {ps_filter} }} | "
         "Select-Object -ExpandProperty ProcessId"
     )
@@ -133,51 +149,120 @@ async def wait_until(
     raise AssertionError(f"Timed out waiting for: {description} (last={last_val!r})")
 
 
-async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
-    if not Path(CHROME_EXE).exists():
-        raise RuntimeError(f"Chrome executable not found at {CHROME_EXE}")
+def start_backend(backend: str, explicit_url: str | None) -> tuple[str, subprocess.Popen[str] | None]:
+    if explicit_url:
+        return explicit_url.rstrip("/"), None
 
-    # 1. Pre-launch Chrome profile lock & process check
-    lock_exists, existing_pids = check_profile_in_use()
-    if lock_exists or existing_pids:
-        raise RuntimeError(
-            f"BLOCKED: Dedicated profile {PROFILE_ROOT} is currently in use "
-            f"(lockfile={lock_exists}, pids={existing_pids}). Close ChromeHermes windows first."
+    if backend == "workerd":
+        port = find_free_port()
+        url = f"http://localhost:{port}"
+        npx_exe = "npx.cmd" if os.name == "nt" else "npx"
+        proc = subprocess.Popen(
+            [
+                npx_exe,
+                "wrangler",
+                "dev",
+                "--env",
+                "staging",
+                "--local",
+                "--ip",
+                "127.0.0.1",
+                "--port",
+                str(port),
+            ],
+            cwd=str(REPO_ROOT / "worker"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
         )
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                health = fetch_json(f"http://127.0.0.1:{port}/api/health", timeout=1.0)
+                if health.get("ok") is True:
+                    return url, proc
+            except Exception:
+                pass
+            time.sleep(0.25)
+        proc.terminate()
+        raise RuntimeError(f"wrangler dev (workerd) did not become healthy on {url}")
 
-    # 2. Start single-origin local E2E server (web/dist + live Worker/D1)
-    server_proc = subprocess.Popen(
+    # Default: lightweight single-origin Node E2E server
+    proc = subprocess.Popen(
         ["node", str(REPO_ROOT / "tests" / "pwa_e2e_server.ts")],
         cwd=str(REPO_ROOT),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    assert server_proc.stdout is not None
-    ready_line = server_proc.stdout.readline().strip()
+    assert proc.stdout is not None
+    ready_line = proc.stdout.readline().strip()
     if not ready_line:
-        stderr_out = server_proc.stderr.read() if server_proc.stderr else ""
+        stderr_out = proc.stderr.read() if proc.stderr else ""
         raise RuntimeError(f"E2E server failed to start: {stderr_out}")
     ready_info = json.loads(ready_line)
-    app_url: str = ready_info["url"]
+    return str(ready_info["url"]).rstrip("/"), proc
+
+
+async def run_e2e(
+    browser: str = "chrome",
+    backend: str = "node",
+    explicit_url: str | None = None,
+    disable_extensions: bool = False,
+) -> dict[str, Any]:
+    if browser == "edge":
+        browser_exe = EDGE_EXE
+        proc_name = "msedge.exe"
+        profile_root = EDGE_TEMP_PROFILE_ROOT
+        profile_marker = "EdgePwdMngrE2E"
+        version_url = "edge://version"
+        clean_temp_profile = True
+    else:
+        browser_exe = CHROME_EXE
+        proc_name = "chrome.exe"
+        profile_root = CHROME_PROFILE_ROOT
+        profile_marker = "ChromeHermes"
+        version_url = "chrome://version"
+        clean_temp_profile = False
+
+    if not Path(browser_exe).exists():
+        raise RuntimeError(f"Browser executable not found at {browser_exe}")
+
+    # 1. Pre-launch browser profile lock & process check
+    lock_exists, existing_pids = check_profile_in_use(proc_name, profile_root, profile_marker)
+    if lock_exists or existing_pids:
+        raise RuntimeError(
+            f"BLOCKED: Profile {profile_root} is currently in use "
+            f"(lockfile={lock_exists}, pids={existing_pids}). Close its windows first."
+        )
+    if clean_temp_profile and Path(profile_root).exists():
+        shutil.rmtree(profile_root, ignore_errors=True)
+    if clean_temp_profile:
+        Path(profile_root).mkdir(parents=True, exist_ok=True)
+
+    # 2. Start backend (or target live staging URL)
+    app_url, server_proc = start_backend(backend, explicit_url)
+    has_node_logs = explicit_url is None and backend == "node"
 
     cdp_port = find_free_port()
-    chrome_args = [
-        CHROME_EXE,
+    profile_arg = profile_root.replace("\\", "/")
+    browser_args = [
+        browser_exe,
         "--headless=new",
-        f"--user-data-dir={PROFILE_ROOT_ARG}",
+        f"--user-data-dir={profile_arg}",
         f"--remote-debugging-port={cdp_port}",
         "--no-first-run",
+        "--no-default-browser-check",
         "--disable-gpu",
         "--window-size=1280,900",
         "--allow-chrome-scheme-url",
     ]
     if disable_extensions:
-        chrome_args.append("--disable-extensions")
-    chrome_args.append("chrome://version")
+        browser_args.append("--disable-extensions")
+    browser_args.append(version_url)
 
-    chrome_proc = subprocess.Popen(
-        chrome_args,
+    browser_proc = subprocess.Popen(
+        browser_args,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
@@ -185,20 +270,28 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
 
     test_err: BaseException | None = None
     cleanup_errors: list[str] = []
-    report: dict[str, Any] = {}
+    report: dict[str, Any] = {
+        "browserTarget": browser,
+        "backend": "remote" if explicit_url else backend,
+        "targetOrigin": app_url,
+    }
     browser_ws_url: str | None = None
+    created_account_id: str | None = None
 
     try:
-        # Wait for CDP HTTP endpoint to expose chrome://version page target
+        # Wait for CDP HTTP endpoint to expose version page target
         version_target: dict[str, Any] | None = None
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
             try:
                 ver_info = fetch_json(f"http://127.0.0.1:{cdp_port}/json/version", timeout=1.0)
                 browser_ws_url = ver_info.get("webSocketDebuggerUrl")
                 targets = fetch_json(f"http://127.0.0.1:{cdp_port}/json/list", timeout=1.0)
                 for t in targets:
-                    if t.get("type") == "page" and str(t.get("url", "")).startswith("chrome://version"):
+                    u = str(t.get("url", ""))
+                    if t.get("type") == "page" and (
+                        u.startswith("chrome://version") or u.startswith("edge://version")
+                    ):
                         version_target = t
                         break
                 if version_target:
@@ -208,18 +301,19 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             await asyncio.sleep(0.2)
 
         if not version_target or not version_target.get("webSocketDebuggerUrl"):
-            raise RuntimeError("Could not locate chrome://version CDP page target")
+            raise RuntimeError(f"Could not locate {version_url} CDP page target")
 
         # 3. Verify effective profile path BEFORE navigating to any task page!
         async with websockets.connect(version_target["webSocketDebuggerUrl"], max_size=8_000_000) as ws:
             cdp = CdpSession(ws)
             await cdp.send("Page.enable")
             await cdp.send("Runtime.enable")
+            await cdp.send("Network.enable")
 
             ver_meta = fetch_json(f"http://127.0.0.1:{cdp_port}/json/version", timeout=2.0)
             report["browserVersion"] = ver_meta.get("Browser", "unknown")
 
-            # Enable Chrome CDP CTAP2.1 Virtual Authenticator with PRF + UV for Gate 2 A14/A15 E2E!
+            # Enable CTAP2.1 Virtual Authenticator with PRF + UV for Gate 2 A14/A15 E2E!
             await cdp.send("WebAuthn.enable", {"enableUI": False})
             auth_added = await cdp.send(
                 "WebAuthn.addVirtualAuthenticator",
@@ -240,18 +334,18 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
 
             profile_path = await wait_until(
                 cdp,
-                "#profile_path on chrome://version",
+                f"#profile_path on {version_url}",
                 "(() => { const el = document.querySelector('#profile_path'); return el ? el.textContent.trim() : ''; })()",
             )
             parent_dir = os.path.normcase(os.path.normpath(os.path.dirname(profile_path)))
-            expected_root = os.path.normcase(os.path.normpath(PROFILE_ROOT))
+            expected_root = os.path.normcase(os.path.normpath(profile_root))
             if parent_dir != expected_root:
                 raise AssertionError(
                     f"Effective profile parent {parent_dir!r} != allowed root {expected_root!r} (profile_path={profile_path!r})"
                 )
             report["verifiedProfilePath"] = profile_path
 
-            # 4. Navigate to the local single-origin PWA
+            # 4. Navigate to the target PWA origin
             await cdp.send("Page.navigate", {"url": app_url})
             await wait_until(
                 cdp,
@@ -265,7 +359,7 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
                 }})()""",
             )
 
-            # Clear any leftover localStorage state on this ephemeral origin just in case
+            # Clear any leftover localStorage state before running test
             await cdp.eval_js("try { localStorage.clear(); } catch {}")
 
             # 5. Pre-unlock offline EN/RU i18n & Light/Dark theme switching
@@ -302,19 +396,27 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             assert i18n_theme["lightTheme"] == "light", i18n_theme
             report["i18nAndTheme"] = i18n_theme
 
-            # 6. Service Worker registration check
-            sw_scope = await wait_until(
+            # 6. Service Worker registration & full offline precache verification (WASM + workers + icons)
+            sw_info = await wait_until(
                 cdp,
-                "Service Worker /sw.js registered",
+                "Service Worker active and controlling page with full WASM precache",
                 """(async () => {
                     if (!('serviceWorker' in navigator)) return null;
                     const reg = await navigator.serviceWorker.getRegistration();
-                    return reg ? (reg.active?.scriptURL || reg.installing?.scriptURL || reg.waiting?.scriptURL || reg.scope) : null;
+                    if (!reg || !reg.active || !navigator.serviceWorker.controller) return null;
+                    const names = await caches.keys();
+                    if (names.length === 0) return null;
+                    const cache = await caches.open(names[0]);
+                    const keys = (await cache.keys()).map(r => new URL(r.url).pathname);
+                    const hasCore = keys.some(k => k.includes('ClientCore-'));
+                    const hasKdf = keys.some(k => k.includes('ak0_wasm_kdf-'));
+                    const hasOcr = keys.some(k => k.includes('ocrWorker-'));
+                    if (!hasCore || !hasKdf || !hasOcr) return null;
+                    return { scriptURL: reg.active.scriptURL, cacheName: names[0], cachedCount: keys.length };
                 })()""",
-                timeout_sec=10.0,
+                timeout_sec=15.0,
             )
-            assert "/sw.js" in sw_scope or app_url in sw_scope, f"Unexpected SW: {sw_scope}"
-            report["serviceWorker"] = sw_scope
+            report["serviceWorker"] = sw_info
 
             # 7. Bootstrap synthetic account & verify Worker + ClientCore.wasm initialize to Mode: Locked
             await cdp.eval_js(
@@ -331,6 +433,9 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
                 "(() => { const t = document.querySelector('p.muted')?.textContent || ''; return t.includes('Mode: Locked') ? t : ''; })()",
             )
             report["bootstrapStatus"] = boot_status
+            created_account_id = await cdp.eval_js(
+                "(() => { try { return JSON.parse(localStorage.getItem('pwdmngr:v1:active-profile') || '{}').accountId || null; } catch { return null; } })()"
+            )
 
             # 8. Unlock via real Web Worker + disposable ak0_wasm_kdf.wasm + navigator.locks + IndexedDB
             await cdp.eval_js(
@@ -363,15 +468,12 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
                 "Entry editor rendered",
                 "(() => !!document.querySelector('input[placeholder=\"Title *\"]'))()",
             )
-
-            # Open Password Generator dialog from the editor
             await cdp.eval_js(
                 """(() => {
                     const titleInp = document.querySelector('input[placeholder="Title *"]');
                     titleInp.value = 'Альфа Почта — Synthetic';
                     titleInp.dispatchEvent(new Event('input'));
                     const editorInputs = [...document.querySelectorAll('.form-grid input[type="text"]')];
-                    // titleInput has no explicit type attr, so input[type="text"] is [0]=URL, [1]=Username, [2]=Email
                     editorInputs[0].value = 'https://mail.example.invalid';
                     editorInputs[0].dispatchEvent(new Event('input'));
                     editorInputs[1].value = 'user_e2e_synthetic';
@@ -389,9 +491,8 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
                     return code.length >= 15 ? code : '';
                 })()""",
             )
-            assert len(canary_pw) == 15, f"Expected default 15-char password, got len={len(canary_pw)}"
+            assert len(canary_pw) == 15
 
-            # Click Use in generator dialog, then Save in entry editor
             await cdp.eval_js(
                 """(() => {
                     const dlg = document.querySelector('dialog[open]');
@@ -446,21 +547,12 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
                     return { matchCount, missCount, resetCount };
                 })()"""
             )
-            assert search_res["matchCount"] == 1 and search_res["missCount"] == 0 and search_res["resetCount"] == 1, search_res
+            assert search_res == {"matchCount": 1, "missCount": 0, "resetCount": 1}, search_res
             report["searchCheck"] = search_res
 
             # 11. Open Detail View -> secret masked by default, Reveal shows canary, Hide masks again
-            await cdp.eval_js(
-                """(() => {
-                    const openBtn = document.querySelector('ul.list li.entry-row button');
-                    openBtn.click();
-                })()"""
-            )
-            await wait_until(
-                cdp,
-                "Detail view rendered",
-                "(() => !!document.querySelector('.detail-grid'))()",
-            )
+            await cdp.eval_js("document.querySelector('ul.list li.entry-row button').click()")
+            await wait_until(cdp, "Detail view rendered", "(() => !!document.querySelector('.detail-grid'))()")
             mask_check = await cdp.eval_js(
                 f"""(() => {{
                     const canary = {json.dumps(canary_pw)};
@@ -521,7 +613,6 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
                 "Active bank Nordic Bank saved",
                 """(() => [...document.querySelectorAll('.vault-shell input')].some(i => i.value === 'Nordic Bank'))()""",
             )
-            # Open New Payment Card editor
             await cdp.eval_js(
                 """(() => {
                     const sels = [...document.querySelectorAll('.vault-shell select')];
@@ -536,7 +627,6 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
                 "Payment card editor with offline OCR input rendered",
                 """(() => !!document.querySelector('input.card-ocr-file-input'))()""",
             )
-            # Render synthetic card onto real HTML5 <canvas> using browser monospace font -> PNG File -> input change
             await cdp.eval_js(
                 """(async () => {
                     const canvas = document.createElement('canvas');
@@ -565,15 +655,14 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             )
             ocr_banner_text = await wait_until(
                 cdp,
-                "Real Chrome offline OCR suggestion banner rendered",
+                "Real browser offline OCR suggestion banner rendered",
                 """(() => {
                     const b = document.querySelector('.ocr-suggestion-banner');
                     return (b && !b.hidden) ? b.textContent.trim() : '';
                 })()""",
-                timeout_sec=10.0,
+                timeout_sec=15.0,
             )
-            assert '0366' in ocr_banner_text, f"OCR banner did not recognize 0366: {ocr_banner_text!r} (topBanner={await cdp.eval_js('document.querySelector(\".banner-warn\")?.textContent')!r})"
-            # Click Apply suggestions -> confirm card fields populated & CVV/PIN remain strictly empty!
+            assert "0366" in ocr_banner_text, f"Unexpected OCR banner: {ocr_banner_text!r}"
             ocr_applied = await cdp.eval_js(
                 """(() => {
                     const applyBtn = [...document.querySelectorAll('.ocr-suggestion-banner button')]
@@ -604,8 +693,9 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             )
             assert ocr_applied["cardNumber"] == "4532 0151 1283 0366", ocr_applied
             assert ocr_applied["expiration"] == "08/29", ocr_applied
+            assert ocr_applied["bankSelected"] is True, ocr_applied
             assert ocr_applied["cvv"] == "" and ocr_applied["pin"] == "", ocr_applied
-            report["chromeOfflineCardOcr"] = {
+            report["browserOfflineCardOcr"] = {
                 "banner": ocr_banner_text,
                 "applied": ocr_applied,
             }
@@ -619,7 +709,7 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             )
             await wait_until(
                 cdp,
-                "Device auth enrollment form rendered on verified Chrome platform",
+                "Device auth enrollment form rendered on verified platform",
                 """(() => [...document.querySelectorAll('.vault-shell button')].some(b => b.textContent.trim() === 'Enable device authentication'))()""",
             )
             await cdp.eval_js(
@@ -639,7 +729,8 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
                 timeout_sec=15.0,
             )
 
-            # 13. Lock vault -> Cold Reload -> Offline Unlock with Device Auth (WebAuthn PRF) -> Offline Export with Device Auth!
+            # 13. Lock vault -> TRUE AIRPLANE MODE (CDP Network offline=True) -> Cold Reload from SW Cache
+            #     -> Offline Unlock with WebAuthn PRF -> Decrypt IndexedDB -> Offline Export with Device Auth!
             await cdp.eval_js(
                 """(() => {
                     const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Lock');
@@ -652,11 +743,20 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
                 "(() => (document.querySelector('p.muted')?.textContent || '').includes('Mode: Locked') && document.querySelector('.vault-shell').hidden)()",
             )
 
-            # Real cold page reload!
+            # Enable TRUE browser-level Airplane Mode (offline=True) BEFORE cold reload!
+            await cdp.send(
+                "Network.emulateNetworkConditions",
+                {
+                    "offline": True,
+                    "latency": 0,
+                    "downloadThroughput": 0,
+                    "uploadThroughput": 0,
+                },
+            )
             await cdp.send("Page.reload", {"ignoreCache": False})
             await wait_until(
                 cdp,
-                "Auto-initialized Mode: Locked with Unlock-with-device-auth button after cold reload",
+                "Cold reload served 100% from Service Worker Cache in Airplane Mode",
                 """(() => {
                     try {
                         const t = document.querySelector('p.muted')?.textContent || '';
@@ -667,18 +767,15 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
                 timeout_sec=15.0,
             )
 
-            # Switch to OFFLINE mode BEFORE unlocking with WebAuthn PRF device auth (true offline cold-restart test!)
             await cdp.eval_js(
                 """(() => {
-                    const offBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Online');
-                    offBtn.click();
                     const daBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unlock with device auth');
                     daBtn.click();
                 })()"""
             )
             reloaded_title = await wait_until(
                 cdp,
-                "Persisted Cyrillic entry decrypted OFFLINE via WebAuthn PRF after cold reload",
+                "Persisted Cyrillic entry decrypted in TRUE AIRPLANE MODE via WebAuthn PRF",
                 """(() => {
                     const row = document.querySelector('ul.list li.entry-row strong');
                     return row ? row.textContent : '';
@@ -687,9 +784,9 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             )
             assert "Альфа Почта — Synthetic" in reloaded_title, f"Unexpected reloaded title: {reloaded_title}"
             report["coldReloadPersistedTitle"] = reloaded_title
-            report["offlineDeviceAuthColdUnlock"] = True
+            report["airplaneModeSwLaunchAndPrfUnlock"] = True
 
-            # Verify offline Backup Export with Device Auth (A13/A14)
+            # Verify offline Backup Export with Device Auth in Airplane Mode (A13/A14)
             await cdp.eval_js(
                 """(() => {
                     const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Backup & Restore');
@@ -714,7 +811,7 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             )
             await wait_until(
                 cdp,
-                "Offline backup export succeeded via WebAuthn PRF device auth",
+                "Offline backup export succeeded via WebAuthn PRF device auth in Airplane Mode",
                 """(() => {
                     const btn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Yes, I saved the file');
                     return btn && !btn.closest('.reminder-banner').hidden;
@@ -723,7 +820,7 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             )
             report["offlineDeviceAuthBackupExport"] = True
 
-            # Disable Device Auth while unlocked (A15: zero extra prompt!)
+            # Disable Device Auth while unlocked in Airplane Mode (A15: zero extra prompt!)
             await cdp.eval_js(
                 """(() => {
                     const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Device auth');
@@ -748,11 +845,21 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             )
             report["deviceAuthDisabledCleanly"] = True
 
-            # Cleanly remove virtual authenticator before sign-out
+            # Restore online before sign-out & cleanup
+            await cdp.send(
+                "Network.emulateNetworkConditions",
+                {
+                    "offline": False,
+                    "latency": 0,
+                    "downloadThroughput": -1,
+                    "uploadThroughput": -1,
+                },
+            )
+
             if virtual_auth_id:
                 await cdp.send("WebAuthn.removeVirtualAuthenticator", {"authenticatorId": virtual_auth_id})
 
-            # 14. Sign Out cleanly so ChromeHermes has zero leftover account profile or IDB data
+            # 14. Sign Out cleanly so browser profile has zero leftover account profile or IDB data
             await cdp.eval_js(
                 """(() => {
                     const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Sign out');
@@ -770,19 +877,31 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             )
             report["signOutStatus"] = signed_out
 
-            # 15. Verify Worker privacy-safe logs have ZERO canary secrets (R5)
-            logs_resp = fetch_json(f"{app_url}/__e2e/logs")
-            logs_json = json.dumps(logs_resp)
-            assert len(logs_resp["logs"]) >= 3, f"Expected >= 3 Worker logs, got {len(logs_resp['logs'])}"
-            assert canary_pw not in logs_json, "R5 VIOLATION: canary password in Worker logs!"
-            assert "SyntheticЁMaster#2026!" not in logs_json, "R5 VIOLATION: master passphrase in Worker logs!"
-            assert "Альфа Почта" not in logs_json, "R5 VIOLATION: entry title in Worker logs!"
-            report["workerLogCount"] = len(logs_resp["logs"])
-            report["workerLogsClean"] = True
+            # 15. Verify Worker privacy-safe logs have ZERO canary secrets (R5) when using Node E2E server
+            if has_node_logs:
+                logs_resp = fetch_json(f"{app_url}/__e2e/logs")
+                logs_json = json.dumps(logs_resp)
+                assert len(logs_resp["logs"]) >= 3, f"Expected >= 3 Worker logs, got {len(logs_resp['logs'])}"
+                assert canary_pw not in logs_json, "R5 VIOLATION: canary password in Worker logs!"
+                assert "SyntheticЁMaster#2026!" not in logs_json, "R5 VIOLATION: master passphrase in Worker logs!"
+                assert "Альфа Почта" not in logs_json, "R5 VIOLATION: entry title in Worker logs!"
+                report["workerLogCount"] = len(logs_resp["logs"])
+                report["workerLogsClean"] = True
 
     except BaseException as exc:
         test_err = exc
     finally:
+        # Clean up temporary synthetic account on remote/workerd staging server
+        if created_account_id and not has_node_logs:
+            try:
+                post_json(
+                    f"{app_url}/api/test/admin-action",
+                    {"action": "delete_account", "accountId": created_account_id},
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
+
         # Best-effort CDP Browser.close (isolated to OSError / WebSocketException)
         if browser_ws_url:
             try:
@@ -795,23 +914,25 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
             except (OSError, websockets.exceptions.WebSocketException) as close_exc:
                 cleanup_errors.append(f"best-effort Browser.close note: {close_exc}")
 
-        # Unconditionally wait for / stop ONLY the owned Chrome process
+        # Unconditionally wait for / stop ONLY the owned browser process
         try:
-            chrome_proc.wait(timeout=6.0)
+            browser_proc.wait(timeout=6.0)
         except subprocess.TimeoutExpired:
-            chrome_proc.terminate()
+            browser_proc.terminate()
             try:
-                chrome_proc.wait(timeout=5.0)
+                browser_proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
-                chrome_proc.kill()
-                chrome_proc.wait(timeout=5.0)
+                browser_proc.kill()
+                browser_proc.wait(timeout=5.0)
 
         # Unconditionally verify profile lockfile, owned process, and debug port are released
         lock_released = False
         port_released = False
         owned_pids: list[str] = []
-        for _ in range(25):
-            lock_exists, owned_pids = check_profile_in_use(filter_port=cdp_port)
+        for _ in range(30):
+            lock_exists, owned_pids = check_profile_in_use(
+                proc_name, profile_root, profile_marker, filter_port=cdp_port
+            )
             port_open = is_port_open(cdp_port)
             if not lock_exists and not owned_pids and not port_open:
                 lock_released = True
@@ -825,19 +946,32 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
                 f"owned_pids={owned_pids}, port_released={port_released}"
             )
 
-        # Gracefully stop local E2E server
-        try:
-            post_json(f"{app_url}/__e2e/shutdown", {}, timeout=3.0)
-            server_proc.wait(timeout=5.0)
-        except Exception:
-            server_proc.terminate()
-            try:
-                server_proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                server_proc.kill()
+        if clean_temp_profile and Path(profile_root).exists():
+            shutil.rmtree(profile_root, ignore_errors=True)
+
+        # Gracefully stop local backend process (Node or workerd)
+        if server_proc is not None:
+            if has_node_logs:
+                try:
+                    post_json(f"{app_url}/__e2e/shutdown", {}, timeout=3.0)
+                    server_proc.wait(timeout=5.0)
+                except Exception:
+                    server_proc.terminate()
+            else:
+                # Kill wrangler dev process tree cleanly on Windows
+                subprocess.run(
+                    ["taskkill", "/PID", str(server_proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                try:
+                    server_proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    server_proc.kill()
 
     report["cleanup"] = {
-        "profileLockReleased": True if not any("release check failed" in e for e in cleanup_errors) else False,
+        "profileLockReleased": not any("release check failed" in e for e in cleanup_errors),
         "notes": cleanup_errors,
     }
 
@@ -847,14 +981,26 @@ async def run_e2e(disable_extensions: bool = False) -> dict[str, Any]:
         raise test_err
 
     if not report["cleanup"]["profileLockReleased"]:
-        raise RuntimeError(f"Chrome cleanup failed: {cleanup_errors}")
+        raise RuntimeError(f"Browser cleanup failed: {cleanup_errors}")
 
     return report
 
 
 def main() -> None:
-    disable_ext = "--disable-extensions" in sys.argv
-    result = asyncio.run(run_e2e(disable_extensions=disable_ext))
+    parser = argparse.ArgumentParser(description="PwdMngr Real Browser PWA E2E Suite")
+    parser.add_argument("--browser", choices=["chrome", "edge"], default="chrome")
+    parser.add_argument("--backend", choices=["node", "workerd"], default="node")
+    parser.add_argument("--url", default=None, help="Explicit remote staging URL")
+    parser.add_argument("--disable-extensions", action="store_true")
+    args = parser.parse_args()
+    result = asyncio.run(
+        run_e2e(
+            browser=args.browser,
+            backend=args.backend,
+            explicit_url=args.url,
+            disable_extensions=args.disable_extensions,
+        )
+    )
     print(json.dumps({"ok": True, "report": result}, ensure_ascii=False, indent=2))
 
 

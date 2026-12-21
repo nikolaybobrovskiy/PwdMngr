@@ -16,6 +16,10 @@ const handler = createWorkerHandler(getWorkerCore);
 
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith("/api/") && env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
     return handler(request, env);
   },
 };
