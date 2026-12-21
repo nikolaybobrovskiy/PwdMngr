@@ -544,3 +544,39 @@ test("Cross-tenant isolation (identical entry_id), A20/A21 wipes, EXPLAIN index 
     h.db.close();
   }
 });
+
+test("GET /api/health exposes non-secret allowTestBootstrap flag matching ALLOW_TEST_BOOTSTRAP env", async () => {
+  const db = new SqliteD1Database(":memory:");
+  db.applyMigrationFile(migrationPath);
+  try {
+    const workerCore = await loadWorkerCore(workerWasmBytes);
+    const handler = createWorkerHandler(async () => workerCore);
+
+    const makeEnv = (allow?: string): WorkerEnv => ({
+      DB: db,
+      TICKET_HMAC_KEY: HMAC_SECRET,
+      MIN_SYNC_VERSION: "1",
+      ...(allow !== undefined ? { ALLOW_TEST_BOOTSTRAP: allow } : {}),
+    });
+
+    const stagingResp = await handler(new Request("https://pwdmngr.local/api/health"), makeEnv("true"));
+    assert.equal(stagingResp.status, 200);
+    const stagingBody = (await stagingResp.json()) as { ok: boolean; allowTestBootstrap: boolean };
+    assert.equal(stagingBody.ok, true);
+    assert.equal(stagingBody.allowTestBootstrap, true);
+
+    const prodResp = await handler(new Request("https://pwdmngr.local/api/health"), makeEnv("false"));
+    assert.equal(prodResp.status, 200);
+    const prodBody = (await prodResp.json()) as { ok: boolean; allowTestBootstrap: boolean };
+    assert.equal(prodBody.ok, true);
+    assert.equal(prodBody.allowTestBootstrap, false);
+
+    const defaultResp = await handler(new Request("https://pwdmngr.local/api/health"), makeEnv(undefined));
+    assert.equal(defaultResp.status, 200);
+    const defaultBody = (await defaultResp.json()) as { ok: boolean; allowTestBootstrap: boolean };
+    assert.equal(defaultBody.ok, true);
+    assert.equal(defaultBody.allowTestBootstrap, false);
+  } finally {
+    db.close();
+  }
+});

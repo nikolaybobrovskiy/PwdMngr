@@ -363,40 +363,19 @@ async def run_e2e(
             # Clear any leftover localStorage state before running test
             await cdp.eval_js("try { localStorage.clear(); } catch {}")
 
-            # 4b. Verify [hidden] elements and non-workable buttons are actually display:none before connect
-            pre_unlock_hidden = await cdp.eval_js(
+            # Wait for /api/health capability probe to recognize staging allowTestBootstrap=true (locale-independent)
+            await wait_until(
+                cdp,
+                "Staging /api/health capability applied (Bootstrap button visible & synthetic pass filled)",
                 """(() => {
-                    const shell = document.querySelector('.vault-shell');
-                    const hiddenNodes = [...document.querySelectorAll('[hidden]')];
-                    const leaked = hiddenNodes
-                        .filter(el => getComputedStyle(el).display !== 'none')
-                        .map(el => el.className || el.tagName);
                     const connectCard = document.querySelectorAll('section.card')[1];
-                    const visibleConnectBtns = [...connectCard.querySelectorAll(':scope > .row > button')]
-                        .filter(b => getComputedStyle(b).display !== 'none')
-                        .map(b => b.textContent.trim());
-                    const detailsEl = connectCard.querySelector('details');
-                    detailsEl.open = true;
-                    const visibleAuthBtnsWhenEmpty = [...detailsEl.querySelectorAll('button')]
-                        .filter(b => getComputedStyle(b).display !== 'none')
-                        .map(b => b.textContent.trim());
-                    detailsEl.open = false;
-                    return {
-                        shellHidden: !!shell?.hidden,
-                        shellDisplay: shell ? getComputedStyle(shell).display : null,
-                        leaked,
-                        visibleConnectBtns,
-                        visibleAuthBtnsWhenEmpty,
-                    };
-                })()"""
+                    const bootBtn = connectCard?.querySelector(':scope > .row > button.primary');
+                    const pw = connectCard?.querySelector('input[type="password"]');
+                    return !!bootBtn && getComputedStyle(bootBtn).display !== 'none' && !!pw && pw.value.length > 0;
+                })()""",
             )
-            assert pre_unlock_hidden["shellHidden"] is True, pre_unlock_hidden
-            assert pre_unlock_hidden["shellDisplay"] == "none", pre_unlock_hidden
-            assert pre_unlock_hidden["leaked"] == [], pre_unlock_hidden
-            assert pre_unlock_hidden["visibleConnectBtns"] == ["Bootstrap Synthetic Account"], pre_unlock_hidden
-            assert pre_unlock_hidden["visibleAuthBtnsWhenEmpty"] == [], pre_unlock_hidden
 
-            # 5. Pre-unlock offline EN/RU i18n & Light/Dark theme switching + tab-lock release on failed sign-in
+            # 5. Pre-unlock offline EN/RU i18n & Light/Dark theme switching (ends in English for deterministic assertions)
             i18n_theme = await cdp.eval_js(
                 """(() => {
                     const selects = [...document.querySelectorAll('section.card select')];
@@ -435,6 +414,42 @@ async def run_e2e(
             assert i18n_theme["darkTheme"] == "dark", i18n_theme
             assert i18n_theme["lightTheme"] == "light", i18n_theme
             report["i18nAndTheme"] = i18n_theme
+
+            # 5a. Verify [hidden] elements and non-workable buttons are actually display:none before connect
+            pre_unlock_hidden = await cdp.eval_js(
+                """(() => {
+                    const shell = document.querySelector('.vault-shell');
+                    const hiddenNodes = [...document.querySelectorAll('[hidden]')];
+                    const leaked = hiddenNodes
+                        .filter(el => getComputedStyle(el).display !== 'none')
+                        .map(el => el.className || el.tagName);
+                    const connectCard = document.querySelectorAll('section.card')[1];
+                    const visibleConnectBtns = [...connectCard.querySelectorAll(':scope > .row > button')]
+                        .filter(b => getComputedStyle(b).display !== 'none')
+                        .map(b => b.textContent.trim());
+                    const detailsEl = connectCard.querySelector('details');
+                    const detailsCollapsedOnStaging = !detailsEl.open;
+                    detailsEl.open = true;
+                    const visibleAuthBtnsWhenEmpty = [...detailsEl.querySelectorAll('button')]
+                        .filter(b => getComputedStyle(b).display !== 'none')
+                        .map(b => b.textContent.trim());
+                    detailsEl.open = false;
+                    return {
+                        shellHidden: !!shell?.hidden,
+                        shellDisplay: shell ? getComputedStyle(shell).display : null,
+                        leaked,
+                        visibleConnectBtns,
+                        detailsCollapsedOnStaging,
+                        visibleAuthBtnsWhenEmpty,
+                    };
+                })()"""
+            )
+            assert pre_unlock_hidden["shellHidden"] is True, pre_unlock_hidden
+            assert pre_unlock_hidden["shellDisplay"] == "none", pre_unlock_hidden
+            assert pre_unlock_hidden["leaked"] == [], pre_unlock_hidden
+            assert pre_unlock_hidden["visibleConnectBtns"] == ["Bootstrap Synthetic Account"], pre_unlock_hidden
+            assert pre_unlock_hidden["detailsCollapsedOnStaging"] is True, pre_unlock_hidden
+            assert pre_unlock_hidden["visibleAuthBtnsWhenEmpty"] == [], pre_unlock_hidden
 
             # 5b. Verify failed online sign-in releases exclusive tab lock (no false tabLockBlocked on retry!)
             auth_retry_btns = await cdp.eval_js(

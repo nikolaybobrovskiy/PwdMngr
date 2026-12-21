@@ -75,6 +75,9 @@ let pendingDeviceAuthExportArgs:
   | null = null;
 let lockHandle: ExclusiveLockHandle | null = null;
 let authInFlight = false;
+let allowTestBootstrap = false;
+let passInputTouchedByUser = false;
+let onlineAuthTouchedByUser = false;
 let workerInitialized = false;
 let initializingProfile = false;
 let isOnline = typeof navigator !== "undefined" ? navigator.onLine : true;
@@ -193,7 +196,7 @@ const apiBaseUrl = (
 ).replace(/\/+$/, "");
 const passInput = el("input", {
   type: "password",
-  value: "SyntheticЁMaster#2026!",
+  value: "",
   placeholder: i18n.t("masterPassPlaceholder"),
 });
 const connectRow = el("div", { className: "row" });
@@ -226,8 +229,9 @@ connectRow.append(
 );
 connectCard.append(passInput, connectRow);
 
-// Multi-device Online Sign-In & Invite Registration panel (kept inside <details> so existing quick controls stay uncluttered)
+// Multi-device Online Sign-In & Invite Registration panel (open by default in production; collapsed on staging when test bootstrap is active)
 const onlineAuthDetails = document.createElement("details");
+onlineAuthDetails.open = true;
 const onlineAuthSummary = el("summary", {
   className: "muted",
   text: i18n.t("onlineAuthSummary"),
@@ -353,7 +357,7 @@ function populateLocalizedChrome(): void {
   document.documentElement.lang = i18n.getLocale();
   h1.textContent = i18n.t("appTitle");
   if (!workerInitialized) {
-    statusLine.textContent = i18n.t("notConnected");
+    statusLine.textContent = i18n.t(allowTestBootstrap ? "notConnectedStaging" : "notConnected");
   }
   passInput.placeholder = i18n.t("masterPassPlaceholder");
   onlineAuthSummary.textContent = i18n.t("onlineAuthSummary");
@@ -705,7 +709,7 @@ function syncControlVisibility(): void {
 
   passInput.hidden = !(showDisconnected || canUnlock || canOnlineReSignIn);
 
-  bootstrapBtn.hidden = !showDisconnected;
+  bootstrapBtn.hidden = !(showDisconnected && allowTestBootstrap);
   unlockBtn.hidden = !(canUnlock && hasPass);
   unlockDeviceAuthBtn.hidden = !(
     canUnlock &&
@@ -736,9 +740,21 @@ function syncControlVisibility(): void {
   activeBackupHandle?.setCanRestoreOnline(isOnline && currentMode === "Unlocked");
 }
 
-for (const inp of [passInput, authUserInput, authInviteInput] as const) {
-  inp.addEventListener("input", syncControlVisibility);
+passInput.addEventListener("input", () => {
+  passInputTouchedByUser = true;
+  syncControlVisibility();
+});
+for (const inp of [authUserInput, authInviteInput] as const) {
+  inp.addEventListener("input", () => {
+    onlineAuthTouchedByUser = true;
+    syncControlVisibility();
+  });
 }
+onlineAuthDetails.addEventListener("toggle", () => {
+  if (allowTestBootstrap) {
+    onlineAuthTouchedByUser = true;
+  }
+});
 
 syncControlVisibility();
 
@@ -1455,6 +1471,29 @@ deviceAuthProvider.probeEnvironment().then((probe) => {
 
 // Auto-initialize Worker for an already signed-in single-account browser profile (cold reload / offline open!)
 const existingLocalProfile = profileGuard.getActiveProfile();
+
+// Probe non-secret server capability (/api/health): fail-closed to production mode (bootstrap hidden, blank password)
+fetch(`${apiBaseUrl}/api/health`)
+  .then((r) => (r.ok ? (r.json() as Promise<{ allowTestBootstrap?: unknown }>) : null))
+  .then((data) => {
+    allowTestBootstrap = data?.allowTestBootstrap === true;
+    if (allowTestBootstrap) {
+      if (!existingLocalProfile && !workerInitialized && !passInputTouchedByUser && passInput.value === "") {
+        passInput.value = "SyntheticЁMaster#2026!";
+      }
+      if (!onlineAuthTouchedByUser && currentMode !== "RequiresOnlineSignIn") {
+        onlineAuthDetails.open = false;
+      }
+    }
+    if (!workerInitialized) {
+      statusLine.textContent = i18n.t(allowTestBootstrap ? "notConnectedStaging" : "notConnected");
+    }
+    syncControlVisibility();
+  })
+  .catch(() => {
+    // Offline or unreachable: stay fail-closed in production mode
+  });
+
 if (existingLocalProfile) {
   initializingProfile = true;
   syncControlVisibility();

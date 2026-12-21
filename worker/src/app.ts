@@ -223,7 +223,16 @@ async function routeRequest(
   const method = request.method;
 
   if (method === "GET" && pathname === "/api/health") {
-    return jsonResponse(env, 200, { ok: true, wasmSha256: core.wasmSha256 }, "OK");
+    return jsonResponse(
+      env,
+      200,
+      {
+        ok: true,
+        wasmSha256: core.wasmSha256,
+        allowTestBootstrap: env.ALLOW_TEST_BOOTSTRAP === "true",
+      },
+      "OK",
+    );
   }
 
   // Public Slice 1A invitation preview, registration & online sign-in endpoints

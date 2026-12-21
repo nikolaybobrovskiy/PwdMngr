@@ -66,8 +66,13 @@ async function main(): Promise<void> {
   assert.ok(swText.includes("ocrWorker-"), "sw.js precaches offline OCR worker");
 
   assert.equal(healthResp.status, 200, "GET /api/health must return 200");
-  const health = (await healthResp.json()) as { ok: boolean; wasmSha256: string };
+  const health = (await healthResp.json()) as {
+    ok: boolean;
+    wasmSha256: string;
+    allowTestBootstrap: boolean;
+  };
   assert.equal(health.ok, true);
+  assert.equal(health.allowTestBootstrap, true, "staging must expose allowTestBootstrap=true");
   assert.ok(typeof health.wasmSha256 === "string" && health.wasmSha256.length === 64);
 
   // 2. Two-device synthetic sync + interrupted restore (A17/A22) + confirmed restore (gen 1 -> gen 2)

@@ -20,7 +20,8 @@ export function detectDeviceLocale(navLang?: string): ResolvedLocale {
 
 const EN = {
   appTitle: "PwdMngr — Private Offline Vault",
-  notConnected: "Not connected. Synthetic test data only.",
+  notConnected: "Not connected. Sign in or register with an invite.",
+  notConnectedStaging: "Not connected. Synthetic test data only.",
   masterPassPlaceholder: "Master password",
   onlineAuthSummary: "Online Sign-In / Invite Register (Multi-Device)",
   usernamePlaceholder: "Username (e.g. demo-admin)",
@@ -201,7 +202,8 @@ export type MessageKey = keyof typeof EN;
 
 const RU: Record<MessageKey, string> = {
   appTitle: "PwdMngr — Личное офлайн-хранилище",
-  notConnected: "Нет подключения. Только синтетические тестовые данные.",
+  notConnected: "Нет подключения. Войдите или зарегистрируйтесь по приглашению.",
+  notConnectedStaging: "Нет подключения. Только синтетические тестовые данные.",
   masterPassPlaceholder: "Мастер-пароль",
   onlineAuthSummary: "Онлайн-вход / Регистрация по приглашению (несколько устройств)",
   usernamePlaceholder: "Имя пользователя (например, demo-admin)",
