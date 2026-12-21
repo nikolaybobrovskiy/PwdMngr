@@ -21,6 +21,16 @@ export function detectDeviceLocale(navLang?: string): ResolvedLocale {
 const EN = {
   appTitle: "PwdMngr — Private Offline Vault",
   notConnected: "Not connected. Synthetic test data only.",
+  apiUrlPlaceholder: "Worker API URL",
+  masterPassPlaceholder: "Master password",
+  onlineAuthSummary: "Online Sign-In / Invite Register (Multi-Device)",
+  usernamePlaceholder: "Username (e.g. demo-admin)",
+  inviteTokenPlaceholder: "Invite token (only for new registration)",
+  onlineSignInBtn: "Online sign in",
+  registerInviteBtn: "Register with invite",
+  timersPanelTitle: "Auto-Lock Timeouts (B12 / R7)",
+  idleTimeoutLabel: "Idle timeout",
+  backgroundTimeoutLabel: "Background timeout",
   privacyCurtain: "Vault hidden — return to resume",
   bootstrapBtn: "Bootstrap Synthetic Account",
   unlockBtn: "Unlock",
@@ -169,6 +179,23 @@ const EN = {
   err_os_check_cancelled: "OS authentication check was cancelled.",
   err_prf_unsupported: "This authenticator does not support offline WebAuthn PRF key derivation.",
   err_ocr_photo_rejected_locked: "Photo discarded because the vault locked before selection finished.",
+  err_account_not_found: "Account not found.",
+  err_invalid_credentials: "Invalid username or master password.",
+  err_account_disabled: "This account has been disabled by an administrator.",
+  err_invalid_username: "Please enter a valid username.",
+  err_username_too_short: "Username is too short.",
+  err_username_too_long: "Username is too long.",
+  err_username_invalid_chars: "Username contains unsupported characters.",
+  err_username_taken: "This username is already taken.",
+  err_invalid_token: "Invalid invite token.",
+  err_invite_not_found: "Invite token not found.",
+  err_invite_expired: "This invite token has expired.",
+  err_invite_cancelled: "This invite token was cancelled.",
+  err_invite_already_used: "This invite token has already been used.",
+  err_unwrap_vault_key_failed: "Master password did not unlock the account key.",
+  err_kdf_derive_failed: "Key derivation failed.",
+  err_invalid_register_body: "Please fill in username, invite token, and password.",
+  err_invalid_login_body: "Please fill in username and master password.",
 } as const;
 
 export type MessageKey = keyof typeof EN;
@@ -176,6 +203,16 @@ export type MessageKey = keyof typeof EN;
 const RU: Record<MessageKey, string> = {
   appTitle: "PwdMngr — Личное офлайн-хранилище",
   notConnected: "Нет подключения. Только синтетические тестовые данные.",
+  apiUrlPlaceholder: "URL сервера Worker API",
+  masterPassPlaceholder: "Мастер-пароль",
+  onlineAuthSummary: "Онлайн-вход / Регистрация по приглашению (несколько устройств)",
+  usernamePlaceholder: "Имя пользователя (например, demo-admin)",
+  inviteTokenPlaceholder: "Токен приглашения (только для регистрации)",
+  onlineSignInBtn: "Войти онлайн",
+  registerInviteBtn: "Зарегистрироваться по приглашению",
+  timersPanelTitle: "Таймеры автоблокировки (B12 / R7)",
+  idleTimeoutLabel: "Таймер бездействия",
+  backgroundTimeoutLabel: "Таймер в фоне",
   privacyCurtain: "Хранилище скрыто — вернитесь, чтобы продолжить",
   bootstrapBtn: "Создать тестовый аккаунт",
   unlockBtn: "Разблокировать",
@@ -320,6 +357,23 @@ const RU: Record<MessageKey, string> = {
   err_os_check_cancelled: "Проверка устройства ОС отменена.",
   err_prf_unsupported: "Этот аутентификатор не поддерживает офлайн-вывод ключа WebAuthn PRF.",
   err_ocr_photo_rejected_locked: "Фото отброшено, так как хранилище было заблокировано до завершения выбора.",
+  err_account_not_found: "Аккаунт не найден.",
+  err_invalid_credentials: "Неверное имя пользователя или мастер-пароль.",
+  err_account_disabled: "Этот аккаунт отключён администратором.",
+  err_invalid_username: "Введите корректное имя пользователя.",
+  err_username_too_short: "Имя пользователя слишком короткое.",
+  err_username_too_long: "Имя пользователя слишком длинное.",
+  err_username_invalid_chars: "Имя пользователя содержит недопустимые символы.",
+  err_username_taken: "Это имя пользователя уже занято.",
+  err_invalid_token: "Некорректный токен приглашения.",
+  err_invite_not_found: "Токен приглашения не найден.",
+  err_invite_expired: "Срок действия приглашения истёк.",
+  err_invite_cancelled: "Это приглашение было отменено.",
+  err_invite_already_used: "Это приглашение уже использовано.",
+  err_unwrap_vault_key_failed: "Мастер-пароль не подошёл к ключу хранилища.",
+  err_kdf_derive_failed: "Ошибка вычисления ключа.",
+  err_invalid_register_body: "Заполните имя пользователя, токен приглашения и пароль.",
+  err_invalid_login_body: "Заполните имя пользователя и мастер-пароль.",
 };
 
 const DICTIONARIES: Record<ResolvedLocale, Record<MessageKey, string>> = { en: EN, ru: RU };
@@ -384,8 +438,10 @@ export class I18nController {
   }
 
   translateError(code: string): string {
-    const key = `err_${code}` as MessageKey;
-    if (key in EN) return this.t(key);
+    const exactKey = `err_${code}` as MessageKey;
+    if (exactKey in EN) return this.t(exactKey);
+    const lowerKey = `err_${code.toLowerCase()}` as MessageKey;
+    if (lowerKey in EN) return this.t(lowerKey);
     return code;
   }
 

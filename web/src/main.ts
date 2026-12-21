@@ -74,11 +74,28 @@ let pendingDeviceAuthExportArgs:
   | { readonly mode: "plaintext"; readonly plaintextWarningAccepted: boolean }
   | null = null;
 let lockHandle: ExclusiveLockHandle | null = null;
+let authInFlight = false;
 let workerInitialized = false;
 let initializingProfile = false;
 let isOnline = typeof navigator !== "undefined" ? navigator.onLine : true;
 let isUnlocked = false;
 let currentMode = "SignedOut";
+
+function releaseTabLock(): void {
+  lockHandle?.release();
+  lockHandle = null;
+}
+
+async function acquireTabLockForAction(): Promise<boolean> {
+  if (lockHandle?.acquired) return true;
+  const handle = await tryAcquireExclusiveUnlockLock();
+  if (!handle.acquired) {
+    bannerEl.textContent = i18n.t("tabLockBlocked");
+    return false;
+  }
+  lockHandle = handle;
+  return true;
+}
 let latestBanks: readonly vault_domain_IndexedBank[] = [];
 let latestDraftStatuses: readonly vault_domain_DraftStatusItem[] = [];
 let latestBackupMeta: BackupReminderMeta = { ...DEFAULT_BACKUP_META };
@@ -131,10 +148,10 @@ const signOutDiscardBtn = el("button", { className: "danger", text: i18n.t("sign
 signOutCancelBtn.addEventListener("click", () => signOutDialog.close());
 signOutDiscardBtn.addEventListener("click", () => {
   signOutDialog.close();
+  authInFlight = false;
   send({ type: "sign_out", confirmDiscard: true });
   profileGuard.clearProfile();
-  lockHandle?.release();
-  lockHandle = null;
+  releaseTabLock();
 });
 signOutActions.append(signOutCancelBtn, signOutDiscardBtn);
 signOutDialog.append(signOutTitle, signOutBody, signOutActions);
@@ -171,11 +188,11 @@ const defaultApiUrl =
   typeof window !== "undefined" && window.location.origin.startsWith("http") && window.location.port !== "5173"
     ? window.location.origin
     : "http://127.0.0.1:8787";
-const apiInput = el("input", { value: defaultApiUrl, placeholder: "Worker API URL" });
+const apiInput = el("input", { value: defaultApiUrl, placeholder: i18n.t("apiUrlPlaceholder") });
 const passInput = el("input", {
   type: "password",
   value: "SyntheticЁMaster#2026!",
-  placeholder: "Synthetic test master passphrase",
+  placeholder: i18n.t("masterPassPlaceholder"),
 });
 const connectRow = el("div", { className: "row" });
 const bootstrapBtn = el("button", { className: "primary", text: i18n.t("bootstrapBtn") });
@@ -211,34 +228,37 @@ connectCard.append(apiInput, passInput, connectRow);
 const onlineAuthDetails = document.createElement("details");
 const onlineAuthSummary = el("summary", {
   className: "muted",
-  text: "Online Sign-In / Invite Register (Multi-Device)",
+  text: i18n.t("onlineAuthSummary"),
 });
 const onlineAuthForm = el("div", { className: "row" });
-const authUserInput = el("input", { placeholder: "Username (e.g. demo-admin)" });
-const authInviteInput = el("input", { placeholder: "Invite token (only for new registration)" });
-const onlineSignInBtn = el("button", { text: "Online sign in" });
-const registerInviteBtn = el("button", { text: "Register with invite" });
+const authUserInput = el("input", { placeholder: i18n.t("usernamePlaceholder") });
+const authInviteInput = el("input", { placeholder: i18n.t("inviteTokenPlaceholder") });
+const onlineSignInBtn = el("button", { text: i18n.t("onlineSignInBtn") });
+const registerInviteBtn = el("button", { text: i18n.t("registerInviteBtn") });
 onlineAuthForm.append(authUserInput, authInviteInput, onlineSignInBtn, registerInviteBtn);
 onlineAuthDetails.append(onlineAuthSummary, onlineAuthForm);
 connectCard.append(onlineAuthDetails);
 
 onlineSignInBtn.addEventListener("click", async () => {
+  if (authInFlight) return;
   bannerEl.textContent = "";
+  const apiBaseUrl = apiInput.value.trim().replace(/\/+$/, "");
+  const username = authUserInput.value.trim();
+  if (!apiBaseUrl || !username || !passInput.value) {
+    bannerEl.textContent = i18n.t("err_invalid_login_body");
+    return;
+  }
   const existing = profileGuard.getActiveProfile();
-  if (existing && existing.username !== authUserInput.value.trim().toLowerCase()) {
+  if (existing && existing.username !== username.toLowerCase()) {
     bannerEl.textContent = i18n.t("singleAccountBlocked");
     return;
   }
-  const handle = await tryAcquireExclusiveUnlockLock();
-  if (!handle.acquired) {
-    bannerEl.textContent = i18n.t("tabLockBlocked");
-    return;
-  }
-  lockHandle = handle;
+  if (!(await acquireTabLockForAction())) return;
+  authInFlight = true;
   send({
     type: "online_sign_in",
-    apiBaseUrl: apiInput.value.trim().replace(/\/+$/, ""),
-    username: authUserInput.value.trim(),
+    apiBaseUrl,
+    username,
     password: passInput.value,
     deviceLabel: navigator.userAgent.slice(0, 48),
     clientWasmUrl,
@@ -247,22 +267,26 @@ onlineSignInBtn.addEventListener("click", async () => {
 });
 
 registerInviteBtn.addEventListener("click", async () => {
+  if (authInFlight) return;
   bannerEl.textContent = "";
+  const apiBaseUrl = apiInput.value.trim().replace(/\/+$/, "");
+  const inviteToken = authInviteInput.value.trim();
+  const username = authUserInput.value.trim();
+  if (!apiBaseUrl || !inviteToken || !username || !passInput.value) {
+    bannerEl.textContent = i18n.t("err_invalid_register_body");
+    return;
+  }
   if (profileGuard.getActiveProfile()) {
     bannerEl.textContent = i18n.t("singleAccountBlocked");
     return;
   }
-  const handle = await tryAcquireExclusiveUnlockLock();
-  if (!handle.acquired) {
-    bannerEl.textContent = i18n.t("tabLockBlocked");
-    return;
-  }
-  lockHandle = handle;
+  if (!(await acquireTabLockForAction())) return;
+  authInFlight = true;
   send({
     type: "register_with_invite",
-    apiBaseUrl: apiInput.value.trim().replace(/\/+$/, ""),
-    inviteToken: authInviteInput.value.trim(),
-    username: authUserInput.value.trim(),
+    apiBaseUrl,
+    inviteToken,
+    username,
     password: passInput.value,
     deviceLabel: navigator.userAgent.slice(0, 48),
     clientWasmUrl,
@@ -328,6 +352,16 @@ rootEl.append(header, connectCard, vaultShell);
 function populateLocalizedChrome(): void {
   document.documentElement.lang = i18n.getLocale();
   h1.textContent = i18n.t("appTitle");
+  if (!workerInitialized) {
+    statusLine.textContent = i18n.t("notConnected");
+  }
+  apiInput.placeholder = i18n.t("apiUrlPlaceholder");
+  passInput.placeholder = i18n.t("masterPassPlaceholder");
+  onlineAuthSummary.textContent = i18n.t("onlineAuthSummary");
+  authUserInput.placeholder = i18n.t("usernamePlaceholder");
+  authInviteInput.placeholder = i18n.t("inviteTokenPlaceholder");
+  onlineSignInBtn.textContent = i18n.t("onlineSignInBtn");
+  registerInviteBtn.textContent = i18n.t("registerInviteBtn");
   privacyCurtain.textContent = i18n.t("privacyCurtain");
   bootstrapBtn.textContent = i18n.t("bootstrapBtn");
   unlockBtn.textContent = i18n.t("unlockBtn");
@@ -411,6 +445,8 @@ populateLocalizedChrome();
 langSelect.addEventListener("change", () => {
   i18n.setPreference(langSelect.value as LocalePreference);
   populateLocalizedChrome();
+  if (showingSettings && isUnlocked) renderTimerSettingsPanel();
+  if (showingDeviceAuthPanel && isUnlocked) renderDeviceAuthPanel();
   if (isUnlocked) sendSearch();
 });
 
@@ -541,37 +577,32 @@ bootstrapBtn.addEventListener("click", async () => {
 });
 
 unlockBtn.addEventListener("click", async () => {
+  if (authInFlight) return;
   bannerEl.textContent = "";
-  const handle = await tryAcquireExclusiveUnlockLock();
-  if (!handle.acquired) {
-    bannerEl.textContent = i18n.t("tabLockBlocked");
-    return;
-  }
-  lockHandle = handle;
+  if (!passInput.value) return;
+  if (!(await acquireTabLockForAction())) return;
+  authInFlight = true;
   send({ type: "unlock", password: passInput.value, memoryKib: 32768 });
 });
 
 unlockDeviceAuthBtn.addEventListener("click", async () => {
+  if (authInFlight) return;
   bannerEl.textContent = "";
   if (!deviceAuthProbe.verified) {
     bannerEl.textContent = i18n.t("err_device_auth_unverified_environment");
     return;
   }
-  const handle = await tryAcquireExclusiveUnlockLock();
-  if (!handle.acquired) {
-    bannerEl.textContent = i18n.t("tabLockBlocked");
-    return;
-  }
-  lockHandle = handle;
+  if (!(await acquireTabLockForAction())) return;
+  authInFlight = true;
   send({ type: "device_auth_unlock_begin", environmentVerified: deviceAuthProbe.verified });
 });
 
 lockBtn.addEventListener("click", () => {
+  authInFlight = false;
   maskVisibleSecretsOnly();
   clearWorkspace();
   send({ type: "lock" });
-  lockHandle?.release();
-  lockHandle = null;
+  releaseTabLock();
 });
 
 offlineToggle.addEventListener("click", () => {
@@ -670,11 +701,16 @@ function syncControlVisibility(): void {
   const canEdit = isUnlocked && currentMode === "Unlocked";
   const showDisconnected = !hasAccount && !isWiping && !initializingProfile;
 
+  const hasApi = apiInput.value.trim().length > 0;
+  const hasPass = passInput.value.length > 0;
+  const hasUser = authUserInput.value.trim().length > 0;
+  const hasInvite = authInviteInput.value.trim().length > 0;
+
   apiInput.hidden = !showDisconnected;
   passInput.hidden = !(showDisconnected || canUnlock || canOnlineReSignIn);
 
-  bootstrapBtn.hidden = !showDisconnected;
-  unlockBtn.hidden = !canUnlock;
+  bootstrapBtn.hidden = !(showDisconnected && hasApi);
+  unlockBtn.hidden = !(canUnlock && hasPass);
   unlockDeviceAuthBtn.hidden = !(
     canUnlock &&
     deviceAuthEnrolled &&
@@ -690,9 +726,11 @@ function syncControlVisibility(): void {
   diagBtn.hidden = !isUnlocked;
   signOutBtn.hidden = !hasAccount;
 
-  onlineAuthDetails.hidden = !(showDisconnected || canOnlineReSignIn);
+  const showOnlineAuth = showDisconnected || canOnlineReSignIn;
+  onlineAuthDetails.hidden = !showOnlineAuth;
   authInviteInput.hidden = !showDisconnected;
-  registerInviteBtn.hidden = !showDisconnected;
+  onlineSignInBtn.hidden = !(showOnlineAuth && hasApi && hasUser && hasPass);
+  registerInviteBtn.hidden = !(showDisconnected && hasApi && hasUser && hasInvite && hasPass);
   if (canOnlineReSignIn) {
     onlineAuthDetails.open = true;
   }
@@ -700,6 +738,10 @@ function syncControlVisibility(): void {
   newTypeSelect.hidden = !canEdit;
   newEntryBtn.hidden = !canEdit;
   activeBackupHandle?.setCanRestoreOnline(isOnline && currentMode === "Unlocked");
+}
+
+for (const inp of [apiInput, passInput, authUserInput, authInviteInput] as const) {
+  inp.addEventListener("input", syncControlVisibility);
 }
 
 syncControlVisibility();
@@ -774,7 +816,7 @@ function renderBankPanel(): void {
 
 function renderTimerSettingsPanel(): void {
   const card = el("section", { className: "card" });
-  card.append(el("h2", { text: "Auto-Lock Timeouts (B12 / R7)" }));
+  card.append(el("h2", { text: i18n.t("timersPanelTitle") }));
 
   const idleSelect = document.createElement("select");
   for (const [label, ms] of [
@@ -821,9 +863,9 @@ function renderTimerSettingsPanel(): void {
   row.append(saveBtn, closeBtn);
 
   card.append(
-    el("label", { text: "Idle timeout" }),
+    el("label", { text: i18n.t("idleTimeoutLabel") }),
     idleSelect,
-    el("label", { text: "Background timeout" }),
+    el("label", { text: i18n.t("backgroundTimeoutLabel") }),
     bgSelect,
     row,
   );
@@ -987,6 +1029,10 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   const msg = event.data;
   if (msg.type === "error") {
     initializingProfile = false;
+    authInFlight = false;
+    if (!isUnlocked) {
+      releaseTabLock();
+    }
     syncControlVisibility();
     bannerEl.textContent = i18n.translateError(msg.code);
     return;
@@ -1018,10 +1064,10 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   if (msg.type === "visibility_result") {
     isUnlocked = msg.unlocked;
     if (!msg.unlocked) {
+      authInFlight = false;
       privacyCurtain.hidden = true;
       clearWorkspace();
-      lockHandle?.release();
-      lockHandle = null;
+      releaseTabLock();
     } else {
       privacyCurtain.hidden = msg.privacyHidden;
     }
@@ -1116,8 +1162,8 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
 
   if (msg.type === "device_auth_unlock_challenge") {
     if (!msg.ok || !msg.credentialIdB64 || !msg.prfSaltB64) {
-      lockHandle?.release();
-      lockHandle = null;
+      authInFlight = false;
+      releaseTabLock();
       bannerEl.textContent = i18n.translateError(msg.code ?? "device_auth_not_enrolled");
       return;
     }
@@ -1133,8 +1179,8 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       .then((res) => {
         if (activeDeviceAuthAbort === ac) activeDeviceAuthAbort = null;
         if (!res.ok) {
-          lockHandle?.release();
-          lockHandle = null;
+          authInFlight = false;
+          releaseTabLock();
           bannerEl.textContent = i18n.translateError(res.code);
           return;
         }
@@ -1207,10 +1253,10 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
 
   if (msg.type === "sign_out_check") {
     if (!msg.check.requiresConfirmation) {
+      authInFlight = false;
       send({ type: "sign_out", confirmDiscard: true });
       profileGuard.clearProfile();
-      lockHandle?.release();
-      lockHandle = null;
+      releaseTabLock();
     } else {
       signOutBody.textContent = i18n.t("signOutCounts", {
         outbox: msg.check.outboxCount,
@@ -1298,6 +1344,9 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   if (msg.type === "state") {
     initializingProfile = false;
     isUnlocked = msg.unlocked;
+    if (msg.unlocked) {
+      authInFlight = false;
+    }
     currentMode = msg.state.mode;
     workerInitialized = msg.state.mode !== "SignedOut";
     currentSessionEpoch = msg.state.sessionEpoch;
@@ -1313,11 +1362,14 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     if (!msg.unlocked) {
       privacyCurtain.hidden = true;
       clearWorkspace();
+      if (!authInFlight) {
+        releaseTabLock();
+      }
     }
     if (msg.state.mode === "SignedOut") {
+      authInFlight = false;
       profileGuard.clearProfile();
-      lockHandle?.release();
-      lockHandle = null;
+      releaseTabLock();
     }
 
     // A17 RestoreReadOnly non-blocking notice

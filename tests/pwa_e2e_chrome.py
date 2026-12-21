@@ -375,11 +375,18 @@ async def run_e2e(
                     const visibleConnectBtns = [...connectCard.querySelectorAll(':scope > .row > button')]
                         .filter(b => getComputedStyle(b).display !== 'none')
                         .map(b => b.textContent.trim());
+                    const detailsEl = connectCard.querySelector('details');
+                    detailsEl.open = true;
+                    const visibleAuthBtnsWhenEmpty = [...detailsEl.querySelectorAll('button')]
+                        .filter(b => getComputedStyle(b).display !== 'none')
+                        .map(b => b.textContent.trim());
+                    detailsEl.open = false;
                     return {
                         shellHidden: !!shell?.hidden,
                         shellDisplay: shell ? getComputedStyle(shell).display : null,
                         leaked,
                         visibleConnectBtns,
+                        visibleAuthBtnsWhenEmpty,
                     };
                 })()"""
             )
@@ -387,8 +394,9 @@ async def run_e2e(
             assert pre_unlock_hidden["shellDisplay"] == "none", pre_unlock_hidden
             assert pre_unlock_hidden["leaked"] == [], pre_unlock_hidden
             assert pre_unlock_hidden["visibleConnectBtns"] == ["Bootstrap Synthetic Account"], pre_unlock_hidden
+            assert pre_unlock_hidden["visibleAuthBtnsWhenEmpty"] == [], pre_unlock_hidden
 
-            # 5. Pre-unlock offline EN/RU i18n & Light/Dark theme switching
+            # 5. Pre-unlock offline EN/RU i18n & Light/Dark theme switching + tab-lock release on failed sign-in
             i18n_theme = await cdp.eval_js(
                 """(() => {
                     const selects = [...document.querySelectorAll('section.card select')];
@@ -398,6 +406,8 @@ async def run_e2e(
                     langSel.dispatchEvent(new Event('change'));
                     const ruLang = document.documentElement.lang;
                     const ruTitle = document.querySelector('h1').textContent;
+                    const ruSummary = document.querySelector('section.card details summary').textContent;
+                    const ruStatus = document.querySelector('p.muted').textContent;
 
                     themeSel.value = 'dark';
                     themeSel.dispatchEvent(new Event('change'));
@@ -410,6 +420,8 @@ async def run_e2e(
                     return {
                         ruLang,
                         ruTitle,
+                        ruSummary,
+                        ruStatus,
                         darkTheme,
                         enLang: document.documentElement.lang,
                         lightTheme: document.documentElement.dataset.theme,
@@ -417,10 +429,57 @@ async def run_e2e(
                 })()"""
             )
             assert i18n_theme["ruLang"] == "ru", i18n_theme
+            assert "Онлайн-вход" in i18n_theme["ruSummary"], i18n_theme
+            assert "Нет подключения" in i18n_theme["ruStatus"], i18n_theme
             assert i18n_theme["enLang"] == "en", i18n_theme
             assert i18n_theme["darkTheme"] == "dark", i18n_theme
             assert i18n_theme["lightTheme"] == "light", i18n_theme
             report["i18nAndTheme"] = i18n_theme
+
+            # 5b. Verify failed online sign-in releases exclusive tab lock (no false tabLockBlocked on retry!)
+            auth_retry_btns = await cdp.eval_js(
+                """(() => {
+                    const detailsEl = document.querySelector('section.card details');
+                    detailsEl.open = true;
+                    const [userInp, invInp] = detailsEl.querySelectorAll('input');
+                    userInp.value = 'nonexistent-e2e-user';
+                    userInp.dispatchEvent(new Event('input'));
+                    const visibleAfterUser = [...detailsEl.querySelectorAll('button')]
+                        .filter(b => getComputedStyle(b).display !== 'none')
+                        .map(b => b.textContent.trim());
+                    detailsEl.querySelectorAll('button')[0].click();
+                    return { visibleAfterUser, inviteEmpty: invInp.value === '' };
+                })()"""
+            )
+            assert auth_retry_btns == {"visibleAfterUser": ["Online sign in"], "inviteEmpty": True}, auth_retry_btns
+            first_err = await wait_until(
+                cdp,
+                "First failed sign-in returns Account not found.",
+                "(() => { const t = document.querySelector('.banner-warn')?.textContent?.trim() || ''; return t ? t : ''; })()",
+            )
+            assert first_err == "Account not found.", first_err
+            await cdp.eval_js(
+                """(() => {
+                    document.querySelector('.banner-warn').textContent = '';
+                    document.querySelector('section.card details button').click();
+                })()"""
+            )
+            second_err = await wait_until(
+                cdp,
+                "Second failed sign-in also returns Account not found. (tab lock cleanly released!)",
+                "(() => { const t = document.querySelector('.banner-warn')?.textContent?.trim() || ''; return t ? t : ''; })()",
+            )
+            assert second_err == "Account not found.", second_err
+            await cdp.eval_js(
+                """(() => {
+                    const detailsEl = document.querySelector('section.card details');
+                    const userInp = detailsEl.querySelector('input');
+                    userInp.value = '';
+                    userInp.dispatchEvent(new Event('input'));
+                    detailsEl.open = false;
+                    document.querySelector('.banner-warn').textContent = '';
+                })()"""
+            )
 
             # 6. Service Worker registration & full offline precache verification (WASM + workers + icons)
             sw_info = await wait_until(
