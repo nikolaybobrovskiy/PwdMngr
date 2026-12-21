@@ -1,0 +1,1047 @@
+profile data;
+
+import protocol;
+import crypto_format;
+
+/// Synchronous emit/receive client vault state machine (A1, A3, A5, A7, A10, A12, A17, A20-A24, A42-A43, §5).
+/// Runs inside a browser Web Worker; zero native AK0 async.
+
+@json(string_enum)
+export enum ClientMode {
+    SignedOut,
+    Locked,
+    Unlocked,
+    RestoreReadOnly,
+    PasswordChangeUnknown,
+    RequiresOnlineSignIn,
+    DisabledLocked,
+    Wiping,
+}
+
+@json(camel_case, omit_null)
+export struct ClientState {
+    account_id: Uuid,
+    device_auth_id: Uuid,
+    mode: ClientMode,
+    session_epoch: i64,
+    generation: i64,
+    last_seq: i64,
+    latest_saved_server_seq: i64,
+    password_version: i64,
+    client_sync_version: i64,
+    sync_paused_update: bool,
+    active_sync_op_id: Option<i64>,
+    pending_op: Option<protocol.OpTicket>,
+    server_covered_seq: i64,
+    restore_baseline_seq: i64,
+    local_export: Option<protocol.BackupWatermark>,
+    outbox_count: i64,
+    outbox_max_seq: i64,
+    next_op_seq: i64,
+}
+
+@json(tagged_enum, camel_case, omit_null)
+export enum ClientEvent {
+    UnlockSucceeded,
+    LockRequested,
+    SaveEntryRequested(
+        entry_id: Uuid,
+        op_kind: protocol.OpKind,
+        plaintext_json: string,
+        vault_key: Bytes,
+        now_utc: Instant,
+    ),
+    DeleteEntryRequested(entry_id: Uuid, now_utc: Instant),
+    IdbCommitFinished(op_id: i64, epoch: i64, ok: bool, outbox_count: i64, outbox_max_seq: i64),
+    SyncTriggered(online: bool),
+    StatusCheckResult(op_id: i64, epoch: i64, snapshot: Option<protocol.StatusSnapshot>, network_error: bool),
+    PushBatchResult(
+        op_id: i64,
+        epoch: i64,
+        results: List<protocol.PushOpResult>,
+        generation_mismatch: Option<i64>,
+        network_error: bool,
+    ),
+    PullPageResult(
+        op_id: i64,
+        epoch: i64,
+        rows: List<protocol.PullEntryRow>,
+        next_seq: i64,
+        has_more: bool,
+        generation_mismatch: Option<i64>,
+        network_error: bool,
+    ),
+    RestoreSubmitted(ticket: protocol.OpTicket),
+    RestoreActivateReply(
+        op_id: i64,
+        epoch: i64,
+        outcome: protocol.OpOutcomeKind,
+        new_generation: Option<i64>,
+    ),
+    PasswordChangeSubmitted(ticket: protocol.OpTicket),
+    PasswordChangeReply(
+        op_id: i64,
+        epoch: i64,
+        outcome: protocol.OpOutcomeKind,
+        new_password_version: Option<i64>,
+    ),
+    ResolvePendingOpReply(
+        op_id: i64,
+        epoch: i64,
+        outcome: protocol.OpOutcomeKind,
+        new_generation: Option<i64>,
+        new_password_version: Option<i64>,
+    ),
+    BackupExportConfirmed(watermark: protocol.BackupWatermark, now_utc: Instant),
+    OnlineReauthSucceeded(new_device_auth_id: Uuid, new_password_version: i64, active_generation: i64),
+    SignOutRequested(draft_count: i64, confirm_discard: bool),
+}
+
+@json(tagged_enum, camel_case, omit_null)
+export enum HostEffect {
+    CommitLocalSave(op_id: i64, epoch: i64, sync_op: protocol.SyncPushOp),
+    ClearVaultMemory,
+    CancelOp(op_id: i64),
+    FetchStatus(op_id: i64, epoch: i64),
+    PushOutbox(op_id: i64, epoch: i64, generation: i64, max_batch: i64),
+    CommitPushResults(op_id: i64, epoch: i64, acked_op_ids: List<Uuid>, max_applied_seq: i64),
+    PullChanges(op_id: i64, epoch: i64, generation: i64, after_seq: i64, limit: i64),
+    CommitPullPage(op_id: i64, epoch: i64, rows: List<protocol.PullEntryRow>, next_seq: i64),
+    WipePriorGeneration(op_id: i64, epoch: i64, new_generation: i64),
+    WipeAccountLocal(op_id: i64, epoch: i64, reason: string),
+    PersistPendingOp(op_id: i64, epoch: i64, ticket: Option<protocol.OpTicket>, mode: ClientMode),
+    ResolvePendingOp(op_id: i64, epoch: i64, ticket: protocol.OpTicket),
+    ResetDeviceAuthEnrollment,
+    SyncBackupCoverage(op_id: i64, epoch: i64, generation: i64, covered_server_seq: i64, confirmed_at: Instant),
+    NotifyUser(code: string),
+}
+
+@json(camel_case)
+export struct StepOutput {
+    next_state: ClientState,
+    effects: List<HostEffect>,
+}
+
+fn can_mutate_entries(mode: ClientMode) -> bool {
+    match mode {
+        ClientMode::Unlocked => true,
+        _ => false,
+    }
+}
+
+fn can_sync_entries(mode: ClientMode) -> bool {
+    match mode {
+        ClientMode::Unlocked => true,
+        _ => false,
+    }
+}
+
+fn cancel_active_sync(st: ClientState) -> List<HostEffect> {
+    match st.active_sync_op_id {
+        Option::Some(op_id) => [HostEffect::CancelOp(op_id)],
+        Option::None => [],
+    }
+}
+
+fn apply_generation_switch(st: ClientState, new_gen: i64, pull_after_wipe: bool) -> StepOutput {
+    let op_wipe = st.next_op_seq;
+    let op_pull = st.next_op_seq + 1;
+    let base_effs = list_concat(
+        cancel_active_sync(st),
+        [HostEffect::WipePriorGeneration(op_wipe, st.session_epoch, new_gen)],
+    );
+    let next_st = st with {
+        mode: match st.mode {
+            ClientMode::RestoreReadOnly => ClientMode::Unlocked,
+            _ => st.mode,
+        },
+        generation: new_gen,
+        last_seq: 0,
+        latest_saved_server_seq: 0,
+        restore_baseline_seq: 0,
+        server_covered_seq: 0,
+        local_export: Option::None,
+        outbox_count: 0,
+        outbox_max_seq: 0,
+        pending_op: Option::None,
+        active_sync_op_id: if pull_after_wipe { Option::Some(op_pull) } else { Option::None },
+        next_op_seq: if pull_after_wipe { st.next_op_seq + 2 } else { st.next_op_seq + 1 },
+    };
+    let effs = if pull_after_wipe {
+        list_push(base_effs, HostEffect::PullChanges(op_pull, next_st.session_epoch, new_gen, 0, 100))
+    } else {
+        base_effs
+    };
+    StepOutput { next_state: next_st, effects: effs }
+}
+
+fn handle_status_snapshot(st: ClientState, snap: protocol.StatusSnapshot) -> StepOutput {
+    let action = protocol.classify_status_notice(
+        st.generation,
+        st.password_version,
+        st.client_sync_version,
+        snap,
+    );
+    let covered = if snap.active_generation == st.generation && snap.covered_server_seq > st.server_covered_seq {
+        snap.covered_server_seq
+    } else {
+        st.server_covered_seq
+    };
+    let base_st = st with {
+        active_sync_op_id: Option::None,
+        server_covered_seq: covered,
+    };
+    match action {
+        protocol.NoticeAction::WipeAccount => {
+            let op_id = base_st.next_op_seq;
+            let new_epoch = base_st.session_epoch + 1;
+            let reason = match snap.status {
+                protocol.AccountStatus::AccountDeleted => "account_deleted",
+                _ => "device_revoked",
+            };
+            let effs = list_concat(
+                cancel_active_sync(st),
+                [
+                    HostEffect::ClearVaultMemory,
+                    HostEffect::ResetDeviceAuthEnrollment,
+                    HostEffect::WipeAccountLocal(op_id, new_epoch, reason),
+                    HostEffect::NotifyUser(reason),
+                ],
+            );
+            StepOutput {
+                next_state: base_st with {
+                    mode: ClientMode::Wiping,
+                    session_epoch: new_epoch,
+                    pending_op: Option::None,
+                    next_op_seq: op_id + 1,
+                },
+                effects: effs,
+            }
+        },
+        protocol.NoticeAction::LockDisabled => {
+            let new_epoch = base_st.session_epoch + 1;
+            let p_op = base_st.next_op_seq;
+            let effs = list_concat(
+                cancel_active_sync(st),
+                [
+                    HostEffect::ClearVaultMemory,
+                    HostEffect::PersistPendingOp(p_op, new_epoch, base_st.pending_op, ClientMode::DisabledLocked),
+                    HostEffect::NotifyUser("account_disabled"),
+                ],
+            );
+            StepOutput {
+                next_state: base_st with {
+                    mode: ClientMode::DisabledLocked,
+                    session_epoch: new_epoch,
+                    next_op_seq: p_op + 1,
+                },
+                effects: effs,
+            }
+        },
+        protocol.NoticeAction::LockRequireOnlineSignIn => {
+            // A43: If THIS device has a pending PasswordChange ticket, resolve that exact op_id FIRST
+            // so we distinguish "our own change committed (Locked + fetch new wrapped key)" from
+            // "superseded by another device (RequiresOnlineSignIn)"!
+            let resolve_own_pw = match base_st.pending_op {
+                Option::Some(ticket) => match ticket.op_kind {
+                    protocol.PendingOpKind::PasswordChange => Option::Some(ticket),
+                    _ => Option::None,
+                },
+                Option::None => Option::None,
+            };
+            match resolve_own_pw {
+                Option::Some(ticket) => {
+                    let op_id = base_st.next_op_seq;
+                    StepOutput {
+                        next_state: base_st with {
+                            active_sync_op_id: Option::Some(op_id),
+                            next_op_seq: op_id + 1,
+                        },
+                        effects: [HostEffect::ResolvePendingOp(op_id, base_st.session_epoch, ticket)],
+                    }
+                },
+                Option::None => {
+                    let new_epoch = base_st.session_epoch + 1;
+                    let p_op = base_st.next_op_seq;
+                    let effs = list_concat(
+                        cancel_active_sync(st),
+                        [
+                            HostEffect::ClearVaultMemory,
+                            HostEffect::ResetDeviceAuthEnrollment,
+                            HostEffect::PersistPendingOp(p_op, new_epoch, Option::None, ClientMode::RequiresOnlineSignIn),
+                            HostEffect::NotifyUser("password_changed_sign_in_required"),
+                        ],
+                    );
+                    StepOutput {
+                        next_state: base_st with {
+                            mode: ClientMode::RequiresOnlineSignIn,
+                            session_epoch: new_epoch,
+                            pending_op: Option::None,
+                            next_op_seq: p_op + 1,
+                        },
+                        effects: effs,
+                    }
+                },
+            }
+        },
+        protocol.NoticeAction::WipePriorGeneration => {
+            // A17: If THIS device has a pending Restore ticket, resolve it first to report exact outcome & clear pendingOp!
+            let resolve_own_restore = match base_st.pending_op {
+                Option::Some(ticket) => match ticket.op_kind {
+                    protocol.PendingOpKind::Restore => Option::Some(ticket),
+                    _ => Option::None,
+                },
+                Option::None => Option::None,
+            };
+            match resolve_own_restore {
+                Option::Some(ticket) => {
+                    let op_id = base_st.next_op_seq;
+                    StepOutput {
+                        next_state: base_st with {
+                            active_sync_op_id: Option::Some(op_id),
+                            next_op_seq: op_id + 1,
+                        },
+                        effects: [HostEffect::ResolvePendingOp(op_id, base_st.session_epoch, ticket)],
+                    }
+                },
+                Option::None => {
+                    let unlocked = can_sync_entries(base_st.mode) || match base_st.mode {
+                        ClientMode::RestoreReadOnly => true,
+                        _ => false,
+                    };
+                    apply_generation_switch(base_st, snap.active_generation, unlocked)
+                },
+            }
+        },
+        protocol.NoticeAction::PauseSyncNeedsUpdate => StepOutput {
+            next_state: base_st with { sync_paused_update: true },
+            effects: [HostEffect::NotifyUser("update_required_to_sync")],
+        },
+        protocol.NoticeAction::Preserve => {
+            let clear_st = base_st with { sync_paused_update: false };
+            // If pending restore/password-change exists, resolve it first before ordinary sync (A10/A17/A43).
+            match clear_st.pending_op {
+                Option::Some(ticket) => {
+                    let op_id = clear_st.next_op_seq;
+                    StepOutput {
+                        next_state: clear_st with {
+                            active_sync_op_id: Option::Some(op_id),
+                            next_op_seq: op_id + 1,
+                        },
+                        effects: [HostEffect::ResolvePendingOp(op_id, clear_st.session_epoch, ticket)],
+                    }
+                },
+                Option::None => {
+                    if !can_sync_entries(clear_st.mode) {
+                        StepOutput { next_state: clear_st, effects: [] }
+                    } else if clear_st.outbox_count > 0 {
+                        let op_id = clear_st.next_op_seq;
+                        StepOutput {
+                            next_state: clear_st with {
+                                active_sync_op_id: Option::Some(op_id),
+                                next_op_seq: op_id + 1,
+                            },
+                            effects: [HostEffect::PushOutbox(op_id, clear_st.session_epoch, clear_st.generation, 50)],
+                        }
+                    } else if snap.head_seq > clear_st.last_seq {
+                        let op_id = clear_st.next_op_seq;
+                        StepOutput {
+                            next_state: clear_st with {
+                                active_sync_op_id: Option::Some(op_id),
+                                next_op_seq: op_id + 1,
+                            },
+                            effects: [HostEffect::PullChanges(op_id, clear_st.session_epoch, clear_st.generation, clear_st.last_seq, 100)],
+                        }
+                    } else {
+                        StepOutput { next_state: clear_st, effects: [] }
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn handle_restore_activate_reply(
+    st: ClientState,
+    epoch: i64,
+    outcome: protocol.OpOutcomeKind,
+    new_generation: Option<i64>,
+) -> StepOutput {
+    match outcome {
+        protocol.OpOutcomeKind::Committed => match new_generation {
+            Option::Some(g) => {
+                let res = apply_generation_switch(st, g, epoch == st.session_epoch && can_sync_entries(ClientMode::Unlocked));
+                let p_op = res.next_state.next_op_seq;
+                StepOutput {
+                    next_state: res.next_state with { next_op_seq: p_op + 1 },
+                    effects: list_push(
+                        res.effects,
+                        HostEffect::PersistPendingOp(p_op, res.next_state.session_epoch, Option::None, res.next_state.mode),
+                    ),
+                }
+            },
+            Option::None => StepOutput { next_state: st, effects: [HostEffect::NotifyUser("restore_checking")] },
+        },
+        protocol.OpOutcomeKind::DefinitivelyNotCommitted => {
+            let p_op = st.next_op_seq;
+            let restored_mode = match st.mode {
+                ClientMode::RestoreReadOnly => ClientMode::Unlocked,
+                _ => st.mode,
+            };
+            StepOutput {
+                next_state: st with {
+                    mode: restored_mode,
+                    pending_op: Option::None,
+                    next_op_seq: p_op + 1,
+                },
+                effects: [
+                    HostEffect::PersistPendingOp(p_op, st.session_epoch, Option::None, restored_mode),
+                    HostEffect::NotifyUser("restore_cancelled"),
+                ],
+            }
+        },
+        protocol.OpOutcomeKind::Superseded => match new_generation {
+            Option::Some(g) => apply_generation_switch(st, g, epoch == st.session_epoch),
+            Option::None => StepOutput { next_state: st, effects: [HostEffect::NotifyUser("restore_superseded")] },
+        },
+        protocol.OpOutcomeKind::StillUnknown => {
+            // A17: Remain read-only across lock/restart; never clear local data or drafts!
+            StepOutput {
+                next_state: st with { mode: ClientMode::RestoreReadOnly },
+                effects: [HostEffect::NotifyUser("restore_checking")],
+            }
+        },
+    }
+}
+
+/// Pure synchronous client state transition (A1, A3).
+export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
+    match ev {
+        ClientEvent::UnlockSucceeded => match st.mode {
+            ClientMode::Locked => {
+                let next_mode = match st.pending_op {
+                    Option::Some(ticket) => match ticket.op_kind {
+                        protocol.PendingOpKind::Restore => ClientMode::RestoreReadOnly,
+                        protocol.PendingOpKind::PasswordChange => ClientMode::PasswordChangeUnknown,
+                    },
+                    Option::None => ClientMode::Unlocked,
+                };
+                match next_mode {
+                    ClientMode::PasswordChangeUnknown => StepOutput {
+                        next_state: st with { mode: ClientMode::PasswordChangeUnknown },
+                        effects: [HostEffect::ClearVaultMemory, HostEffect::NotifyUser("password_change_unknown_locked")],
+                    },
+                    _ => StepOutput {
+                        next_state: st with {
+                            mode: next_mode,
+                            session_epoch: st.session_epoch + 1,
+                        },
+                        effects: [],
+                    },
+                }
+            },
+            _ => StepOutput {
+                next_state: st,
+                effects: [HostEffect::ClearVaultMemory, HostEffect::NotifyUser("unlock_blocked_by_mode")],
+            },
+        },
+
+        ClientEvent::LockRequested => {
+            let new_epoch = st.session_epoch + 1;
+            let effs = list_push(cancel_active_sync(st), HostEffect::ClearVaultMemory);
+            let next_mode = match st.mode {
+                ClientMode::Unlocked => ClientMode::Locked,
+                ClientMode::RestoreReadOnly => ClientMode::Locked,
+                _ => st.mode,
+            };
+            StepOutput {
+                next_state: st with {
+                    mode: next_mode,
+                    session_epoch: new_epoch,
+                    active_sync_op_id: Option::None,
+                },
+                effects: effs,
+            }
+        },
+
+        ClientEvent::SaveEntryRequested(entry_id, op_kind, plaintext_json, vault_key, now_utc) => {
+            if !can_mutate_entries(st.mode) {
+                StepOutput { next_state: st, effects: [HostEffect::NotifyUser("edits_blocked")] }
+            } else {
+                match crypto_format.new_uuid_v4() {
+                    Result::Err(_) => StepOutput { next_state: st, effects: [HostEffect::NotifyUser("rng_failed")] },
+                    Result::Ok(sync_op_id) => match crypto_format.seal_entry(
+                        vault_key,
+                        st.account_id,
+                        st.generation,
+                        entry_id,
+                        protocol.op_kind_tag(op_kind),
+                        plaintext_json,
+                    ) {
+                        Result::Err(_) => StepOutput { next_state: st, effects: [HostEffect::NotifyUser("encrypt_failed")] },
+                        Result::Ok(boxed) => {
+                            let env = protocol.EncryptedEnvelope { nonce: boxed.nonce, ciphertext: boxed.ciphertext };
+                            let op_id = st.next_op_seq;
+                            let sync_op = protocol.SyncPushOp {
+                                op_id: sync_op_id,
+                                generation: st.generation,
+                                entry_id: entry_id,
+                                op_kind: op_kind,
+                                edited_at: now_utc,
+                                envelope: Option::Some(env),
+                            };
+                            StepOutput {
+                                next_state: st with { next_op_seq: op_id + 1 },
+                                effects: [HostEffect::CommitLocalSave(op_id, st.session_epoch, sync_op)],
+                            }
+                        },
+                    },
+                }
+            }
+        },
+
+        ClientEvent::DeleteEntryRequested(entry_id, now_utc) => {
+            if !can_mutate_entries(st.mode) {
+                StepOutput { next_state: st, effects: [HostEffect::NotifyUser("edits_blocked")] }
+            } else {
+                match crypto_format.new_uuid_v4() {
+                    Result::Err(_) => StepOutput { next_state: st, effects: [HostEffect::NotifyUser("rng_failed")] },
+                    Result::Ok(sync_op_id) => {
+                        let op_id = st.next_op_seq;
+                        let sync_op = protocol.SyncPushOp {
+                            op_id: sync_op_id,
+                            generation: st.generation,
+                            entry_id: entry_id,
+                            op_kind: protocol.OpKind::DeleteEntry,
+                            edited_at: now_utc,
+                            envelope: Option::None,
+                        };
+                        StepOutput {
+                            next_state: st with { next_op_seq: op_id + 1 },
+                            effects: [HostEffect::CommitLocalSave(op_id, st.session_epoch, sync_op)],
+                        }
+                    },
+                }
+            }
+        },
+
+        ClientEvent::IdbCommitFinished(op_id, epoch, ok, outbox_count, outbox_max_seq) => {
+            if !ok {
+                StepOutput { next_state: st, effects: [HostEffect::NotifyUser("local_storage_error")] }
+            } else {
+                let updated = st with {
+                    outbox_count: outbox_count,
+                    outbox_max_seq: outbox_max_seq,
+                };
+                // Only auto-start upload if still on the same unlocked epoch and not already syncing (A10/A24).
+                if epoch == st.session_epoch && can_sync_entries(st.mode) && !st.sync_paused_update && !option_is_some(st.active_sync_op_id) {
+                    let sync_id = updated.next_op_seq;
+                    StepOutput {
+                        next_state: updated with {
+                            active_sync_op_id: Option::Some(sync_id),
+                            next_op_seq: sync_id + 1,
+                        },
+                        effects: [HostEffect::FetchStatus(sync_id, updated.session_epoch)],
+                    }
+                } else {
+                    StepOutput { next_state: updated, effects: [] }
+                }
+            }
+        },
+
+        ClientEvent::SyncTriggered(online) => {
+            if !online || option_is_some(st.active_sync_op_id) {
+                StepOutput { next_state: st, effects: [] }
+            } else {
+                match st.mode {
+                    ClientMode::SignedOut => StepOutput { next_state: st, effects: [] },
+                    ClientMode::Wiping => StepOutput { next_state: st, effects: [] },
+                    _ => {
+                        let op_id = st.next_op_seq;
+                        StepOutput {
+                            next_state: st with {
+                                active_sync_op_id: Option::Some(op_id),
+                                next_op_seq: op_id + 1,
+                            },
+                            effects: [HostEffect::FetchStatus(op_id, st.session_epoch)],
+                        }
+                    },
+                }
+            }
+        },
+
+        ClientEvent::StatusCheckResult(op_id, epoch, snapshot, network_error) => {
+            if network_error {
+                let cleared = if st.active_sync_op_id == Option::Some(op_id) {
+                    st with { active_sync_op_id: Option::None }
+                } else {
+                    st
+                };
+                StepOutput { next_state: cleared, effects: [] }
+            } else {
+                match snapshot {
+                    Option::None => StepOutput { next_state: st with { active_sync_op_id: Option::None }, effects: [] },
+                    Option::Some(snap) => {
+                        // Authoritative notices (wipe/disable/pw-change/replacement) apply EVEN IF epoch changed (A10)!
+                        let action = protocol.classify_status_notice(
+                            st.generation,
+                            st.password_version,
+                            st.client_sync_version,
+                            snap,
+                        );
+                        match action {
+                            protocol.NoticeAction::Preserve => {
+                                if epoch != st.session_epoch {
+                                    StepOutput { next_state: st, effects: [] }
+                                } else {
+                                    handle_status_snapshot(st, snap)
+                                }
+                            },
+                            _ => handle_status_snapshot(st, snap),
+                        }
+                    },
+                }
+            }
+        },
+
+        ClientEvent::PushBatchResult(op_id, epoch, results, generation_mismatch, network_error) => {
+            if epoch != st.session_epoch || st.active_sync_op_id != Option::Some(op_id) {
+                StepOutput { next_state: st, effects: [] }
+            } else if network_error {
+                StepOutput { next_state: st with { active_sync_op_id: Option::None }, effects: [] }
+            } else {
+                match generation_mismatch {
+                    Option::Some(new_gen) => apply_generation_switch(st, new_gen, can_sync_entries(st.mode)),
+                    Option::None => {
+                        let empty_acked: List<Uuid> = [];
+                        let acked: List<Uuid> = for r in results fold acc = empty_acked {
+                            match r.status {
+                                protocol.PushOpStatus::Applied => list_push(acc, r.op_id),
+                                protocol.PushOpStatus::Superseded => list_push(acc, r.op_id),
+                                protocol.PushOpStatus::Deleted => list_push(acc, r.op_id),
+                                _ => acc,
+                            }
+                        };
+                        let max_seq = for r in results fold m = st.latest_saved_server_seq {
+                            match r.change_seq {
+                                Option::Some(s) => if s > m { s } else { m },
+                                Option::None => m,
+                            }
+                        };
+                        let ack_cnt = list_len(acked);
+                        let rem_outbox = if st.outbox_count > ack_cnt { st.outbox_count - ack_cnt } else { 0 };
+                        let commit_op = st.next_op_seq;
+                        let pull_op = st.next_op_seq + 1;
+                        let next_st = st with {
+                            latest_saved_server_seq: max_seq,
+                            outbox_count: rem_outbox,
+                            active_sync_op_id: Option::Some(pull_op),
+                            next_op_seq: st.next_op_seq + 2,
+                        };
+                        StepOutput {
+                            next_state: next_st,
+                            effects: [
+                                HostEffect::CommitPushResults(commit_op, epoch, acked, max_seq),
+                                HostEffect::PullChanges(pull_op, epoch, next_st.generation, next_st.last_seq, 100),
+                            ],
+                        }
+                    },
+                }
+            }
+        },
+
+        ClientEvent::PullPageResult(op_id, epoch, rows, next_seq, has_more, generation_mismatch, network_error) => {
+            if epoch != st.session_epoch || st.active_sync_op_id != Option::Some(op_id) {
+                StepOutput { next_state: st, effects: [] }
+            } else if network_error {
+                StepOutput { next_state: st with { active_sync_op_id: Option::None }, effects: [] }
+            } else {
+                match generation_mismatch {
+                    Option::Some(new_gen) => apply_generation_switch(st, new_gen, can_sync_entries(st.mode)),
+                    Option::None => {
+                        let max_saved = if next_seq > st.latest_saved_server_seq { next_seq } else { st.latest_saved_server_seq };
+                        let commit_op = st.next_op_seq;
+                        if has_more {
+                            let next_pull = st.next_op_seq + 1;
+                            StepOutput {
+                                next_state: st with {
+                                    last_seq: next_seq,
+                                    latest_saved_server_seq: max_saved,
+                                    active_sync_op_id: Option::Some(next_pull),
+                                    next_op_seq: st.next_op_seq + 2,
+                                },
+                                effects: [
+                                    HostEffect::CommitPullPage(commit_op, epoch, rows, next_seq),
+                                    HostEffect::PullChanges(next_pull, epoch, st.generation, next_seq, 100),
+                                ],
+                            }
+                        } else {
+                            StepOutput {
+                                next_state: st with {
+                                    last_seq: next_seq,
+                                    latest_saved_server_seq: max_saved,
+                                    active_sync_op_id: Option::None,
+                                    next_op_seq: st.next_op_seq + 1,
+                                },
+                                effects: [HostEffect::CommitPullPage(commit_op, epoch, rows, next_seq)],
+                            }
+                        }
+                    },
+                }
+            }
+        },
+
+        ClientEvent::RestoreSubmitted(ticket) => {
+            let persist_op = st.next_op_seq;
+            let effs = list_concat(
+                cancel_active_sync(st),
+                [HostEffect::PersistPendingOp(persist_op, st.session_epoch, Option::Some(ticket), ClientMode::RestoreReadOnly)],
+            );
+            StepOutput {
+                next_state: st with {
+                    mode: ClientMode::RestoreReadOnly,
+                    pending_op: Option::Some(ticket),
+                    active_sync_op_id: Option::None,
+                    next_op_seq: persist_op + 1,
+                },
+                effects: effs,
+            }
+        },
+
+        ClientEvent::RestoreActivateReply(op_id, epoch, outcome, new_generation) =>
+            handle_restore_activate_reply(st, epoch, outcome, new_generation),
+
+        ClientEvent::PasswordChangeSubmitted(ticket) => {
+            let p_op = st.next_op_seq;
+            StepOutput {
+                next_state: st with {
+                    pending_op: Option::Some(ticket),
+                    next_op_seq: p_op + 1,
+                },
+                effects: [HostEffect::PersistPendingOp(p_op, st.session_epoch, Option::Some(ticket), st.mode)],
+            }
+        },
+
+        ClientEvent::PasswordChangeReply(op_id, epoch, outcome, new_pw_ver) => match outcome {
+            protocol.OpOutcomeKind::Committed => {
+                let pv = option_or(new_pw_ver, st.password_version + 1);
+                let p_op = st.next_op_seq;
+                // A27: Invalidate initiating device's device-auth enrollment; keep session unlocked if still same epoch.
+                StepOutput {
+                    next_state: st with {
+                        password_version: pv,
+                        pending_op: Option::None,
+                        next_op_seq: p_op + 1,
+                    },
+                    effects: [
+                        HostEffect::ResetDeviceAuthEnrollment,
+                        HostEffect::PersistPendingOp(p_op, st.session_epoch, Option::None, st.mode),
+                        HostEffect::NotifyUser("password_changed"),
+                    ],
+                }
+            },
+            protocol.OpOutcomeKind::DefinitivelyNotCommitted => {
+                let p_op = st.next_op_seq;
+                StepOutput {
+                    next_state: st with { pending_op: Option::None, next_op_seq: p_op + 1 },
+                    effects: [
+                        HostEffect::PersistPendingOp(p_op, st.session_epoch, Option::None, st.mode),
+                        HostEffect::NotifyUser("password_change_failed"),
+                    ],
+                }
+            },
+            protocol.OpOutcomeKind::StillUnknown => {
+                // A43: Lock IMMEDIATELY, preserve encrypted data/drafts/outbox, persist lock across restarts!
+                let new_epoch = st.session_epoch + 1;
+                let p_op = st.next_op_seq;
+                let effs = list_concat(
+                    cancel_active_sync(st),
+                    [
+                        HostEffect::ClearVaultMemory,
+                        HostEffect::PersistPendingOp(p_op, new_epoch, st.pending_op, ClientMode::PasswordChangeUnknown),
+                        HostEffect::NotifyUser("password_change_unknown_locked"),
+                    ],
+                );
+                StepOutput {
+                    next_state: st with {
+                        mode: ClientMode::PasswordChangeUnknown,
+                        session_epoch: new_epoch,
+                        active_sync_op_id: Option::None,
+                        next_op_seq: p_op + 1,
+                    },
+                    effects: effs,
+                }
+            },
+            protocol.OpOutcomeKind::Superseded => {
+                let new_epoch = st.session_epoch + 1;
+                StepOutput {
+                    next_state: st with {
+                        mode: ClientMode::RequiresOnlineSignIn,
+                        session_epoch: new_epoch,
+                        pending_op: Option::None,
+                        active_sync_op_id: Option::None,
+                    },
+                    effects: [
+                        HostEffect::ClearVaultMemory,
+                        HostEffect::ResetDeviceAuthEnrollment,
+                        HostEffect::NotifyUser("password_changed_sign_in_required"),
+                    ],
+                }
+            },
+        },
+
+        ClientEvent::ResolvePendingOpReply(op_id, epoch, outcome, new_generation, new_pw_ver) => {
+            match st.pending_op {
+                Option::None => StepOutput { next_state: st with { active_sync_op_id: Option::None }, effects: [] },
+                Option::Some(ticket) => match ticket.op_kind {
+                    protocol.PendingOpKind::Restore => {
+                        let base = st with { active_sync_op_id: Option::None };
+                        handle_restore_activate_reply(base, epoch, outcome, new_generation)
+                    },
+                    protocol.PendingOpKind::PasswordChange => {
+                        let base = st with { active_sync_op_id: Option::None };
+                        match outcome {
+                            protocol.OpOutcomeKind::Committed => {
+                                let pv = option_or(new_pw_ver, st.password_version + 1);
+                                let p_op = base.next_op_seq;
+                                // A43: Never unlock automatically after uncertain password change resolves!
+                                StepOutput {
+                                    next_state: base with {
+                                        mode: ClientMode::Locked,
+                                        password_version: pv,
+                                        pending_op: Option::None,
+                                        next_op_seq: p_op + 1,
+                                    },
+                                    effects: [
+                                        HostEffect::ResetDeviceAuthEnrollment,
+                                        HostEffect::PersistPendingOp(p_op, base.session_epoch, Option::None, ClientMode::Locked),
+                                        HostEffect::NotifyUser("password_change_confirmed_please_unlock"),
+                                    ],
+                                }
+                            },
+                            protocol.OpOutcomeKind::DefinitivelyNotCommitted => {
+                                let p_op = base.next_op_seq;
+                                StepOutput {
+                                    next_state: base with {
+                                        mode: ClientMode::Locked,
+                                        pending_op: Option::None,
+                                        next_op_seq: p_op + 1,
+                                    },
+                                    effects: [
+                                        HostEffect::PersistPendingOp(p_op, base.session_epoch, Option::None, ClientMode::Locked),
+                                        HostEffect::NotifyUser("password_change_not_applied_please_unlock"),
+                                    ],
+                                }
+                            },
+                            protocol.OpOutcomeKind::Superseded => {
+                                let p_op = base.next_op_seq;
+                                StepOutput {
+                                    next_state: base with {
+                                        mode: ClientMode::RequiresOnlineSignIn,
+                                        pending_op: Option::None,
+                                        next_op_seq: p_op + 1,
+                                    },
+                                    effects: [
+                                        HostEffect::ResetDeviceAuthEnrollment,
+                                        HostEffect::PersistPendingOp(p_op, base.session_epoch, Option::None, ClientMode::RequiresOnlineSignIn),
+                                        HostEffect::NotifyUser("password_changed_sign_in_required"),
+                                    ],
+                                }
+                            },
+                            protocol.OpOutcomeKind::StillUnknown => StepOutput {
+                                next_state: base,
+                                effects: [HostEffect::NotifyUser("password_change_unknown_locked")],
+                            },
+                        }
+                    },
+                },
+            }
+        },
+
+        ClientEvent::BackupExportConfirmed(wm, now_utc) => {
+            if wm.generation != st.generation {
+                StepOutput { next_state: st, effects: [] }
+            } else {
+                let op_id = st.next_op_seq;
+                let next_cov = if wm.exported_server_seq > st.server_covered_seq {
+                    wm.exported_server_seq
+                } else {
+                    st.server_covered_seq
+                };
+                StepOutput {
+                    next_state: st with {
+                        local_export: Option::Some(wm),
+                        server_covered_seq: next_cov,
+                        next_op_seq: op_id + 1,
+                    },
+                    effects: [HostEffect::SyncBackupCoverage(op_id, st.session_epoch, wm.generation, wm.exported_server_seq, now_utc)],
+                }
+            }
+        },
+
+        ClientEvent::OnlineReauthSucceeded(new_device_auth_id, new_pw_ver, active_gen) => {
+            let new_epoch = st.session_epoch + 1;
+            let p_op = st.next_op_seq;
+            let base = st with {
+                device_auth_id: new_device_auth_id,
+                password_version: new_pw_ver,
+                mode: ClientMode::Unlocked,
+                session_epoch: new_epoch,
+                pending_op: Option::None,
+                active_sync_op_id: Option::None,
+                next_op_seq: p_op + 1,
+            };
+            if active_gen > base.generation {
+                let sw = apply_generation_switch(base, active_gen, true);
+                StepOutput {
+                    next_state: sw.next_state,
+                    effects: list_concat(
+                        [HostEffect::PersistPendingOp(p_op, new_epoch, Option::None, ClientMode::Locked)],
+                        sw.effects,
+                    ),
+                }
+            } else {
+                StepOutput {
+                    next_state: base,
+                    effects: [HostEffect::PersistPendingOp(p_op, new_epoch, Option::None, ClientMode::Locked)],
+                }
+            }
+        },
+
+        ClientEvent::SignOutRequested(draft_count, confirm_discard) => {
+            let has_local_work = st.outbox_count > 0 || draft_count > 0;
+            if has_local_work && !confirm_discard {
+                StepOutput {
+                    next_state: st,
+                    effects: [HostEffect::NotifyUser("signout_confirm_required")],
+                }
+            } else {
+                let new_epoch = st.session_epoch + 1;
+                let op_id = st.next_op_seq;
+                let effs = list_concat(
+                    cancel_active_sync(st),
+                    [
+                        HostEffect::ClearVaultMemory,
+                        HostEffect::ResetDeviceAuthEnrollment,
+                        HostEffect::WipeAccountLocal(op_id, new_epoch, "voluntary_signout"),
+                    ],
+                );
+                StepOutput {
+                    next_state: st with {
+                        mode: ClientMode::SignedOut,
+                        session_epoch: new_epoch,
+                        pending_op: Option::None,
+                        active_sync_op_id: Option::None,
+                        outbox_count: 0,
+                        outbox_max_seq: 0,
+                        next_op_seq: op_id + 1,
+                    },
+                    effects: effs,
+                }
+            }
+        },
+    }
+}
+
+/// §5: Compute whether this device's saved local vault is currently covered by a confirmed backup.
+export fn client_is_backup_covered(st: ClientState) -> bool {
+    protocol.is_backup_covered(
+        st.generation,
+        st.outbox_count == 0,
+        st.outbox_max_seq,
+        st.latest_saved_server_seq,
+        st.server_covered_seq,
+        st.restore_baseline_seq,
+        st.local_export,
+    )
+}
+
+/// Re-export key crypto & policy helpers on the client WASM module for single-module PWA ergonomics.
+export fn check_master_password(password: string) -> crypto_format.PasswordPolicyResult {
+    crypto_format.validate_master_password(password)
+}
+
+export fn normalize_search_text(text: string) -> string {
+    crypto_format.normalize_search(text)
+}
+
+export fn seal_vault_entry(
+    vault_key: Bytes,
+    account_id: Uuid,
+    generation: i64,
+    entry_id: Uuid,
+    op_kind: protocol.OpKind,
+    plaintext_json: string,
+) -> Result<protocol.EncryptedEnvelope, CryptoError> {
+    let boxed = crypto_format.seal_entry(
+        vault_key,
+        account_id,
+        generation,
+        entry_id,
+        protocol.op_kind_tag(op_kind),
+        plaintext_json,
+    )?;
+    Result::Ok(protocol.EncryptedEnvelope { nonce: boxed.nonce, ciphertext: boxed.ciphertext })
+}
+
+export fn open_vault_entry(
+    vault_key: Bytes,
+    account_id: Uuid,
+    generation: i64,
+    entry_id: Uuid,
+    op_kind: protocol.OpKind,
+    env: protocol.EncryptedEnvelope,
+) -> Result<string, CryptoError> {
+    crypto_format.open_entry(
+        vault_key,
+        account_id,
+        generation,
+        entry_id,
+        protocol.op_kind_tag(op_kind),
+        env.nonce,
+        env.ciphertext,
+    )
+}
+
+export fn wrap_account_vault_key(
+    kek: Bytes,
+    account_id: Uuid,
+    password_version: i64,
+    vault_key: Bytes,
+) -> Result<protocol.EncryptedEnvelope, CryptoError> {
+    let boxed = crypto_format.wrap_vault_key(kek, account_id, password_version, vault_key)?;
+    Result::Ok(protocol.EncryptedEnvelope { nonce: boxed.nonce, ciphertext: boxed.ciphertext })
+}
+
+export fn unwrap_account_vault_key(
+    kek: Bytes,
+    account_id: Uuid,
+    password_version: i64,
+    env: protocol.EncryptedEnvelope,
+) -> Result<Bytes, CryptoError> {
+    crypto_format.unwrap_vault_key(kek, account_id, password_version, env.nonce, env.ciphertext)
+}
+
+export fn generate_new_uuid() -> Result<Uuid, CryptoError> {
+    crypto_format.new_uuid_v4()
+}
+
+export fn generate_new_vault_key() -> Result<Bytes, CryptoError> {
+    crypto_format.generate_vault_key()
+}
+
+export fn generate_new_kdf_salt() -> Result<Bytes, CryptoError> {
+    crypto_format.generate_kdf_salt()
+}
+
+export fn normalize_account_username(raw: string) -> Result<string, string> {
+    protocol.normalize_username(raw)
+}
+
+export fn derive_account_kek(kdf_output: Bytes, account_id: Uuid) -> Result<Bytes, CryptoError> {
+    crypto_format.derive_kek(kdf_output, account_id)
+}
+
+export fn derive_account_auth_verifier(kdf_output: Bytes, account_id: Uuid) -> Result<Bytes, CryptoError> {
+    crypto_format.derive_auth_verifier(kdf_output, account_id)
+}

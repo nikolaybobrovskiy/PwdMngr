@@ -1,0 +1,563 @@
+profile data;
+
+import protocol;
+
+/// Server-side synchronous AK0 decision engine for the Cloudflare Worker + D1 host.
+/// Owns A5 push evaluation, A18/A22 restore activation, §4 outcome resolution, and §3 status classification.
+
+@json(camel_case, omit_null)
+export struct PlannedEntryWrite {
+    entry_id: Uuid,
+    op_kind: protocol.OpKind,
+    is_deleted: bool,
+    edited_at: Instant,
+    effective_at: Instant,
+    arrived_at: Instant,
+    change_seq: i64,
+    envelope: Option<protocol.EncryptedEnvelope>,
+}
+
+@json(camel_case)
+export struct PlannedSyncOpRecord {
+    op_id: Uuid,
+    result: protocol.PushOpResult,
+}
+
+@json(camel_case)
+export struct PushBatchPlan {
+    new_head_seq: i64,
+    new_content_revision: i64,
+    generation_mismatch: Option<i64>,
+    entry_writes: List<PlannedEntryWrite>,
+    new_op_records: List<PlannedSyncOpRecord>,
+    results: List<protocol.PushOpResult>,
+}
+
+struct PushFoldAcc {
+    head_seq: i64,
+    content_revision: i64,
+    existing: Map<string, protocol.ExistingEntryMeta>,
+    dups: Map<string, protocol.PushOpResult>,
+    writes: List<PlannedEntryWrite>,
+    new_op_records: List<PlannedSyncOpRecord>,
+    results: List<protocol.PushOpResult>,
+    mismatch: Option<i64>,
+}
+
+@json(tagged_enum, camel_case, omit_null)
+export enum RestoreActivationDecision {
+    Activate(new_generation: i64),
+    AlreadyCommitted(new_generation: i64),
+    AlreadyCancelled,
+    Expired,
+    IncompleteStaging(staged_count: i64, expected_count: i64),
+    RevisionChanged(current_content_revision: i64),
+    GenerationChanged(current_generation: i64),
+}
+
+@json(tagged_enum, camel_case, omit_null)
+export enum OpResolutionDecision {
+    ReturnOutcome(outcome: protocol.OpOutcomeKind, new_generation: Option<i64>, new_password_version: Option<i64>),
+    RecordCancellationAndCleanup,
+}
+
+@json(camel_case, omit_null)
+export struct InvitePreviewResult {
+    valid: bool,
+    status: protocol.InviteStatus,
+    role: Option<protocol.InviteRole>,
+}
+
+@json(tagged_enum, camel_case, omit_null)
+export enum InviteRedemptionDecision {
+    Redeem(is_admin: bool),
+    Reject(code: string),
+}
+
+@json(tagged_enum, camel_case, omit_null)
+export enum SimpleAuthDecision {
+    Allow,
+    Reject(code: string),
+}
+
+@json(tagged_enum, camel_case, omit_null)
+export enum PasswordChangeDecision {
+    Commit(new_password_version: i64),
+    AlreadyCommitted(current_password_version: i64),
+    AlreadyCancelled,
+    Reject(code: string),
+}
+
+@json(tagged_enum, camel_case, omit_null)
+export enum OwnerDemoteDecision {
+    DemoteAndCancelInvites,
+    Reject(code: string),
+}
+
+/// Evaluate a bounded sync push batch atomically under A5 (dedup before ordering, delete-wins, clock-cap).
+export fn evaluate_push_batch(
+    active_generation: i64,
+    head_seq: i64,
+    content_revision: i64,
+    arrived_at: Instant,
+    ops: List<protocol.SyncPushOp>,
+    existing_by_entry: Map<string, protocol.ExistingEntryMeta>,
+    duplicate_results: Map<string, protocol.PushOpResult>,
+) -> PushBatchPlan {
+    let init = PushFoldAcc {
+        head_seq: head_seq,
+        content_revision: content_revision,
+        existing: existing_by_entry,
+        dups: duplicate_results,
+        writes: [],
+        new_op_records: [],
+        results: [],
+        mismatch: Option::None,
+    };
+
+    let final_acc = for op in ops fold acc = init {
+        let op_key = uuid_to_string(op.op_id);
+        match map_get(acc.dups, op_key) {
+            Option::Some(prev) => acc with { results: list_push(acc.results, prev) },
+            Option::None => {
+                if op.generation != active_generation {
+                    let res = protocol.PushOpResult {
+                        op_id: op.op_id,
+                        status: protocol.PushOpStatus::GenerationMismatch,
+                        change_seq: Option::None,
+                    };
+                    acc with {
+                        results: list_push(acc.results, res),
+                        mismatch: Option::Some(active_generation),
+                    }
+                } else {
+                    let is_delete = match op.op_kind {
+                        protocol.OpKind::DeleteEntry => true,
+                        _ => false,
+                    };
+                    let missing_payload = !is_delete && !option_is_some(op.envelope);
+                    if missing_payload {
+                        let res = protocol.PushOpResult {
+                            op_id: op.op_id,
+                            status: protocol.PushOpStatus::Rejected,
+                            change_seq: Option::None,
+                        };
+                        acc with { results: list_push(acc.results, res) }
+                    } else {
+                        let entry_key = uuid_to_string(op.entry_id);
+                        let existing_meta = map_get(acc.existing, entry_key);
+                        let status = protocol.a5_evaluate(existing_meta, is_delete, op.edited_at, arrived_at);
+                        match status {
+                            protocol.PushOpStatus::Applied => {
+                                let next_seq = acc.head_seq + 1;
+                                let next_rev = acc.content_revision + 1;
+                                let eff_time = protocol.effective_edit_time(op.edited_at, arrived_at);
+                                let res = protocol.PushOpResult {
+                                    op_id: op.op_id,
+                                    status: protocol.PushOpStatus::Applied,
+                                    change_seq: Option::Some(next_seq),
+                                };
+                                let new_meta = protocol.ExistingEntryMeta {
+                                    entry_id: op.entry_id,
+                                    is_deleted: is_delete,
+                                    effective_at: eff_time,
+                                    arrived_at: arrived_at,
+                                    change_seq: next_seq,
+                                };
+                                let write = PlannedEntryWrite {
+                                    entry_id: op.entry_id,
+                                    op_kind: op.op_kind,
+                                    is_deleted: is_delete,
+                                    edited_at: op.edited_at,
+                                    effective_at: eff_time,
+                                    arrived_at: arrived_at,
+                                    change_seq: next_seq,
+                                    envelope: if is_delete { Option::None } else { op.envelope },
+                                };
+                                acc with {
+                                    head_seq: next_seq,
+                                    content_revision: next_rev,
+                                    existing: map_set(acc.existing, entry_key, new_meta),
+                                    dups: map_set(acc.dups, op_key, res),
+                                    writes: list_push(acc.writes, write),
+                                    new_op_records: list_push(acc.new_op_records, PlannedSyncOpRecord { op_id: op.op_id, result: res }),
+                                    results: list_push(acc.results, res),
+                                }
+                            },
+                            _ => {
+                                let res = protocol.PushOpResult {
+                                    op_id: op.op_id,
+                                    status: status,
+                                    change_seq: Option::None,
+                                };
+                                acc with {
+                                    dups: map_set(acc.dups, op_key, res),
+                                    new_op_records: list_push(acc.new_op_records, PlannedSyncOpRecord { op_id: op.op_id, result: res }),
+                                    results: list_push(acc.results, res),
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    };
+
+    PushBatchPlan {
+        new_head_seq: final_acc.head_seq,
+        new_content_revision: final_acc.content_revision,
+        generation_mismatch: final_acc.mismatch,
+        entry_writes: final_acc.writes,
+        new_op_records: final_acc.new_op_records,
+        results: final_acc.results,
+    }
+}
+
+/// A12 / A18 / A22: Evaluate whether a staged vault restore may activate atomically.
+export fn evaluate_restore_activation(
+    active_generation: i64,
+    content_revision: i64,
+    staged_count: i64,
+    expected_count: i64,
+    ticket: protocol.OpTicket,
+    recorded_outcome: Option<protocol.OpOutcomeKind>,
+    now_utc: Instant,
+) -> RestoreActivationDecision {
+    match recorded_outcome {
+        Option::Some(protocol.OpOutcomeKind::Committed) => RestoreActivationDecision::AlreadyCommitted(active_generation),
+        Option::Some(protocol.OpOutcomeKind::DefinitivelyNotCommitted) => RestoreActivationDecision::AlreadyCancelled,
+        _ => {
+            if now_utc > ticket.expires_at {
+                RestoreActivationDecision::Expired
+            } else if active_generation != ticket.base_generation {
+                RestoreActivationDecision::GenerationChanged(active_generation)
+            } else if content_revision != ticket.base_content_revision {
+                RestoreActivationDecision::RevisionChanged(content_revision)
+            } else if staged_count != expected_count {
+                RestoreActivationDecision::IncompleteStaging(staged_count, expected_count)
+            } else {
+                RestoreActivationDecision::Activate(active_generation + 1)
+            }
+        },
+    }
+}
+
+/// §4 Operation Outcome Contract & Bounded-TTL Resolution (A17, A22, A43).
+export fn evaluate_op_resolution(
+    ticket: protocol.OpTicket,
+    recorded_outcome: Option<protocol.OpOutcomeKind>,
+    active_generation: i64,
+    active_restore_op_id: Option<Uuid>,
+    password_version: i64,
+    last_pw_change_op_id: Option<Uuid>,
+    now_utc: Instant,
+) -> OpResolutionDecision {
+    match recorded_outcome {
+        Option::Some(protocol.OpOutcomeKind::Committed) => OpResolutionDecision::ReturnOutcome(
+            protocol.OpOutcomeKind::Committed,
+            Option::Some(active_generation),
+            Option::Some(password_version),
+        ),
+        Option::Some(protocol.OpOutcomeKind::DefinitivelyNotCommitted) => OpResolutionDecision::ReturnOutcome(
+            protocol.OpOutcomeKind::DefinitivelyNotCommitted,
+            Option::None,
+            Option::None,
+        ),
+        _ => match ticket.op_kind {
+            protocol.PendingOpKind::Restore => {
+                if active_restore_op_id == Option::Some(ticket.op_id) {
+                    OpResolutionDecision::ReturnOutcome(
+                        protocol.OpOutcomeKind::Committed,
+                        Option::Some(active_generation),
+                        Option::None,
+                    )
+                } else if active_generation > ticket.base_generation {
+                    OpResolutionDecision::ReturnOutcome(
+                        protocol.OpOutcomeKind::Superseded,
+                        Option::Some(active_generation),
+                        Option::None,
+                    )
+                } else if now_utc > ticket.expires_at {
+                    OpResolutionDecision::ReturnOutcome(
+                        protocol.OpOutcomeKind::DefinitivelyNotCommitted,
+                        Option::None,
+                        Option::None,
+                    )
+                } else {
+                    OpResolutionDecision::RecordCancellationAndCleanup
+                }
+            },
+            protocol.PendingOpKind::PasswordChange => {
+                if last_pw_change_op_id == Option::Some(ticket.op_id) {
+                    OpResolutionDecision::ReturnOutcome(
+                        protocol.OpOutcomeKind::Committed,
+                        Option::None,
+                        Option::Some(password_version),
+                    )
+                } else if password_version > ticket.base_password_version {
+                    OpResolutionDecision::ReturnOutcome(
+                        protocol.OpOutcomeKind::Superseded,
+                        Option::None,
+                        Option::Some(password_version),
+                    )
+                } else if now_utc > ticket.expires_at {
+                    OpResolutionDecision::ReturnOutcome(
+                        protocol.OpOutcomeKind::DefinitivelyNotCommitted,
+                        Option::None,
+                        Option::None,
+                    )
+                } else {
+                    OpResolutionDecision::RecordCancellationAndCleanup
+                }
+            },
+        },
+    }
+}
+
+/// §3 Server-side status-only check evaluation (works even after sync invalidation).
+export fn evaluate_status_check(
+    account_exists: bool,
+    account_deleted: bool,
+    device_revoked: bool,
+    account_enabled: bool,
+    token_password_version: i64,
+    current_password_version: i64,
+    active_generation: i64,
+    head_seq: i64,
+    content_revision: i64,
+    min_sync_version: i64,
+    covered_server_seq: i64,
+) -> protocol.StatusSnapshot {
+    let st = if account_deleted {
+        protocol.AccountStatus::AccountDeleted
+    } else if device_revoked {
+        protocol.AccountStatus::DeviceRevoked
+    } else if !account_exists || !account_enabled {
+        protocol.AccountStatus::Disabled
+    } else if current_password_version > token_password_version {
+        protocol.AccountStatus::PasswordVersionChanged
+    } else {
+        protocol.AccountStatus::Active
+    };
+    protocol.StatusSnapshot {
+        status: st,
+        active_generation: active_generation,
+        head_seq: head_seq,
+        content_revision: content_revision,
+        password_version: current_password_version,
+        min_sync_version: min_sync_version,
+        covered_server_seq: covered_server_seq,
+    }
+}
+
+/// Canonicalize login username on server (A7/A19/A28).
+export fn normalize_account_username(raw: string) -> Result<string, string> {
+    protocol.normalize_username(raw)
+}
+
+/// A34/A36/A37: Non-consuming preview check for an invitation token.
+export fn evaluate_invite_preview(
+    exists: bool,
+    redeemed: bool,
+    cancelled: bool,
+    expires_at: Instant,
+    now_utc: Instant,
+    role: protocol.InviteRole,
+) -> InvitePreviewResult {
+    if !exists {
+        InvitePreviewResult { valid: false, status: protocol.InviteStatus::NotFound, role: Option::None }
+    } else if redeemed {
+        InvitePreviewResult { valid: false, status: protocol.InviteStatus::AlreadyRedeemed, role: Option::None }
+    } else if cancelled {
+        InvitePreviewResult { valid: false, status: protocol.InviteStatus::Cancelled, role: Option::None }
+    } else if now_utc > expires_at {
+        InvitePreviewResult { valid: false, status: protocol.InviteStatus::Expired, role: Option::None }
+    } else {
+        InvitePreviewResult { valid: true, status: protocol.InviteStatus::Valid, role: Option::Some(role) }
+    }
+}
+
+/// A33/A34/A36/A37/A20: Evaluate single-use invitation redemption at server commit time.
+export fn evaluate_invite_redemption(
+    exists: bool,
+    redeemed: bool,
+    cancelled: bool,
+    expires_at: Instant,
+    now_utc: Instant,
+    username_taken: bool,
+    account_id_blocked: bool,
+    role: protocol.InviteRole,
+) -> InviteRedemptionDecision {
+    if !exists {
+        InviteRedemptionDecision::Reject("invite_not_found")
+    } else if redeemed {
+        InviteRedemptionDecision::Reject("invite_already_redeemed")
+    } else if cancelled {
+        InviteRedemptionDecision::Reject("invite_cancelled")
+    } else if now_utc > expires_at {
+        InviteRedemptionDecision::Reject("invite_expired")
+    } else if account_id_blocked {
+        InviteRedemptionDecision::Reject("account_id_unavailable")
+    } else if username_taken {
+        InviteRedemptionDecision::Reject("username_taken")
+    } else {
+        let is_admin = match role {
+            protocol.InviteRole::Admin => true,
+            protocol.InviteRole::Member => false,
+        };
+        InviteRedemptionDecision::Redeem(is_admin)
+    }
+}
+
+/// A35: Verify unlocked online active admin authority before issuing a member invitation.
+export fn evaluate_member_invite_issue(
+    actor_exists: bool,
+    actor_enabled: bool,
+    actor_is_admin: bool,
+) -> SimpleAuthDecision {
+    if !actor_exists || !actor_enabled {
+        SimpleAuthDecision::Reject("actor_not_active")
+    } else if !actor_is_admin {
+        SimpleAuthDecision::Reject("admin_required")
+    } else {
+        SimpleAuthDecision::Allow
+    }
+}
+
+/// A13/A27/A38/A43/§4: Evaluate online master-password change submission.
+export fn evaluate_password_change(
+    account_enabled: bool,
+    current_password_verified: bool,
+    current_password_version: i64,
+    ticket: protocol.OpTicket,
+    recorded_outcome: Option<protocol.OpOutcomeKind>,
+    now_utc: Instant,
+) -> PasswordChangeDecision {
+    match recorded_outcome {
+        Option::Some(protocol.OpOutcomeKind::Committed) =>
+            PasswordChangeDecision::AlreadyCommitted(current_password_version),
+        Option::Some(protocol.OpOutcomeKind::DefinitivelyNotCommitted) =>
+            PasswordChangeDecision::AlreadyCancelled,
+        _ => {
+            if !account_enabled {
+                PasswordChangeDecision::Reject("account_disabled")
+            } else if !current_password_verified {
+                PasswordChangeDecision::Reject("invalid_current_password")
+            } else if now_utc > ticket.expires_at {
+                PasswordChangeDecision::Reject("ticket_expired")
+            } else if current_password_version != ticket.base_password_version {
+                PasswordChangeDecision::Reject("password_version_changed")
+            } else {
+                PasswordChangeDecision::Commit(current_password_version + 1)
+            }
+        },
+    }
+}
+
+/// A13/A19/A21: Evaluate single-device revocation (requires fresh master password and strict tenant scope).
+export fn evaluate_device_revocation(
+    actor_account_id: Uuid,
+    target_exists: bool,
+    target_account_id: Option<Uuid>,
+    password_verified: bool,
+) -> SimpleAuthDecision {
+    if !password_verified {
+        SimpleAuthDecision::Reject("invalid_current_password")
+    } else if !target_exists {
+        SimpleAuthDecision::Reject("device_not_found")
+    } else if target_account_id != Option::Some(actor_account_id) {
+        SimpleAuthDecision::Reject("device_not_found")
+    } else {
+        SimpleAuthDecision::Allow
+    }
+}
+
+/// A29/A32/B8: Evaluate admin disabling or re-enabling an ordinary member.
+/// Rejects targeting any administrator via API (must be demoted by owner CLI first per A32).
+export fn evaluate_admin_disable_member(
+    actor_is_admin: bool,
+    actor_enabled: bool,
+    target_exists: bool,
+    target_is_admin: bool,
+    desired_enabled: bool,
+    active_admin_count: i64,
+) -> SimpleAuthDecision {
+    if !actor_is_admin || !actor_enabled {
+        SimpleAuthDecision::Reject("admin_required")
+    } else if !target_exists {
+        SimpleAuthDecision::Reject("target_not_found")
+    } else if target_is_admin {
+        SimpleAuthDecision::Reject("cannot_modify_admin_via_api")
+    } else if !desired_enabled && active_admin_count < 1 {
+        SimpleAuthDecision::Reject("last_admin_protected")
+    } else {
+        SimpleAuthDecision::Allow
+    }
+}
+
+/// A20/A28/A29/A32: Evaluate permanent member deletion by an administrator.
+export fn evaluate_admin_delete_member(
+    actor_is_admin: bool,
+    actor_enabled: bool,
+    actor_password_verified: bool,
+    confirm_irreversible: bool,
+    target_exists: bool,
+    target_is_admin: bool,
+    target_username_canonical: string,
+    typed_username_canonical: string,
+    active_admin_count: i64,
+) -> SimpleAuthDecision {
+    if !actor_is_admin || !actor_enabled {
+        SimpleAuthDecision::Reject("admin_required")
+    } else if !actor_password_verified {
+        SimpleAuthDecision::Reject("invalid_admin_password")
+    } else if !confirm_irreversible {
+        SimpleAuthDecision::Reject("confirmation_required")
+    } else if !target_exists {
+        SimpleAuthDecision::Reject("target_not_found")
+    } else if target_is_admin {
+        SimpleAuthDecision::Reject("cannot_delete_admin_via_api")
+    } else if target_username_canonical != typed_username_canonical {
+        SimpleAuthDecision::Reject("username_mismatch")
+    } else if active_admin_count < 1 {
+        SimpleAuthDecision::Reject("last_admin_protected")
+    } else {
+        SimpleAuthDecision::Allow
+    }
+}
+
+/// A31: Owner-only promotion of an existing active member to administrator.
+export fn evaluate_owner_promote(
+    target_exists: bool,
+    target_enabled: bool,
+    target_is_admin: bool,
+) -> SimpleAuthDecision {
+    if !target_exists {
+        SimpleAuthDecision::Reject("target_not_found")
+    } else if !target_enabled {
+        SimpleAuthDecision::Reject("target_disabled")
+    } else if target_is_admin {
+        SimpleAuthDecision::Reject("already_admin")
+    } else {
+        SimpleAuthDecision::Allow
+    }
+}
+
+/// A29/A32/A33: Owner-only demotion of an administrator; preserves at least one active admin
+/// and atomically cancels all unused member invitations issued by that account_id.
+export fn evaluate_owner_demote(
+    target_exists: bool,
+    target_is_admin: bool,
+    target_enabled: bool,
+    active_admin_count: i64,
+) -> OwnerDemoteDecision {
+    if !target_exists {
+        OwnerDemoteDecision::Reject("target_not_found")
+    } else if !target_is_admin {
+        OwnerDemoteDecision::Reject("target_not_admin")
+    } else if target_enabled && active_admin_count <= 1 {
+        OwnerDemoteDecision::Reject("last_admin_protected")
+    } else {
+        OwnerDemoteDecision::DemoteAndCancelInvites
+    }
+}

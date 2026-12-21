@@ -33,6 +33,7 @@
 
 # Web dependencies, build output and local tool caches
 node_modules/
+/generated/
 .vite/
 dist/
 build_out/

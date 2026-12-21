@@ -1,0 +1,9 @@
+{
+  "name": "PwdMngr Gate 0",
+  "short_name": "PwdMngr",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "description": "Local-first encrypted family password vault (Gate 0 synthetic harness)"
+}

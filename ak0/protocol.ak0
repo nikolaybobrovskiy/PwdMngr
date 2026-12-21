@@ -1,0 +1,266 @@
+profile data;
+
+/// Shared PwdMngr wire types, A5 conflict ordering, §3 notice classification,
+/// §4 operation outcomes, and §5 backup coverage rules.
+
+@json(string_enum)
+export enum OpKind {
+    UpsertEntry,
+    DeleteEntry,
+    UpsertBank,
+}
+
+@json(string_enum)
+export enum PushOpStatus {
+    Applied,
+    Superseded,
+    Deleted,
+    GenerationMismatch,
+    Rejected,
+}
+
+@json(string_enum)
+export enum AccountStatus {
+    Active,
+    Disabled,
+    PasswordVersionChanged,
+    DeviceRevoked,
+    AccountDeleted,
+}
+
+@json(string_enum)
+export enum OpOutcomeKind {
+    Committed,
+    DefinitivelyNotCommitted,
+    Superseded,
+    StillUnknown,
+}
+
+@json(string_enum)
+export enum PendingOpKind {
+    Restore,
+    PasswordChange,
+}
+
+@json(string_enum)
+export enum InviteRole {
+    Admin,
+    Member,
+}
+
+@json(string_enum)
+export enum InviteStatus {
+    Valid,
+    NotFound,
+    AlreadyRedeemed,
+    Cancelled,
+    Expired,
+}
+
+@json(string_enum)
+export enum NoticeAction {
+    Preserve,
+    PauseSyncNeedsUpdate,
+    WipePriorGeneration,
+    LockRequireOnlineSignIn,
+    LockDisabled,
+    WipeAccount,
+}
+
+@json(camel_case)
+export struct EncryptedEnvelope {
+    nonce: Bytes,
+    ciphertext: Bytes,
+}
+
+@json(camel_case, omit_null)
+export struct SyncPushOp {
+    op_id: Uuid,
+    generation: i64,
+    entry_id: Uuid,
+    op_kind: OpKind,
+    edited_at: Instant,
+    envelope: Option<EncryptedEnvelope>,
+}
+
+@json(camel_case)
+export struct ExistingEntryMeta {
+    entry_id: Uuid,
+    is_deleted: bool,
+    effective_at: Instant,
+    arrived_at: Instant,
+    change_seq: i64,
+}
+
+@json(camel_case, omit_null)
+export struct PushOpResult {
+    op_id: Uuid,
+    status: PushOpStatus,
+    change_seq: Option<i64>,
+}
+
+@json(camel_case, omit_null)
+export struct PullEntryRow {
+    entry_id: Uuid,
+    op_kind: OpKind,
+    is_deleted: bool,
+    change_seq: i64,
+    edited_at: Instant,
+    envelope: Option<EncryptedEnvelope>,
+}
+
+@json(camel_case)
+export struct StatusSnapshot {
+    status: AccountStatus,
+    active_generation: i64,
+    head_seq: i64,
+    content_revision: i64,
+    password_version: i64,
+    min_sync_version: i64,
+    covered_server_seq: i64,
+}
+
+@json(camel_case)
+export struct OpTicket {
+    account_id: Uuid,
+    op_id: Uuid,
+    op_kind: PendingOpKind,
+    base_generation: i64,
+    base_content_revision: i64,
+    base_password_version: i64,
+    expires_at: Instant,
+}
+
+@json(camel_case)
+export struct BackupWatermark {
+    generation: i64,
+    exported_server_seq: i64,
+    included_outbox_max_seq: i64,
+}
+
+/// A5: Cap future client clocks at first server arrival time for ordering only.
+export fn effective_edit_time(edited_at: Instant, arrived_at: Instant) -> Instant {
+    if edited_at <= arrived_at {
+        edited_at
+    } else {
+        arrived_at
+    }
+}
+
+/// A5: Deletion always wins within a generation; otherwise latest effective time wins,
+/// with later server arrival breaking ties between distinct operations.
+export fn a5_evaluate(
+    existing: Option<ExistingEntryMeta>,
+    incoming_is_delete: bool,
+    incoming_edited_at: Instant,
+    incoming_arrived_at: Instant,
+) -> PushOpStatus {
+    match existing {
+        Option::None => PushOpStatus::Applied,
+        Option::Some(ex) => {
+            if ex.is_deleted {
+                PushOpStatus::Deleted
+            } else if incoming_is_delete {
+                PushOpStatus::Applied
+            } else {
+                let inc_eff = effective_edit_time(incoming_edited_at, incoming_arrived_at);
+                if inc_eff > ex.effective_at {
+                    PushOpStatus::Applied
+                } else if inc_eff < ex.effective_at {
+                    PushOpStatus::Superseded
+                } else if incoming_arrived_at >= ex.arrived_at {
+                    PushOpStatus::Applied
+                } else {
+                    PushOpStatus::Superseded
+                }
+            }
+        },
+    }
+}
+
+/// §3 Authority & Device Notice Matrix classification.
+export fn classify_status_notice(
+    local_generation: i64,
+    local_password_version: i64,
+    client_sync_version: i64,
+    snap: StatusSnapshot,
+) -> NoticeAction {
+    match snap.status {
+        AccountStatus::AccountDeleted => NoticeAction::WipeAccount,
+        AccountStatus::DeviceRevoked => NoticeAction::WipeAccount,
+        AccountStatus::Disabled => NoticeAction::LockDisabled,
+        AccountStatus::PasswordVersionChanged => {
+            if snap.password_version > local_password_version {
+                NoticeAction::LockRequireOnlineSignIn
+            } else {
+                NoticeAction::Preserve
+            }
+        },
+        AccountStatus::Active => {
+            if snap.password_version > local_password_version {
+                NoticeAction::LockRequireOnlineSignIn
+            } else if snap.active_generation > local_generation {
+                NoticeAction::WipePriorGeneration
+            } else if snap.min_sync_version > client_sync_version {
+                NoticeAction::PauseSyncNeedsUpdate
+            } else {
+                NoticeAction::Preserve
+            }
+        },
+    }
+}
+
+/// §5 Cross-device backup coverage predicate (conservative when unknown).
+export fn is_backup_covered(
+    local_generation: i64,
+    local_outbox_empty: bool,
+    local_outbox_max_seq: i64,
+    local_latest_saved_server_seq: i64,
+    server_covered_seq: i64,
+    restore_baseline_seq: i64,
+    local_export: Option<BackupWatermark>,
+) -> bool {
+    let synced_threshold = if server_covered_seq > restore_baseline_seq {
+        server_covered_seq
+    } else {
+        restore_baseline_seq
+    };
+    let covered_by_server = local_outbox_empty && local_latest_saved_server_seq <= synced_threshold;
+    if covered_by_server {
+        true
+    } else {
+        match local_export {
+            Option::None => false,
+            Option::Some(wm) => {
+                wm.generation == local_generation
+                    && local_latest_saved_server_seq <= wm.exported_server_seq
+                    && local_outbox_max_seq <= wm.included_outbox_max_seq
+            },
+        }
+    }
+}
+
+export fn op_kind_tag(kind: OpKind) -> string {
+    match kind {
+        OpKind::UpsertEntry => "entry",
+        OpKind::DeleteEntry => "delete",
+        OpKind::UpsertBank => "bank",
+    }
+}
+
+/// Canonicalize a login username (3..=64 Unicode chars, trimmed, lowercased, no whitespace/control chars).
+/// Usernames are mutable/reusable display handles — never used as immutable tenant keys (A7, A19, A20).
+export fn normalize_username(raw: string) -> Result<string, string> {
+    let trimmed = str_trim(raw);
+    let low = str_to_lower_unicode(trimmed);
+    let n = str_len(low);
+    if n < 3 {
+        Result::Err("username_too_short")
+    } else if n > 64 {
+        Result::Err("username_too_long")
+    } else if str_has_control(low) || str_contains(low, " ") || str_contains(low, "\t") || str_contains(low, "\n") {
+        Result::Err("username_invalid_chars")
+    } else {
+        Result::Ok(low)
+    }
+}

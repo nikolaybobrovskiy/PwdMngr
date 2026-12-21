@@ -1,0 +1,8 @@
+{
+  "repo": "../AgentKernelLab",
+  "commit": "954feb77d41d0bcc79b8d6c5f7c8e1eba457d02b",
+  "shortCommit": "954feb7",
+  "language": "AK0/0.4",
+  "target": "wasm-data",
+  "kdfWasm": "../AgentKernelLab/runtime_wasm/target/wasm32-unknown-unknown/release/ak0_wasm_kdf.wasm"
+}
