@@ -74,13 +74,15 @@ export async function handleAdminListInvites(
   if (decision.kind === "Reject") {
     return jsonResponse(env, 403, { code: decision.code }, decision.code.toUpperCase());
   }
+  const serverNow = isoUtc(nowDate(env));
   const rows = await env.DB.prepare(
     `SELECT invite_id, role, created_at, expires_at, redeemed_at, cancelled_at
      FROM invitations
      WHERE created_by_account_id = ? AND role = 'member'
-     ORDER BY created_at DESC LIMIT 100`,
+     ORDER BY CASE WHEN redeemed_at IS NULL AND cancelled_at IS NULL AND expires_at >= ? THEN 0 ELSE 1 END,
+              created_at DESC`,
   )
-    .bind(auth.accountId)
+    .bind(auth.accountId, serverNow)
     .all<{
       invite_id: string;
       role: string;
@@ -94,6 +96,7 @@ export async function handleAdminListInvites(
     env,
     200,
     {
+      serverNow,
       invites: rows.results.map((r) => ({
         inviteId: r.invite_id,
         role: "Member",
@@ -129,10 +132,11 @@ export async function handleAdminCancelInvite(
   const res = await env.DB.prepare(
     `UPDATE invitations
      SET cancelled_at = ?
-     WHERE invite_id = ? AND role = 'member' AND redeemed_at IS NULL AND cancelled_at IS NULL
+     WHERE invite_id = ? AND role = 'member' AND created_by_account_id = ?
+       AND redeemed_at IS NULL AND cancelled_at IS NULL AND expires_at >= ?
        AND EXISTS (SELECT 1 FROM accounts WHERE account_id = ? AND is_admin = 1 AND enabled = 1)`,
   )
-    .bind(nowStr, parsed.data.inviteId.toLowerCase(), auth.accountId)
+    .bind(nowStr, parsed.data.inviteId.toLowerCase(), auth.accountId, nowStr, auth.accountId)
     .run();
 
   if ((res.meta.changes ?? 0) !== 1) {

@@ -29,7 +29,7 @@ import {
   type vault_domain_LockTimerPolicy,
   type vault_domain_SignOutCheckResult,
 } from "../../../generated/ak0/ClientCore/ClientCore.ts";
-import { IdbAccountStore, type BackupReminderMeta } from "../adapters/idb.ts";
+import { IdbAccountStore, type BackupReminderMeta, type UnlockProfile } from "../adapters/idb.ts";
 import { deriveArgon2idDisposable } from "../adapters/kdf.ts";
 import {
   VaultRuntime,
@@ -43,9 +43,13 @@ import {
  * inside the worker isolate; runs A24 60s polling and wall-clock idle lock checks.
  */
 
+import type { AccessRequest, AccessResult } from "../access.ts";
+
 export type WorkerCommand =
+  | { readonly type: "access"; readonly requestId: number; readonly epoch: number; readonly request: AccessRequest }
   | {
       readonly type: "init";
+      readonly isAdmin?: boolean;
       readonly apiBaseUrl: string;
       readonly accountId: string;
       readonly deviceAuthId: string;
@@ -81,6 +85,8 @@ export type WorkerCommand =
       readonly existingAccountId?: string;
     }
   | { readonly type: "unlock"; readonly password: string; readonly memoryKib?: number }
+  | { readonly type: "change_password"; readonly requestId: number; readonly currentPassword: string;
+      readonly newPassword: string; readonly confirmPassword: string }
   | { readonly type: "lock" }
   | { readonly type: "set_online"; readonly online: boolean }
   | { readonly type: "sync_now" }
@@ -113,7 +119,7 @@ export type WorkerCommand =
   | { readonly type: "list_selectable_banks"; readonly currentCardBankId: string | null }
   | { readonly type: "generate_password"; readonly options: crypto_format_PasswordGenOptions }
   | { readonly type: "clear_password_preview" }
-  | { readonly type: "set_lock_policy"; readonly policy: vault_domain_LockTimerPolicy }
+  | { readonly type: "set_lock_policy"; readonly requestId: number; readonly policy: vault_domain_LockTimerPolicy }
   | { readonly type: "user_activity" }
   | { readonly type: "visibility_hidden" }
   | { readonly type: "visibility_visible" }
@@ -182,7 +188,7 @@ export type WorkerCommand =
       readonly environmentId?: string;
     }
   | { readonly type: "device_auth_disable" }
-  | { readonly type: "device_auth_unlock_begin"; readonly environmentVerified: boolean }
+  | { readonly type: "device_auth_unlock_begin"; readonly requestId: number; readonly environmentVerified: boolean }
   | {
       readonly type: "device_auth_unlock_complete";
       readonly prfOutputB64: Base64Bytes;
@@ -196,9 +202,15 @@ export type WorkerCommand =
     };
 
 export type WorkerMessage =
+  | { readonly type: "access_result"; readonly requestId: number; readonly result: AccessResult }
+  | { readonly type: "automatic_lock"; readonly epoch: number; readonly onReturn: boolean }
+  | { readonly type: "lock_policy_result"; readonly requestId: number; readonly ok: boolean }
+  | { readonly type: "password_result"; readonly requestId: number; readonly ok: boolean; readonly code?: string;
+      readonly quickUnlockDisabled?: boolean; readonly profile?: UnlockProfile }
   | { readonly type: "mutation_result"; readonly requestId: number; readonly ok: boolean; readonly code?: string }
   | {
       readonly type: "state";
+      readonly isAdmin?: boolean;
       readonly ready?: boolean;
       readonly online?: boolean;
       readonly state: ClientState;
@@ -325,6 +337,7 @@ export type WorkerMessage =
     }
   | {
       readonly type: "device_auth_unlock_challenge";
+      readonly requestId: number;
       readonly ok: boolean;
       readonly credentialIdB64?: Base64Bytes;
       readonly prfSaltB64?: Base64Bytes;
@@ -341,6 +354,7 @@ export type WorkerMessage =
     }
   | {
       readonly type: "auth_completed";
+      readonly isAdmin?: boolean;
       readonly accountId: string;
       readonly username: string;
       readonly deviceAuthId: string;
@@ -370,6 +384,13 @@ let currentKdfConfig: {
   readonly parallelism: number;
   readonly wrappedVaultKey: protocol_EncryptedEnvelope;
 } | null = null;
+
+function kdfConfig(profile: UnlockProfile) {
+  return {
+    saltB64: profile.kdfSalt, memoryKib: profile.kdfMemoryKib, iterations: profile.kdfIterations,
+    parallelism: profile.kdfParallelism, wrappedVaultKey: profile.wrappedVaultKey,
+  };
+}
 
 async function ensureWasmLoaded(clientWasmUrl: string, kdfWasmUrl: string): Promise<{ core: ClientCore; kdfBytes: ArrayBuffer }> {
   if (!core || !kdfBytes) {
@@ -424,6 +445,13 @@ function scheduleNextPoll(): void {
   }, delay);
 }
 
+function reportExpiry(action: vault_domain_LockTimerAction, onReturn = false): boolean {
+  if (!runtime || (action !== "LockIdleExpired" && action !== "LockBackgroundExpired")) return false;
+  stopTimers();
+  self.postMessage({ type: "automatic_lock", epoch: runtime.getState().sessionEpoch, onReturn } satisfies WorkerMessage);
+  return true;
+}
+
 function startTimers(): void {
   stopTimers();
   if (!runtime || !runtime.isUnlockedInMemory()) return;
@@ -433,24 +461,22 @@ function startTimers(): void {
       stopTimers();
       return;
     }
-    const action = runtime.checkIdleTimer();
-    if (action === "LockIdleExpired" || action === "LockBackgroundExpired") {
-      stopTimers();
-      await runtime.whenIdle();
-      await postFullView();
-    }
-  }, 5_000);
+    if (reportExpiry(runtime.checkIdleTimer())) await postFullView();
+  }, 1_000);
 }
 
 function postSnapshot(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>): void {
   if (!runtime || !initialLoadGate.mayPublish(runtime)) return;
+  const profile = runtime.getUnlockProfile();
+  if (profile) currentKdfConfig = kdfConfig(profile);
   if (!runtime.isUnlockedInMemory()) {
     lastSearch = { searchText: "", typeFilter: null, favoritesOnly: false };
   }
   const msg: WorkerMessage = {
     type: "state",
     state: runtime.getState(),
-    unlocked: runtime.isUnlockedInMemory(),
+    isAdmin: runtime.adminRole,
+    unlocked: runtime.isUnlockedInMemory() && (runtime.getState().mode === "Unlocked" || runtime.getState().mode === "RestoreReadOnly"),
     privacyHidden: runtime.isPrivacyHidden(),
     backupCovered: runtime.isBackupCovered(),
     lockPolicy: runtime.getLockPolicy(),
@@ -558,6 +584,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         }),
       });
       const regBody = (await regResp.json().catch(() => ({}))) as {
+        isAdmin?: boolean;
         code?: string;
         accountId?: string;
         username?: string;
@@ -618,6 +645,8 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         },
       });
       runtime.localKdfSaltB64 = saltRes.value;
+      runtime.localKdfParams = { memoryKib: kdfMemoryKib, iterations: kdfIterations, parallelism: kdfParallelism };
+      runtime.adminRole = regBody.isAdmin;
       runtime.localWrappedVaultKey = wrappedRes.value;
       runtime.unlockWithVaultKey(vkRes.value);
       await runtime.hydrateUnlockedCache();
@@ -627,6 +656,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         type: "auth_completed",
         accountId: currentAccountId,
         username: regBody.username ?? cmd.username.trim(),
+        isAdmin: runtime.adminRole,
         deviceAuthId: regBody.deviceAuthId,
         apiBaseUrl,
         bearerToken: regBody.token,
@@ -646,6 +676,10 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
     }
 
     if (cmd.type === "online_sign_in") {
+      if (runtime?.getState().pendingOp?.opKind === "PasswordChange") {
+        self.postMessage({ type: "error", code: "password_change_unknown_locked" } satisfies WorkerMessage);
+        return;
+      }
       stopTimers();
       const { core: loadedCore, kdfBytes: loadedKdf } = await ensureWasmLoaded(
         cmd.clientWasmUrl,
@@ -700,6 +734,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         }),
       });
       const loginBody = (await loginResp.json().catch(() => ({}))) as {
+        isAdmin?: boolean;
         code?: string;
         accountId?: string;
         username?: string;
@@ -749,6 +784,10 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       };
       const store = new IdbAccountStore(currentAccountId);
       const meta = await store.getMeta();
+      if (meta.pendingOp?.ticket.opKind === "PasswordChange" || meta.mode === "Wiping") {
+        self.postMessage({ type: "error", code: meta.mode === "Wiping" ? "edits_blocked" : "password_change_unknown_locked" } satisfies WorkerMessage);
+        return;
+      }
       const outbox = await store.readOutbox(1000);
       const outboxMaxSeq = outbox.reduce((m, r) => (r.seq > m ? r.seq : m), 0);
       const initialState: ClientState = {
@@ -791,9 +830,14 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       // B1: gate BEFORE publishing the runtime so no intermediate state reaches the UI.
       if (loadKind === "initial") initialLoadGate.begin(signInRuntime);
       else initialLoadGate.clear();
+      signInRuntime.adminRole = loginBody.isAdmin;
       runtime = signInRuntime;
       runtime.localKdfSaltB64 = paramsBody.kdfSalt;
+      runtime.localKdfParams = { memoryKib: kdfMemoryKib, iterations: kdfIterations, parallelism: kdfParallelism };
       runtime.localWrappedVaultKey = loginBody.wrappedVaultKey;
+      if (loadKind === "existing") {
+        await store.persistPendingOp(meta.pendingOp, "Locked", runtime.getUnlockProfile());
+      }
       await runtime.setLockPolicy(await store.getLockPolicy());
       await runtime.hydrateDeviceAuthState();
       runtime.unlockWithVaultKey(unwrapped.value);
@@ -823,6 +867,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         type: "auth_completed",
         accountId: currentAccountId,
         username: loginBody.username ?? cmd.username.trim(),
+        isAdmin: runtime.adminRole,
         deviceAuthId: loginBody.deviceAuthId,
         apiBaseUrl,
         bearerToken: loginBody.token,
@@ -843,6 +888,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
 
     if (cmd.type === "init") {
       stopTimers();
+      if (runtime?.isUnlockedInMemory()) runtime.lock();
       initialLoadGate.clear();
       await ensureWasmLoaded(cmd.clientWasmUrl, cmd.kdfWasmUrl);
       currentAccountId = cmd.accountId;
@@ -859,18 +905,26 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
 
       const store = new IdbAccountStore(cmd.accountId);
       const meta = await store.getMeta();
+      // The window can still have the pre-change profile after a crash or a lost response.
+      const saved = meta.unlockProfile;
+      const otherDevice = saved && (saved.accountId !== cmd.accountId || saved.deviceAuthId !== cmd.deviceAuthId);
+      const useSaved = saved && !otherDevice && saved.passwordVersion >= (cmd.passwordVersion ?? 1);
+      if (useSaved) currentKdfConfig = kdfConfig(saved);
+      const pendingPassword = meta.pendingOp?.ticket.opKind === "PasswordChange";
       const outbox = await store.readOutbox(1000);
       const outboxMaxSeq = outbox.reduce((m, r) => (r.seq > m ? r.seq : m), 0);
 
       const initialState: ClientState = {
         accountId: cmd.accountId,
         deviceAuthId: cmd.deviceAuthId,
-        mode: meta.mode === "Unlocked" ? "Locked" : meta.mode,
+        mode: meta.mode === "Wiping" || meta.mode === "DisabledLocked" ? meta.mode
+          : otherDevice ? "RequiresOnlineSignIn" : pendingPassword ? "PasswordChangeUnknown"
+          : meta.mode === "Unlocked" ? "Locked" : meta.mode,
         sessionEpoch: 1,
         generation: meta.generation,
         lastSeq: meta.lastSeq,
         latestSavedServerSeq: meta.latestSavedServerSeq,
-        passwordVersion: cmd.passwordVersion ?? 1,
+        passwordVersion: useSaved ? saved.passwordVersion : cmd.passwordVersion ?? 1,
         clientSyncVersion: 1,
         syncPausedUpdate: false,
         activeSyncOpId: null,
@@ -900,13 +954,21 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           } satisfies WorkerMessage);
         },
       });
+      runtime.adminRole = cmd.isAdmin;
       if (currentKdfConfig) {
         runtime.localKdfSaltB64 = currentKdfConfig.saltB64;
+        const { memoryKib, iterations, parallelism } = currentKdfConfig;
+        runtime.localKdfParams = { memoryKib, iterations, parallelism };
         runtime.localWrappedVaultKey = currentKdfConfig.wrappedVaultKey;
       }
       await runtime.setLockPolicy(await store.getLockPolicy());
       await runtime.hydrateDeviceAuthState();
       postSnapshot({ ready: true });
+      if (pendingPassword && runtime.getState().mode === "PasswordChangeUnknown" && self.navigator?.onLine !== false) {
+        runtime.triggerSyncNow();
+        await runtime.whenIdle();
+        await postFullView();
+      }
       return;
     }
 
@@ -921,7 +983,40 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
     }
 
     switch (cmd.type) {
+      case "change_password": {
+        const owner = runtime;
+        const reply = (code?: string, profile?: UnlockProfile, quickUnlockDisabled?: boolean) => {
+          if (runtime !== owner) return;
+          self.postMessage({ type: "password_result", requestId: cmd.requestId,
+            ok: !code, code, profile, quickUnlockDisabled } satisfies WorkerMessage);
+        };
+        if (cmd.newPassword !== cmd.confirmPassword) return reply("passwords_do_not_match");
+        if (!currentKdfConfig) return reply("password_changed_sign_in_required");
+        const { saltB64, memoryKib, iterations, parallelism } = currentKdfConfig;
+        const params = { memoryKib, iterations, parallelism };
+        const enrolled = owner.isDeviceAuthEnrolled();
+        try {
+          const result = await owner.changeMasterPassword({ currentPassword: cmd.currentPassword,
+            newPassword: cmd.newPassword, currentKdfSaltB64: saltB64, currentKdfParams: params,
+            newKdfParams: params, kdfWasmSource: kdfBytes });
+          if (!result.ok) reply(result.code);
+          else if (result.outcome === "Committed") reply(undefined, owner.getUnlockProfile(), enrolled);
+          else if (result.outcome === "StillUnknown") reply("password_change_unknown_locked");
+          else if (result.outcome === "Superseded") reply("password_changed_sign_in_required");
+          else reply(result.code ?? "password_change_failed");
+        } catch {
+          reply("password_change_failed");
+        }
+        if (owner === runtime) await postFullView();
+        return;
+      }
       case "unlock": {
+        const owner = runtime;
+        const { sessionEpoch, mode, pendingOp } = owner.getState();
+        if (mode !== "Locked" || pendingOp?.opKind === "PasswordChange") {
+          self.postMessage({ type: "error", code: "unlock_blocked_by_mode" } satisfies WorkerMessage);
+          return;
+        }
         const salt = currentKdfConfig
           ? base64ToBytes(currentKdfConfig.saltB64)
           : new TextEncoder().encode(currentAccountId.slice(0, 16));
@@ -930,6 +1025,10 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           iterations: currentKdfConfig?.iterations ?? 2,
           parallelism: currentKdfConfig?.parallelism ?? 1,
         });
+        if (runtime !== owner || owner.getState().sessionEpoch !== sessionEpoch || owner.getState().mode !== "Locked") {
+          kdf.key.fill(0);
+          return;
+        }
         const kekRes = core.deriveAccountKek(bytesToBase64(kdf.key), currentAccountId);
         kdf.key.fill(0);
         if (!kekRes.ok) {
@@ -1001,6 +1100,15 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           favoritesOnly: cmd.favoritesOnly,
         };
         await postFullView();
+        return;
+      }
+
+      case "access": {
+        const owner = runtime;
+        const result = await owner.requestAccess(cmd.request, cmd.epoch,
+          () => owner === runtime && initialLoadGate.mayPublish(owner), kdfBytes, currentKdfConfig);
+        if (owner !== runtime || owner.getState().sessionEpoch !== cmd.epoch || !owner.isUnlockedInMemory()) return;
+        self.postMessage({ type: "access_result", requestId: cmd.requestId, result } satisfies WorkerMessage);
         return;
       }
 
@@ -1131,25 +1239,22 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "set_lock_policy": {
-        const res = await runtime.setLockPolicy(cmd.policy);
-        if (!res.ok) {
-          self.postMessage({ type: "error", code: res.code } satisfies WorkerMessage);
-          return;
-        }
+        const owner = runtime;
+        const ok = owner.isUnlockedInMemory() && (await owner.setLockPolicy(cmd.policy)).ok;
+        if (runtime !== owner) return;
         postSnapshot();
+        self.postMessage({ type: "lock_policy_result", requestId: cmd.requestId, ok } satisfies WorkerMessage);
         return;
       }
 
       case "user_activity": {
-        runtime.recordUserActivity();
+        reportExpiry(runtime.recordUserActivity());
         return;
       }
 
       case "visibility_hidden": {
         const action = runtime.onVisibilityHidden();
-        if (action === "LockBackgroundExpired" || action === "LockIdleExpired") {
-          stopTimers();
-        }
+        reportExpiry(action);
         self.postMessage({
           type: "visibility_result",
           action,
@@ -1161,20 +1266,18 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "visibility_visible": {
-        const action = runtime.onVisibilityVisible();
-        await runtime.whenIdle();
-        if (action === "LockBackgroundExpired" || action === "LockIdleExpired") {
-          stopTimers();
-        } else if (runtime.isUnlockedInMemory()) {
-          startTimers();
-        }
+        const owner = runtime;
+        const action = owner.onVisibilityVisible();
+        if (!reportExpiry(action, true) && owner.isUnlockedInMemory()) startTimers();
         self.postMessage({
           type: "visibility_result",
           action,
           unlocked: runtime.isUnlockedInMemory(),
           privacyHidden: runtime.isPrivacyHidden(),
         } satisfies WorkerMessage);
-        await postFullView();
+        // Do not hold the privacy cover waiting for the network on a brief return.
+        await owner.whenIdle();
+        if (runtime === owner) await postFullView();
         return;
       }
 
@@ -1453,14 +1556,14 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         const res = await runtime.getDeviceAuthChallenge("UnlockOffline", cmd.environmentVerified);
         if (res.ok) {
           self.postMessage({
-            type: "device_auth_unlock_challenge",
+            type: "device_auth_unlock_challenge", requestId: cmd.requestId,
             ok: true,
             credentialIdB64: res.credentialIdB64,
             prfSaltB64: res.prfSaltB64,
           } satisfies WorkerMessage);
         } else {
           self.postMessage({
-            type: "device_auth_unlock_challenge",
+            type: "device_auth_unlock_challenge", requestId: cmd.requestId,
             ok: false,
             code: res.code,
           } satisfies WorkerMessage);

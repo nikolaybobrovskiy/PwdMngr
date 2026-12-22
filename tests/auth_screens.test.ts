@@ -46,6 +46,35 @@ test('invite validates Unicode password and clears credentials on back', async (
   find(root, 'Back').click(); assert.equal(c.passInput.value, ''); assert.equal(c.authInviteInput.value, ''); assert.equal(repeat.value, '');
 });
 
+test('B22: invitation links prefill registration only when signed out; back drops the code', async () => {
+  const { createAuthScreens } = await import('../web/src/ui/authScreens.ts');
+  const c = controls(); const ui = createAuthScreens({ ...c, i18n: { getLocale: () => 'en' } } as any);
+  const root = ui.element as unknown as Element;
+  const invite = crypto.randomUUID();
+  ui.update(base);
+  ui.openInvitation(invite);
+  assert.ok(visible(c.authInviteInput) && c.authInviteInput.value === invite, 'expected registration with selected invite');
+  assert.equal(c.registerInviteBtn.disabled, true);
+  find(root, 'Back')!.click();
+  assert.equal(c.authInviteInput.value, '');
+  ui.update({ ...base, mode: 'unlock' });
+  ui.openInvitation(invite);
+  assert.ok(!visible(c.authInviteInput) && !c.authInviteInput.value);
+});
+
+test('B20: reauthorization uses the fixed login name and no device-only action', async () => {
+  const { createAuthScreens } = await import('../web/src/ui/authScreens.ts');
+  const c = controls(); const ui = createAuthScreens({ ...c, i18n: { getLocale: () => 'en' } } as any);
+  const fixed = { ...base, mode: 'reauth' as const, username: 'owner', deviceAuth: true };
+  ui.update(fixed);
+  assert.equal(c.authUserInput.value, 'owner');
+  assert.equal((c.authUserInput as unknown as HTMLInputElement).readOnly, true);
+  assert.ok(!visible(c.unlockDeviceAuthBtn));
+  ui.update({ ...base, mode: 'start' });
+  assert.equal(c.authUserInput.value, '');
+  assert.equal((c.authUserInput as unknown as HTMLInputElement).readOnly, false);
+});
+
 test('mode, busy, offline, locale and device gates update', async () => {
   const { createAuthScreens } = await import('../web/src/ui/authScreens.ts');
   let locale = 'en'; const c = controls(); const ui = createAuthScreens({ ...c, i18n: { getLocale: () => locale } } as any);

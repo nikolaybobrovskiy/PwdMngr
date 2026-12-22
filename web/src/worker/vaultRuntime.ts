@@ -48,6 +48,7 @@ import {
   type AccountStore,
   type BackupReminderMeta,
   type SignedPendingOp,
+  type UnlockProfile,
   type StoredDraftRecord,
   type StoredEntryRecord,
 } from "../adapters/idb.ts";
@@ -57,6 +58,8 @@ import {
   type CardOcrEngineResult,
   type CardOcrImageBuffer,
 } from "../adapters/cardOcr.ts";
+import type { AccessRequest, AccessResult } from "../access.ts";
+import { executeAccess } from "./accessService.ts";
 import type { StoredDeviceAuthEnrollment } from "../adapters/deviceAuth.ts";
 import { deriveArgon2idDisposable, type KdfParams } from "../adapters/kdf.ts";
 
@@ -177,6 +180,7 @@ export class VaultRuntime {
   private pendingSignature: string | null = null;
   private deviceAuthEnrolled = false;
   public localKdfSaltB64: Base64Bytes | null = null;
+  public localKdfParams: KdfParams | null = null;
   public localWrappedVaultKey: protocol_EncryptedEnvelope | null = null;
   public readonly notifications: string[] = [];
 
@@ -290,6 +294,17 @@ export class VaultRuntime {
     return this.state;
   }
 
+  getUnlockProfile(): UnlockProfile | undefined {
+    const params = this.localKdfParams;
+    if (!params || !this.localKdfSaltB64 || !this.localWrappedVaultKey) return undefined;
+    const { accountId, deviceAuthId, passwordVersion } = this.state;
+    return {
+      accountId, deviceAuthId, passwordVersion, kdfSalt: this.localKdfSaltB64,
+      kdfMemoryKib: params.memoryKib, kdfIterations: params.iterations, kdfParallelism: params.parallelism,
+      wrappedVaultKey: this.localWrappedVaultKey,
+    };
+  }
+
   isUnlockedInMemory(): boolean {
     return this.vaultKeyB64 !== null;
   }
@@ -317,6 +332,7 @@ export class VaultRuntime {
 
   /** Supply decrypted vault key (from disposable KDF unwrap) and transition Locked -> Unlocked. */
   unlockWithVaultKey(vaultKeyB64: Base64Bytes): ClientState {
+    if (this.getState().mode !== "Locked" || this.state.pendingOp?.opKind === "PasswordChange") return this.state;
     this.vaultKeyB64 = vaultKeyB64;
     this.dispatch({ kind: "UnlockSucceeded" });
     if (this.state.mode !== "Unlocked" && this.state.mode !== "RestoreReadOnly") {
@@ -396,6 +412,9 @@ export class VaultRuntime {
   }
 
   triggerSync(): void {
+    // Resolving a ticket can cancel it. Never race that request against the live submission.
+    if (this.state.pendingOp?.opKind === "PasswordChange" &&
+        (this.state.mode === "Unlocked" || this.state.mode === "Locked")) return;
     this.dispatch({ kind: "SyncTriggered", online: this.online });
   }
 
@@ -562,10 +581,16 @@ export class VaultRuntime {
     readonly kdfWasmSource: BufferSource | WebAssembly.Module;
     readonly faults?: PasswordChangeFaultOptions;
   }): Promise<
-    | { readonly ok: true; readonly ticket: protocol_OpTicket; readonly signature: string; readonly outcome: protocol_OpOutcomeKind }
+    | { readonly ok: true; readonly ticket: protocol_OpTicket; readonly signature: string; readonly outcome: protocol_OpOutcomeKind; readonly code?: string }
     | { readonly ok: false; readonly code: string }
   > {
     if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
+    if (!this.online) return { ok: false, code: "offline" };
+    const { sessionEpoch: epoch, generation, passwordVersion, deviceAuthId } = this.state;
+    const current = () => this.online && this.vaultKeyB64 && this.state.sessionEpoch === epoch &&
+      this.state.deviceAuthId === deviceAuthId && this.state.passwordVersion === passwordVersion &&
+      this.state.generation === generation && this.state.mode === "Unlocked" && !this.state.syncPausedUpdate;
+    if (!current() || this.state.pendingOp) return { ok: false, code: "edits_blocked" };
     // A40: validate new password offline BEFORE touching network
     const pwPolicy = this.core.checkMasterPassword(opts.newPassword);
     if (!pwPolicy.ok) {
@@ -579,9 +604,13 @@ export class VaultRuntime {
       "POST",
       "/api/ops/ticket",
       { opKind: "PasswordChange" },
-    );
-    if (!ticketResp.ok) return { ok: false, code: `ticket_failed_${ticketResp.status}` };
+      AbortSignal.timeout(30_000),
+    ).catch(() => null);
+    if (!ticketResp?.ok || !ticketResp.data) return { ok: false, code: "unavailable" };
     const { ticket, signature } = ticketResp.data;
+    if (!current() || !signature || ticket?.opKind !== "PasswordChange" || !ticket.opId ||
+        ticket.basePasswordVersion !== passwordVersion || ticket.accountId !== this.state.accountId ||
+        ticket.baseGeneration !== generation) return { ok: false, code: "edits_blocked" };
     const nextPwVer = ticket.basePasswordVersion + 1;
 
     // Fresh current-password verifier (A13)
@@ -609,6 +638,9 @@ export class VaultRuntime {
     );
     const newKdfB64 = bytesToBase64(newKdf.key);
     newKdf.key.fill(0);
+    if (!current() || this.state.pendingOp || this.state.activeSyncOpId != null) {
+      return { ok: false, code: "edits_blocked" };
+    }
     const newKek = this.core.deriveAccountKek(newKdfB64, this.state.accountId);
     const newVerifier = this.core.deriveAccountAuthVerifier(newKdfB64, this.state.accountId);
     if (!newKek.ok || !newVerifier.ok) return { ok: false, code: "new_kdf_failed" };
@@ -624,24 +656,19 @@ export class VaultRuntime {
     // Persist pendingOp BEFORE submission so timeout/crash enters A43!
     this.pendingSignature = signature;
     this.dispatch({ kind: "PasswordChangeSubmitted", ticket });
-    await this.whenIdle();
+    const persisted = await this.whenIdle().then(() => true, () => false);
 
     const opId = this.state.nextOpSeq;
-    const epoch = this.state.sessionEpoch;
-
-    if (opts.faults?.dropBeforeSubmit) {
-      this.dispatch({
-        kind: "PasswordChangeReply",
-        opId,
-        epoch,
-        outcome: "StillUnknown",
-        newPasswordVersion: null,
-      });
-      await this.whenIdle();
-      return { ok: true, ticket, signature, outcome: "StillUnknown" };
+    const ownsTicket = () => this.getState().pendingOp?.opId === ticket.opId &&
+      this.state.deviceAuthId === deviceAuthId && (this.state.mode === "Unlocked" || this.state.mode === "Locked");
+    if (!ownsTicket()) return { ok: false, code: "edits_blocked" };
+    if (!current() || !persisted) {
+      this.dispatch({ kind: "PasswordChangeReply", opId, epoch, outcome: "DefinitivelyNotCommitted", newPasswordVersion: null });
+      await this.whenIdle().catch(() => undefined);
+      return { ok: false, code: persisted ? "edits_blocked" : "local_storage_error" };
     }
 
-    const resp = await this.apiJson<{
+    const resp = opts.faults?.dropBeforeSubmit ? null : await this.apiJson<{
       outcome?: protocol_OpOutcomeKind;
       newPasswordVersion?: number | null;
       code?: string;
@@ -655,23 +682,16 @@ export class VaultRuntime {
       newKdfIterations: opts.newKdfParams.iterations,
       newKdfParallelism: opts.newKdfParams.parallelism,
       newWrappedVaultKey: newWrapped.value,
-    });
+    }, AbortSignal.timeout(30_000)).catch(() => null);
 
-    if (opts.faults?.dropReplyAfterCommit) {
-      this.dispatch({
-        kind: "PasswordChangeReply",
-        opId,
-        epoch,
-        outcome: "StillUnknown",
-        newPasswordVersion: null,
-      });
-      await this.whenIdle();
-      return { ok: true, ticket, signature, outcome: "StillUnknown" };
-    }
-
-    const outcome: protocol_OpOutcomeKind = resp.data?.outcome ?? "StillUnknown";
+    if (!ownsTicket()) return { ok: false, code: "edits_blocked" };
+    const data = opts.faults?.dropReplyAfterCommit ? null : resp?.data;
+    const outcome: protocol_OpOutcomeKind = data?.outcome === "Committed" && resp?.ok && data.newPasswordVersion === nextPwVer
+      ? "Committed" : data?.outcome === "DefinitivelyNotCommitted" || data?.outcome === "Superseded"
+        ? data.outcome : "StillUnknown";
     if (outcome === "Committed") {
       this.localKdfSaltB64 = newSaltRes.value;
+      this.localKdfParams = opts.newKdfParams;
       this.localWrappedVaultKey = newWrapped.value;
     }
     this.dispatch({
@@ -679,10 +699,15 @@ export class VaultRuntime {
       opId,
       epoch,
       outcome,
-      newPasswordVersion: resp.data?.newPasswordVersion ?? null,
+      newPasswordVersion: outcome === "Committed" ? nextPwVer : null,
     });
+    if (outcome === "Superseded") {
+      this.pendingSignature = null;
+      await this.enqueueStorage(() => this.store.persistPendingOp(null, "RequiresOnlineSignIn"));
+    }
     await this.whenIdle();
-    return { ok: true, ticket, signature, outcome };
+    return { ok: true, ticket, signature, outcome,
+      ...(data?.code === "invalid_current_password" ? { code: "invalid_current_password" } : {}) };
   }
 
   /** Complete fresh online sign-in recovery after A42 PasswordVersionChanged or B8 DisabledLocked. */
@@ -695,6 +720,7 @@ export class VaultRuntime {
     readonly kdfSaltB64?: Base64Bytes;
     readonly wrappedVaultKey?: protocol_EncryptedEnvelope;
   }): ClientState {
+    if (this.state.pendingOp?.opKind === "PasswordChange") return this.state;
     this.bearerToken = opts.newToken;
     this.vaultKeyB64 = opts.vaultKeyB64;
     if (opts.kdfSaltB64) this.localKdfSaltB64 = opts.kdfSaltB64;
@@ -1233,11 +1259,17 @@ export class VaultRuntime {
   ): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string }> {
     const validated = this.core.validateVaultLockPolicy(policy);
     if (!validated.ok) return { ok: false, code: validated.error };
-    this.lockPolicy = validated.value;
+    let saved = false;
     await this.enqueueStorage(async () => {
-      await this.store.setLockPolicy(validated.value);
+      try {
+        await this.store.setLockPolicy(validated.value);
+        this.lockPolicy = validated.value;
+        saved = true;
+      } catch {
+        // Keep the last durable timeout instead of silently extending it for this session.
+      }
     });
-    return { ok: true };
+    return saved ? { ok: true } : { ok: false, code: "lock_policy_storage_error" };
   }
 
   isPrivacyHidden(): boolean {
@@ -1245,9 +1277,12 @@ export class VaultRuntime {
   }
 
   /** Record genuine user interaction (NEVER called by sync polling — A24). */
-  recordUserActivity(nowMs?: number): void {
-    if (!this.vaultKeyB64) return;
-    this.lastUserActivityMs = nowMs ?? this.now().getTime();
+  recordUserActivity(nowMs?: number): vault_domain_LockTimerAction {
+    const now = nowMs ?? this.now().getTime();
+    // A throttled or sleeping tab may deliver the next keypress before the timer tick.
+    const action = this.checkIdleTimer(now);
+    if (this.vaultKeyB64 && !this.privacyHidden) this.lastUserActivityMs = now;
+    return action;
   }
 
   /** B12/R7: Immediately hide secrets and discard transient generator previews / active OCR on app switch. */
@@ -1266,7 +1301,7 @@ export class VaultRuntime {
       return "StayUnlocked";
     }
     this.privacyHidden = true;
-    this.hiddenSinceMs = t;
+    this.hiddenSinceMs ??= t;
     const action = this.core.evaluateVaultLockTimers(
       this.lockPolicy,
       {
@@ -1389,16 +1424,18 @@ export class VaultRuntime {
     readonly kdfSaltB64?: Base64Bytes;
     readonly kdfParams?: KdfParams;
   }): Promise<boolean> {
-    if (!this.vaultKeyB64) return false;
+    if (!this.vaultKeyB64 || this.state.pendingOp?.opKind === "PasswordChange") return false;
+    const { sessionEpoch, passwordVersion } = this.state;
     const saltBytes = opts.kdfSaltB64
       ? base64ToBytes(opts.kdfSaltB64)
       : this.localKdfSaltB64
         ? base64ToBytes(this.localKdfSaltB64)
         : new TextEncoder().encode(this.state.accountId.slice(0, 16));
-    const params: KdfParams = opts.kdfParams ?? { memoryKib: 32768, iterations: 2, parallelism: 1 };
+    const params: KdfParams = opts.kdfParams ?? this.localKdfParams ?? { memoryKib: 32768, iterations: 2, parallelism: 1 };
     const kdf = await deriveArgon2idDisposable(opts.kdfWasmSource, opts.password, saltBytes, params);
     const kdfB64 = bytesToBase64(kdf.key);
     kdf.key.fill(0);
+    if (this.state.sessionEpoch !== sessionEpoch || this.state.passwordVersion !== passwordVersion) return false;
     const kekRes = this.core.deriveAccountKek(kdfB64, this.state.accountId);
     if (!kekRes.ok) return false;
     if (this.localWrappedVaultKey) {
@@ -1433,6 +1470,7 @@ export class VaultRuntime {
     | { readonly ok: true; readonly exported: backup_format_BackupExportResult }
     | { readonly ok: false; readonly code: string } {
     if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
+    if (this.state.pendingOp?.opKind === "PasswordChange") return { ok: false, code: "edits_blocked" };
     if (!opts.freshAuthVerified) return { ok: false, code: "fresh_auth_required" };
     if (!opts.plaintextWarningAccepted) return { ok: false, code: "plaintext_warning_required" };
     if (this.hasMissingCardBank()) return { ok: false, code: "backup_missing_bank" };
@@ -1470,6 +1508,10 @@ export class VaultRuntime {
   > {
     if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
     if (!opts.freshAuthVerified) return { ok: false, code: "fresh_auth_required" };
+    const { sessionEpoch, passwordVersion } = this.state;
+    const blocked = () => !this.vaultKeyB64 || this.state.sessionEpoch !== sessionEpoch ||
+      this.state.passwordVersion !== passwordVersion || this.state.pendingOp?.opKind === "PasswordChange";
+    if (blocked()) return { ok: false, code: "edits_blocked" };
     const pwCheck = this.core.checkNewBackupPassword(opts.filePassword, opts.confirmFilePassword);
     if (!pwCheck.ok) return { ok: false, code: pwCheck.error };
     if (this.hasMissingCardBank()) return { ok: false, code: "backup_missing_bank" };
@@ -1487,6 +1529,7 @@ export class VaultRuntime {
     kdf.key.fill(0);
 
     const nowStr = opts.nowUtc ?? this.isoNow();
+    if (blocked()) return { ok: false, code: "edits_blocked" };
     // A pull may have changed a bank while the asynchronous file key was derived.
     if (this.hasMissingCardBank()) return { ok: false, code: "backup_missing_bank" };
     const res = this.core.exportVaultBackupEncrypted(
@@ -2300,10 +2343,11 @@ export class VaultRuntime {
         const currentStatus = ev.kind === "StatusCheckResult" && ev.opId === this.state.activeSyncOpId;
         const out = this.core.clientStep(this.state, ev);
         this.state = out.nextState;
-        this.onStateChange?.(this.state);
         for (const eff of out.effects) {
           this.handleEffect(eff, ev);
         }
+        // Never publish the next locked mode with the previous in-memory key still installed.
+        this.onStateChange?.(this.state);
         // A no-change status is final only if the core scheduled no more work.
         if (currentStatus && ev.kind === "StatusCheckResult" && !ev.networkError &&
             ev.snapshot?.status === "Active" && ev.snapshot.activeGeneration === this.state.generation &&
@@ -2318,9 +2362,9 @@ export class VaultRuntime {
 
   private track(promise: Promise<void>): void {
     this.inflightTasks.add(promise);
-    promise.finally(() => {
-      this.inflightTasks.delete(promise);
-    });
+    // whenIdle observes the original rejection. Do not fork another rejected promise via finally.
+    const cleanup = () => this.inflightTasks.delete(promise);
+    void promise.then(cleanup, cleanup);
   }
 
   private enqueueStorage(fn: () => Promise<void>): Promise<void> {
@@ -2590,16 +2634,22 @@ export class VaultRuntime {
         });
         return;
 
-      case "PersistPendingOp":
+      case "PersistPendingOp": {
+        const profile = (event.kind === "PasswordChangeReply" ||
+          (event.kind === "ResolvePendingOpReply" && event.newPasswordVersion != null)) && event.outcome === "Committed"
+          ? this.getUnlockProfile() : undefined;
         this.enqueueStorage(async () => {
           const signed: SignedPendingOp | null =
             eff.ticket && this.pendingSignature
               ? { ticket: eff.ticket, signature: this.pendingSignature }
               : null;
           if (!eff.ticket) this.pendingSignature = null;
-          await this.store.persistPendingOp(signed, eff.mode);
+          const mode = eff.ticket?.opKind === "PasswordChange" && eff.mode === "Unlocked"
+            ? "PasswordChangeUnknown" : eff.mode;
+          await this.store.persistPendingOp(signed, mode, profile);
         });
         return;
+      }
 
       case "FetchStatus": {
         const ac = new AbortController();
@@ -2609,7 +2659,7 @@ export class VaultRuntime {
           (async () => {
             try {
               if (!this.online) throw new Error("offline");
-              const res = await this.apiJson<protocol_StatusSnapshot>(
+              const res = await this.apiJson<protocol_StatusSnapshot & { isAdmin?: boolean }>(
                 "GET",
                 "/api/status",
                 undefined,
@@ -2629,11 +2679,16 @@ export class VaultRuntime {
                 });
                 return;
               }
+              const { isAdmin, ...snapshot } = res.data;
+              if (this.state.sessionEpoch === eff.epoch && this.state.activeSyncOpId === eff.opId &&
+                  this.state.deviceAuthId === reqDeviceAuthId && snapshot.status === "Active" && typeof isAdmin === "boolean") {
+                this.adminRole = isAdmin;
+              }
               this.dispatch({
                 kind: "StatusCheckResult",
                 opId: eff.opId,
                 epoch: eff.epoch,
-                snapshot: res.data,
+                snapshot,
                 networkError: false,
                 deviceAuthId: reqDeviceAuthId,
               });
@@ -2796,12 +2851,16 @@ export class VaultRuntime {
 
       case "ResolvePendingOp": {
         const ac = new AbortController();
+        const ownsResolution = () => eff.ticket.opKind !== "PasswordChange" ||
+          (!ac.signal.aborted && this.state.pendingOp?.opId === eff.ticket.opId &&
+            this.state.activeSyncOpId === eff.opId && this.state.sessionEpoch === eff.epoch);
         this.activeOps.set(eff.opId, () => ac.abort());
         this.track(
           (async () => {
             try {
               await this.storageChain;
               const meta = await this.store.getMeta();
+              if (!ownsResolution()) return;
               const sig = this.pendingSignature ?? meta.pendingOp?.signature;
               if (!this.online || !sig) throw new Error("cannot_resolve_offline");
               const res = await this.apiJson<{
@@ -2809,6 +2868,9 @@ export class VaultRuntime {
                 newGeneration?: number | null;
                 newPasswordVersion?: number | null;
                 kdfSalt?: Base64Bytes;
+                kdfMemoryKib?: number;
+                kdfIterations?: number;
+                kdfParallelism?: number;
                 wrappedVaultKey?: protocol_EncryptedEnvelope;
               }>(
                 "POST",
@@ -2816,20 +2878,20 @@ export class VaultRuntime {
                 { ticket: eff.ticket, signature: sig },
                 ac.signal,
               );
-              this.activeOps.delete(eff.opId);
-              if (!res.ok || !res.data) {
-                this.dispatch({
-                  kind: "ResolvePendingOpReply",
-                  opId: eff.opId,
-                  epoch: eff.epoch,
-                  outcome: "StillUnknown",
-                  newGeneration: null,
-                  newPasswordVersion: null,
-                });
-                return;
+              if (!ownsResolution()) return;
+              if (!res.ok || !res.data || !["Committed", "DefinitivelyNotCommitted", "Superseded", "StillUnknown"].includes(res.data.outcome)) {
+                throw new Error("unresolved_operation");
               }
-              if (res.data.kdfSalt) this.localKdfSaltB64 = res.data.kdfSalt;
-              if (res.data.wrappedVaultKey) this.localWrappedVaultKey = res.data.wrappedVaultKey;
+              if (eff.ticket.opKind === "PasswordChange" && res.data.outcome === "Committed") {
+                const { kdfSalt, kdfMemoryKib, kdfIterations, kdfParallelism, wrappedVaultKey, newPasswordVersion } = res.data;
+                if (!kdfSalt || !kdfMemoryKib || !kdfIterations || !kdfParallelism || !wrappedVaultKey?.ciphertext ||
+                    !wrappedVaultKey.nonce || newPasswordVersion !== eff.ticket.basePasswordVersion + 1) {
+                  throw new Error("incomplete_password_resolution");
+                }
+                this.localKdfSaltB64 = kdfSalt;
+                this.localKdfParams = { memoryKib: kdfMemoryKib, iterations: kdfIterations, parallelism: kdfParallelism };
+                this.localWrappedVaultKey = { nonce: wrappedVaultKey.nonce, ciphertext: wrappedVaultKey.ciphertext };
+              }
               this.dispatch({
                 kind: "ResolvePendingOpReply",
                 opId: eff.opId,
@@ -2839,7 +2901,7 @@ export class VaultRuntime {
                 newPasswordVersion: res.data.newPasswordVersion ?? null,
               });
             } catch {
-              this.activeOps.delete(eff.opId);
+              if (!ownsResolution()) return;
               this.dispatch({
                 kind: "ResolvePendingOpReply",
                 opId: eff.opId,
@@ -2848,6 +2910,8 @@ export class VaultRuntime {
                 newGeneration: null,
                 newPasswordVersion: null,
               });
+            } finally {
+              this.activeOps.delete(eff.opId);
             }
           })(),
         );
@@ -2882,6 +2946,50 @@ export class VaultRuntime {
         return;
       }
     }
+  }
+
+  // This hint is for rendering only. The server independently checks current authority.
+  adminRole: boolean | undefined;
+  private accessBusy = false;
+
+  async requestAccess(request: AccessRequest, epoch: number, isOwner: () => boolean,
+    source: BufferSource, params: KdfParams | null): Promise<AccessResult> {
+    const { accountId, deviceAuthId, passwordVersion } = this.state;
+    const isCurrent = () => isOwner() && this.online && this.isUnlockedInMemory() &&
+      this.state.mode === "Unlocked" && this.state.sessionEpoch === epoch && !this.state.pendingOp &&
+      this.state.accountId === accountId && this.state.deviceAuthId === deviceAuthId &&
+      this.state.passwordVersion === passwordVersion;
+    if (!this.online) return { ok: false, code: "offline" };
+    if (this.accessBusy || !isCurrent()) return { ok: false, code: "blocked" };
+    this.accessBusy = true;
+    let submitted = false;
+    try {
+      const result = await executeAccess(request, {
+        accountId, deviceAuthId, isAdmin: this.adminRole === true, isCurrent,
+        verify: async password => {
+          if (!params || !this.localKdfSaltB64 || !password || !isCurrent()) return null;
+          const kdf = await deriveArgon2idDisposable(source, password, base64ToBytes(this.localKdfSaltB64), params);
+          try {
+            if (!isCurrent()) return null;
+            const verifier = this.core.deriveAccountAuthVerifier(bytesToBase64(kdf.key), accountId);
+            return verifier.ok ? verifier.value : null;
+          } finally { kdf.key.fill(0); }
+        },
+        api: async (method, path, body) => {
+          if (!isCurrent()) throw new Error("blocked");
+          submitted = method === "POST";
+          return this.apiJson(method, path, body, AbortSignal.timeout(20_000));
+        },
+      });
+      if (!isCurrent()) return { ok: false, code: "blocked", uncertain: submitted };
+      if (!result.ok && (result.code === "admin_required" || result.code === "session_expired")) {
+        if (result.code === "admin_required") this.adminRole = false;
+        this.triggerSync();
+      }
+      return result;
+    } catch {
+      return { ok: false, code: submitted ? "unknown" : "unavailable", uncertain: submitted };
+    } finally { this.accessBusy = false; }
   }
 
   private async apiJson<T = unknown>(

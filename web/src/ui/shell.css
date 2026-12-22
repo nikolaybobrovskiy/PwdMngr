@@ -55,6 +55,12 @@
 .vault-home .sync-notice { text-align: left; color: var(--warn-border); background: var(--warn-bg); border: none; }
 .vault-home .sync-notice[data-pending=true] { background: var(--tint); color: var(--accent); }
 .workspace:empty { display:none; }
+.lock-settings, .account-identity { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; }
+.lock-settings label { display: grid; gap: .4rem; }
+.lock-settings select { width: 100%; }
+.lock-settings p, .lock-settings h2, .account-identity p { margin: 0; }
+.account-identity strong { overflow-wrap: anywhere; font-size: 1.15rem; }
+.profile-menu button span { text-align: right; }
 .workspace .form-grid > :is(input,textarea,select) { width: 100%; }
 .password-history { display: contents; }
 .workspace .password-history-open { flex: 0 0 44px; min-height: 44px; padding: 0; font-size: 1.4rem; }

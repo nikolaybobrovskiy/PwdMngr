@@ -1,0 +1,15 @@
+.family-panel { display: grid; gap: 1rem; width: 100%; max-width: 42rem; min-width: 0; margin: auto; color: var(--text); overflow-wrap: anywhere; }
+.family-panel [hidden] { display: none !important; }
+.family-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; }
+.family-section, .family-dialog { display: grid; gap: .75rem; min-width: 0; padding: 1rem; border: 1px solid var(--border); border-radius: .8rem; background: var(--surface); }
+.family-dialog { border-color: var(--accent); }
+.family-member, .family-invite { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; min-width: 0; padding: .75rem; border: 1px solid var(--line); border-radius: .6rem; }
+.family-member h3, .family-member p, .family-invite p { flex: 1 1 100%; margin: 0; }
+.family-panel label { display: grid; gap: .35rem; }
+.family-panel input { width: 100%; min-width: 0; font: inherit; color: var(--text); background: var(--bg); }
+.family-panel button { min-height: 44px; max-width: 100%; font: inherit; cursor: pointer; }
+.family-panel button:disabled { opacity: .55; cursor: not-allowed; }
+.family-panel :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.family-confirm-delete { color: var(--danger); border-color: var(--danger); }
+.family-notice { color: var(--text); background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: .6rem; padding: .75rem; }
+@media (max-width: 390px) { .family-panel { gap: .75rem; } .family-section, .family-dialog { padding: .75rem; } .family-member button, .family-invite button { width: 100%; } }

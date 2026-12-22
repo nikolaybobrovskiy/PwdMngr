@@ -659,6 +659,10 @@ export async function handleRevokeDevice(
     return jsonResponse(env, 400, { code: "INVALID_REVOKE_BODY" }, "INVALID_REVOKE_BODY");
   }
 
+  if (targetDeviceAuthId.toLowerCase() === auth.deviceAuthId.toLowerCase()) {
+    return jsonResponse(env, 409, { code: "CANNOT_REVOKE_CURRENT_DEVICE" }, "CANNOT_REVOKE_CURRENT_DEVICE");
+  }
+
   const acct = auth.account!;
   const passwordVerified = await verifyAuthVerifier(
     currentAuthVerifier,

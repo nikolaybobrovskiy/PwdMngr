@@ -1017,6 +1017,33 @@ test("Slice 1B: Encrypted drafts + A25 outdated draft + mid-confirm race + A26 d
   }
 });
 
+test("B18: delayed activity must not extend expired timers; duplicate hide preserves first deadline", async () => {
+  const h = await createTestHarness();
+  try {
+    const { rt } = await h.bootstrapDevice("clock");
+    const start = h.getNowMs();
+    rt.onVisibilityHidden(start);
+    rt.onVisibilityHidden(start + 50_000);
+    assert.equal(rt.onVisibilityVisible(start + 60_000), "LockBackgroundExpired");
+    assert.equal(rt.isUnlockedInMemory(), false);
+    const { rt: idle } = await h.bootstrapDevice("idle");
+    idle.recordUserActivity(start + 300_001);
+    assert.equal(idle.isUnlockedInMemory(), false);
+  } finally { h.close(); }
+});
+
+test("B18: failed timer write leaves the previous policy active", async () => {
+  const h = await createTestHarness();
+  try {
+    const { rt, store } = await h.bootstrapDevice("settings");
+    const was = rt.getLockPolicy();
+    store.setLockPolicy = async () => { throw new DOMException("full", "QuotaExceededError"); };
+    const res = await rt.setLockPolicy({ idleTimeoutMs: 900_000, backgroundTimeoutMs: 300_000 }).catch(() => null);
+    assert.deepEqual(rt.getLockPolicy(), was);
+    assert.equal(res?.ok, false);
+  } finally { h.close(); }
+});
+
 test("Slice 1B: B12/R7 privacy curtain, camera stop, wall-clock idle/bg timers, A24 60s poll, A8/A9 sign-out & A11 tab lock", async () => {
   const h = await createTestHarness("2026-07-01T12:00:00Z");
   try {

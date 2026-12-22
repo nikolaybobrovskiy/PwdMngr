@@ -4,6 +4,7 @@ export type AuthScreenState = {
   online: boolean;
   allowTestBootstrap: boolean;
   deviceAuth: boolean;
+  username?: string;
 };
 
 type Options = {
@@ -40,7 +41,7 @@ const strings = {
   }
 } as const;
 
-export function createAuthScreens(o: Options): { element: HTMLElement; update(state: AuthScreenState): void; canRegister(): boolean; clearSecrets(): void } {
+export function createAuthScreens(o: Options): { element: HTMLElement; update(state: AuthScreenState): void; canRegister(): boolean; clearSecrets(): void; openInvitation(token: string): void } {
   const node = <K extends keyof HTMLElementTagNameMap>(tag: K, className = ''): HTMLElementTagNameMap[K] => {
     const e = document.createElement(tag); e.className = className; return e;
   };
@@ -63,7 +64,7 @@ export function createAuthScreens(o: Options): { element: HTMLElement; update(st
   choices.append(loginChoice, inviteChoice);
   fields.append(userLabel, inviteLabel, passLabel, repeatLabel, policy, noReset, mismatch);
   actions.append(o.onlineSignInBtn, o.registerInviteBtn, o.unlockBtn, o.unlockDeviceAuthBtn, o.bootstrapBtn);
-  form.append(fields, shared, offline, actions, recovery);
+  form.append(fields, offline, actions, shared, recovery);
   element.append(back, title, intro, choices, form);
   for (const button of [loginChoice, inviteChoice, back, o.onlineSignInBtn, o.registerInviteBtn, o.unlockBtn, o.unlockDeviceAuthBtn, o.bootstrapBtn]) button.type = 'button';
   o.passInput.type = 'password'; o.authUserInput.autocomplete = 'username'; o.authInviteInput.autocomplete = 'off';
@@ -106,6 +107,8 @@ export function createAuthScreens(o: Options): { element: HTMLElement; update(st
     const testMode = choosing && state.allowTestBootstrap;
     fields.hidden = !(login || invite || unlock || reauth);
     userLabel.hidden = !(login || invite || reauth); o.authUserInput.hidden = userLabel.hidden;
+    o.authUserInput.readOnly = reauth && !!state.username;
+    if (reauth && state.username) o.authUserInput.value = state.username;
     inviteLabel.hidden = !invite; o.authInviteInput.hidden = !invite;
     passLabel.hidden = !(login || invite || unlock || reauth); o.passInput.hidden = passLabel.hidden;
     repeatLabel.hidden = policy.hidden = noReset.hidden = !invite;
@@ -119,6 +122,12 @@ export function createAuthScreens(o: Options): { element: HTMLElement; update(st
   }
   return {
     element, canRegister,
+    openInvitation(token) {
+      if (state.mode !== 'start' || state.busy || !token) return;
+      changeRoute('invite');
+      o.authInviteInput.value = token;
+      render();
+    },
     clearSecrets() { clearSecrets(); render(); },
     update(next) {
       if (next.mode !== state.mode) {

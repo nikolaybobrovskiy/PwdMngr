@@ -264,7 +264,10 @@ async function routeRequest(
   const { auth } = authRes;
 
   if (method === "GET" && pathname === "/api/status") {
-    return jsonResponse(env, 200, auth.statusSnapshot, "STATUS_OK");
+    return jsonResponse(env, 200, {
+      ...auth.statusSnapshot,
+      isAdmin: auth.statusSnapshot.status === "Active" && auth.account?.enabled === 1 && auth.account.is_admin === 1,
+    }, "STATUS_OK");
   }
 
   // §4 / A43: Allow /api/ops/resolve even when status is PasswordVersionChanged (valid device row)

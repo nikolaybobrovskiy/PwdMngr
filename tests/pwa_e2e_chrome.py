@@ -207,6 +207,15 @@ def start_backend(backend: str, explicit_url: str | None) -> tuple[str, subproce
     return str(ready_info["url"]).rstrip("/"), proc
 
 
+async def check_access_layout(cdp):
+    for width in (320, 390):
+        await cdp.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 820, 'deviceScaleFactor': 1, 'mobile': True})
+        assert await cdp.eval_js("""document.documentElement.scrollWidth <= innerWidth &&
+            [...document.querySelectorAll('.access-panel button, .family-panel button')].filter(visible).every(b => {
+                const r = b.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth+1 && r.height >= 44;
+            })"""), f'layout overflow or undersized control at {width}'
+
+
 async def run_e2e(
     browser: str = "chrome",
     backend: str = "node",
@@ -353,6 +362,7 @@ async def run_e2e(
             await cdp.send("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 820, "deviceScaleFactor": 1, "mobile": True})
             await cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": """
                 window.testErrors = 0;
+                window.nextFixtureValue = () => 'Ё9!' + location.origin.repeat(2);
                 window.addEventListener('error', () => testErrors++);
                 window.addEventListener('unhandledrejection', () => testErrors++);
                 window.Worker = class extends Worker {
@@ -387,8 +397,13 @@ async def run_e2e(
                                 if (data.items?.length !== 2) window.earlyVault = true;
                                 window.observeFirstLoad = false;
                             }
+                            if (data.type === 'error' && data.code === 'fresh_auth_failed') window.fixtureRefused = true;
+                            if (data.type === 'access_result' && data.result.ok) {
+                                if (data.result.kind === 'members') window.memberListLoaded = true;
+                                if (data.result.kind === 'invites') window.inviteListLoaded = true;
+                            }
                             if (data.type !== 'state') return;
-                            window.testState = {mode:data.state.mode, seq:data.state.lastSeq,
+                            window.testState = {mode:data.state.mode, seq:data.state.lastSeq, background:data.lockPolicy?.backgroundTimeoutMs,
                                 drafts:data.draftStatuses?.length ?? window.testState?.drafts,
                                 pending:data.state.outboxCount, timed:data.kdfMs !== undefined || window.testState?.timed};
                         });
@@ -552,7 +567,10 @@ async def run_e2e(
                 ![...document.querySelectorAll('button')].some(b => visible(b) && b.textContent.startsWith('Sign out'))""")
             report["unlockStatus"] = "Unlocked"
             # A Russian word can wrap in the middle even when the document fits the viewport.
-            await cdp.eval_js("""press('Profile'); press('Language and theme');
+            await cdp.eval_js("press('Profile')")
+            assert await cdp.eval_js("""![...document.querySelectorAll('.profile-menu button')].some(b => visible(b) && b.textContent.startsWith('Family'))"""), 'ordinary member profile'
+            report["memberProfile"] = True
+            await cdp.eval_js("""press('Language and theme');
                 window.setTestLocale = locale => {
                     const selector = document.querySelector('.pref-bar select');
                     selector.value = locale;
@@ -877,7 +895,7 @@ async def run_e2e(
             }
 
             # 12c. Gate 2 Real Browser WebAuthn PRF Device Auth Enrollment (A14/A15)!
-            await cdp.eval_js("press('Profile'); press('Device auth')")
+            await cdp.eval_js("press('Profile'); press('Lock settings'); press('Quick unlock')")
             await wait_until(
                 cdp,
                 "Device auth enrollment form rendered on verified platform",
@@ -899,6 +917,54 @@ async def run_e2e(
                 """(() => (document.querySelector('.vault-shell')?.textContent || '').includes('Status: Enabled on this device'))()""",
                 timeout_sec=15.0,
             )
+
+            # B18: exercise the real worker and timer decision. Only the visibility signal
+            # and an OS cancellation are simulated; no physical user authentication.
+            await cdp.eval_js("press('Close')")
+            await cdp.eval_js("press('Lock settings')")
+            assert await cdp.eval_js("""(() => {
+                const idle = document.querySelector('[name=idleTimeout]');
+                const background = document.querySelector('[name=backgroundTimeout]');
+                if (idle?.value !== '300000' || background?.value !== '60000') return false;
+                background.value = '0'; background.dispatchEvent(new Event('change', {bubbles:true}));
+                press('Save'); return true;
+            })()"""), 'lock settings defaults'
+            await wait_until(cdp, 'immediate background lock saved', "testState.background === 0 && !document.querySelector('[name=backgroundTimeout]')")
+            await cdp.eval_js("""window.changeVisibility = value => {
+                Object.defineProperty(document, 'visibilityState', {configurable:true, value});
+                document.dispatchEvent(new Event('visibilitychange'));
+            };
+            window.unlockAttempts = 0;
+            const systemGet = navigator.credentials.get.bind(navigator.credentials);
+            navigator.credentials.get = async options => {
+                window.unlockAttempts++;
+                if (window.unlockAttempts === 1) throw new DOMException('cancelled','NotAllowedError');
+                return systemGet(options);
+            };
+            changeVisibility('hidden')""")
+            await wait_until(cdp, 'auto-locked before return', "testState.mode === 'Locked' && !visible(document.querySelector('.vault-shell'))")
+            assert await cdp.eval_js("unlockAttempts === 0")
+            await cdp.eval_js("changeVisibility('visible')")
+            await wait_until(cdp, 'one cancelled system prompt', "unlockAttempts === 1 && !document.querySelector('[name=master]').disabled && testState.mode === 'Locked'")
+            await cdp.eval_js("changeVisibility('hidden'); changeVisibility('visible')")
+            await cdp.eval_js("new Promise(resolve => setTimeout(resolve, 200))")
+            assert await cdp.eval_js("unlockAttempts === 1 && testState.mode === 'Locked'")
+            await cdp.eval_js("press('Unlock with device')")
+            await wait_until(cdp, 'explicit device retry', "unlockAttempts === 2 && testState.mode === 'Unlocked' && visible(document.querySelector('.entry-row'))")
+            await cdp.eval_js("press('Lock')")
+            await wait_until(cdp, 'manual lock', "testState.mode === 'Locked' && visible(document.querySelector('[name=master]'))")
+            await cdp.eval_js("changeVisibility('hidden'); changeVisibility('visible')")
+            await cdp.eval_js("new Promise(resolve => setTimeout(resolve, 200))")
+            assert await cdp.eval_js("unlockAttempts === 2 && testState.mode === 'Locked'")
+            await cdp.eval_js("press('Unlock with device')")
+            await wait_until(cdp, 'manual device retry', "unlockAttempts === 3 && testState.mode === 'Unlocked' && visible(document.querySelector('.entry-row'))")
+            await cdp.eval_js("changeVisibility('hidden')")
+            await wait_until(cdp, 'new auto-lock', "testState.mode === 'Locked'")
+            await cdp.eval_js("changeVisibility('visible')")
+            await wait_until(cdp, 'automatic system unlock', "unlockAttempts === 4 && testState.mode === 'Unlocked' && visible(document.querySelector('.entry-row'))")
+            await cdp.eval_js("delete document.visibilityState; delete navigator.credentials.get")
+            assert await cdp.eval_js("testErrors === 0 && document.querySelector('[data-tab=all]').ariaPressed === 'true'")
+            report["autoLockSingleAttempt"] = True
 
             # 13. Lock vault -> TRUE AIRPLANE MODE (CDP Network offline=True) -> Cold Reload from SW Cache
             #     -> Offline Unlock with WebAuthn PRF -> Decrypt IndexedDB -> Offline Export with Device Auth!
@@ -985,7 +1051,7 @@ async def run_e2e(
 
             # Disable Device Auth while unlocked in Airplane Mode (A15: zero extra prompt!)
             await cdp.eval_js("press('Close')")
-            await cdp.eval_js("press('Device auth')")
+            await cdp.eval_js("press('Lock settings'); press('Quick unlock')")
             await wait_until(
                 cdp,
                 "Disable device auth button visible",
@@ -1035,6 +1101,7 @@ async def run_e2e(
                     const r = await fetch('/__e2e/first-load', {method:'POST'});
                     if (!r.ok) return false;
                     const f = await r.json();
+                    window.supplyCurrent = selector => fillField(selector, f.password);
                     window.unlockFixture = () => { fillField('[name=master]', f.password); press('Unlock'); };
                     window.loginFixture = () => {
                         fillField('[name=username]', f.username); fillField('[name=master]', f.password); press('Sign in');
@@ -1065,6 +1132,14 @@ async def run_e2e(
                 await wait_until(cdp, "first load retry", "testState.mode === 'Unlocked' && document.querySelectorAll('.entry-row').length === 2")
                 assert await cdp.eval_js("!earlyVault && testErrors === 0 && !!localStorage.getItem('pwdmngr:v1:active-profile')")
                 # Lock without discarding the editor. Own deletion must consume its durable draft.
+                await cdp.eval_js("press('Profile')")
+                assert await cdp.eval_js("""['Account','Devices','Family','Lock settings'].every(name =>
+                    [...document.querySelectorAll('.profile-menu button')].some(b => visible(b) && b.textContent.startsWith(name)))"""), "administrator profile routes"
+                await cdp.eval_js("press('Account')")
+                assert await cdp.eval_js("""visible(document.querySelector('.account-identity strong')) && !document.querySelector('.account-identity input') &&
+                    document.querySelector('.account-identity').textContent.includes('Administrator') && document.documentElement.scrollWidth <= innerWidth""")
+                await cdp.eval_js("press('Back'); press('Back')")
+                report["adminProfile"] = True
                 await cdp.eval_js("document.querySelector('.entry-row button').click()")
                 await wait_until(cdp, "fixture detail", "!!document.querySelector('.entry-delete-confirm')")
                 await cdp.eval_js("press('Edit'); window.savedDraft = false; fillField('.form-grid > input[required]', 'Unfinished')")
@@ -1102,7 +1177,78 @@ async def run_e2e(
                 await cdp.eval_js("press('Close')")
                 await cdp.eval_js("press('Back')")
                 report["linkedDraftBlocksBankDeletion"] = True
-                await cdp.eval_js("delete window.loginFixture; delete window.unlockFixture; press('Profile'); press('Account'); press('Sign out on this device')")
+                # B21: same-label connections stay distinguishable; only the other one is revoked.
+                await cdp.eval_js("press('Profile'); press('Devices')")
+                await wait_until(cdp, 'device list', "document.querySelectorAll('.access-device').length >= 2")
+                await check_access_layout(cdp)
+                assert await cdp.eval_js("""(() => {
+                    const rows = [...document.querySelectorAll('.access-device')];
+                    if (!rows[0].textContent.includes('Current browser') || !rows.every(r => r.textContent.includes('Signed in'))) return false;
+                    window.initialConnections = rows.length; rows[0].querySelector('button').click();
+                    return !document.querySelector('.access-panel input') && document.querySelector('.access-panel').innerText.includes('Go to account');
+                })()""")
+                await cdp.eval_js("press('Back to connections'); document.querySelectorAll('.access-device')[1].querySelector('button').click()")
+                await cdp.eval_js("fillField('.access-panel input', crypto.randomUUID()); press('Disconnect')")
+                await wait_until(cdp, 'revoke rejected', "document.querySelector('.access-message')?.textContent.includes('Incorrect current')")
+                await cdp.eval_js("supplyCurrent('.access-panel input'); press('Disconnect')")
+                await wait_until(cdp, 'only selected connection revoked', "document.querySelectorAll('.access-device').length === initialConnections-1 && document.querySelector('.access-device')?.textContent.includes('Current browser')")
+                report["revokeOtherBrowser"] = True
+                await cdp.eval_js("press('Back')")
+                await cdp.eval_js("press('Family')")
+                await wait_until(cdp, 'family loaded', "!!document.querySelector('.family-member') && !document.querySelector('.family-create')?.disabled")
+                assert await cdp.eval_js("window.memberListLoaded === true"), 'member request not confirmed'
+                assert await cdp.eval_js("window.inviteListLoaded === true"), 'invite request not confirmed'
+                assert await cdp.eval_js("!document.querySelector('.family-notice')"), 'unexpected family notice'
+                await check_access_layout(cdp)
+                assert await cdp.eval_js("[...document.querySelectorAll('.family-member')].every(row => !row.textContent.includes('Administrator') || !row.querySelector('button'))"), 'administrator must have no member actions'
+                await cdp.eval_js("press('Create invitation'); press('Create link')")
+                await wait_until(cdp, 'invitation issued', "!!document.querySelector('.family-link')?.value")
+                await cdp.eval_js("press('Done')")
+                await wait_until(cdp, 'active invite in metadata only', "!document.querySelector('.family-link') && !!document.querySelector('.family-cancel-invite:enabled') && visible(document.querySelector('.family-cancel-invite'))")
+                await cdp.eval_js("press('Cancel invitation'); press('Confirm cancellation')")
+                await wait_until(cdp, 'cancelled invite in history', "document.querySelector('.family-invite')?.textContent.includes('Cancelled') && !document.querySelector('.family-cancel-invite')")
+                report["familyCancelInvitation"] = True
+                # This server is a fresh, in-memory fixture, with exactly one ordinary test member.
+                assert await cdp.eval_js("document.querySelectorAll('.family-remove').length === 1")
+                for action, expected in [('Suspend', 'Restore access'), ('Restore access', 'Suspend')]:
+                    assert await cdp.eval_js(f"document.querySelector('.family-toggle').textContent === '{action}'")
+                    await cdp.eval_js("document.querySelector('.family-toggle').click()")
+                    assert await cdp.eval_js("!document.querySelector('.family-dialog input')")
+                    await cdp.eval_js("document.querySelector('.family-confirm-toggle').click()")
+                    await wait_until(cdp, 'confirmed access state', f"document.querySelector('.family-toggle:enabled')?.textContent === '{expected}'")
+                await cdp.eval_js("""(() => {
+                    const button = document.querySelector('.family-remove');
+                    const name = button.closest('article').querySelector('h3').textContent;
+                    button.click(); fillField('.family-dialog input[type=text]', name);
+                    supplyCurrent('.family-dialog input[type=password]');
+                    document.querySelector('.family-confirm-delete').click();
+                })()""")
+                await wait_until(cdp, 'synthetic member removed', "!document.querySelector('.family-remove') && !!document.querySelector('.family-refresh:enabled') && !!document.querySelector('.family-member')")
+                report["familyMemberLifecycle"] = True
+                await cdp.eval_js("document.querySelector('.family-close').click()")
+                await cdp.eval_js("press('Back')")
+                await cdp.eval_js("press('Profile'); press('Account'); press('Change master password')")
+                await wait_until(cdp, 'password fields', "document.querySelectorAll('.access-panel input[type=password]').length === 3")
+                await check_access_layout(cdp)
+                await cdp.eval_js("""(() => {
+                    const fields = document.querySelectorAll('.access-panel input');
+                    supplyCurrent('.access-panel input');
+                    fields[1].value = fields[2].value = nextFixtureValue();
+                    press('Change password');
+                })()""")
+                await wait_until(cdp, 'confirmed password change', "document.querySelector('.access-panel')?.textContent.includes('Master password changed.')")
+                assert await cdp.eval_js("document.querySelectorAll('.access-panel button').length === 1 && !document.querySelector('.access-panel input') && !document.querySelector('.access-panel').textContent.includes('Quick unlock was disabled')")
+                await cdp.eval_js("press('Go to vault'); press('Lock')")
+                await wait_until(cdp, 'locked after change', "testState.mode === 'Locked' && visible(document.querySelector('[name=master]'))")
+                await cdp.eval_js("window.fixtureRefused=false; unlockFixture()")
+                await wait_until(cdp, 'old value refused', "testState.mode === 'Locked' && window.fixtureRefused === true")
+                await cdp.eval_js("delete window.loginFixture; delete window.unlockFixture; delete window.supplyCurrent; window.beforeRestart=true")
+                await cdp.send('Page.reload', {'ignoreCache': False})
+                await wait_until(cdp, 'locked after worker restart', "!window.beforeRestart && window.testState?.mode === 'Locked' && visible(document.querySelector('[name=master]'))")
+                await cdp.eval_js("fillField('[name=master]',nextFixtureValue()); press('Unlock')")
+                await wait_until(cdp, 'new value and retained draft after restart', "testState.mode === 'Unlocked' && testState.drafts === 1 && document.querySelectorAll('.entry-row').length === 1")
+                report["passwordChangeAndRestart"] = True
+                await cdp.eval_js("press('Profile'); press('Account'); press('Sign out on this device')")
                 await wait_until(cdp, "fixture sign out", "visible(document.querySelector('dialog[open] button.danger'))")
                 await cdp.eval_js("document.querySelector('dialog[open] button.danger').click()")
                 await wait_until(cdp, "fixture closed", "testState.mode === 'SignedOut' && !localStorage.getItem('pwdmngr:v1:active-profile')")

@@ -9,6 +9,8 @@
 export interface ActiveLocalProfile {
   readonly accountId: string;
   readonly username: string;
+  /** Last server-confirmed role, for offline presentation only. */
+  readonly isAdmin?: boolean;
   readonly deviceAuthId: string;
   readonly apiBaseUrl: string;
   readonly bearerToken?: string;
@@ -69,6 +71,7 @@ export class SingleAccountProfileGuard {
         return {
           accountId: parsed.accountId,
           username: parsed.username,
+          ...(typeof parsed.isAdmin === "boolean" ? { isAdmin: parsed.isAdmin } : {}),
           deviceAuthId: parsed.deviceAuthId,
           apiBaseUrl: parsed.apiBaseUrl,
           ...(typeof parsed.bearerToken === "string" ? { bearerToken: parsed.bearerToken } : {}),
@@ -105,8 +108,41 @@ export class SingleAccountProfileGuard {
     return { ok: true };
   }
 
+  updateRole(accountId: string, deviceAuthId: string, isAdmin: boolean): boolean {
+    const active = this.getActiveProfile();
+    if (!active || active.accountId !== accountId || active.deviceAuthId !== deviceAuthId) return false;
+    if (active.isAdmin !== isAdmin) this.storage.setItem(PROFILE_STORAGE_KEY, JSON.stringify({ ...active, isAdmin }));
+    return true;
+  }
+
   clearProfile(): void {
     this.storage.removeItem(PROFILE_STORAGE_KEY);
+  }
+}
+
+/** A short, automatically assigned label, not a device identifier. */
+export function deviceLabel(ua: string): string {
+  const browser = /Edg(?:A|iOS)?\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera"
+    : /Firefox\/|FxiOS\//.test(ua) ? "Firefox" : /Chrome\/|CriOS\//.test(ua) ? "Chrome"
+    : /Safari\//.test(ua) ? "Safari" : "Web";
+  const os = ["iPhone", "iPad", "Android", "Windows", "CrOS", "Mac OS X", "Linux"].find(s => ua.includes(s));
+  return os ? `${browser} · ${os === "Mac OS X" ? "macOS" : os === "CrOS" ? "ChromeOS" : os}` : browser;
+}
+
+/** A pasted invitation never determines which server receives the registration. */
+export function invitationCode(input: string, appUrl: string): string | null {
+  const raw = input.trim();
+  const valid = /^[A-Za-z0-9_-]{16,256}$/;
+  if (valid.test(raw)) return raw;
+  try {
+    const url = new URL(raw);
+    const app = new URL(appUrl);
+    if (url.origin !== app.origin || url.pathname !== app.pathname || url.username || url.password) return null;
+    const params = new URLSearchParams(url.hash.slice(1));
+    const value = params.get("invite");
+    return params.size === 1 && value && valid.test(value) ? value : null;
+  } catch {
+    return null;
   }
 }
 

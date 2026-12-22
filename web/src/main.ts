@@ -1,5 +1,10 @@
 import "./styles.css";
 import "./ui/authScreens.css";
+import "./ui/accountPanels.css";
+import "./ui/familyPanel.css";
+import { renderDevicesPanel, renderPasswordPanel } from "./ui/accountPanels.ts";
+import { renderFamilyPanel } from "./ui/familyPanel.ts";
+import type { AccessPanel, AccessCall, AccessResult } from "./access.ts";
 import { createAuthScreens } from "./ui/authScreens.ts";
 import { createCopyAction, selectRows, type VaultTab } from "./ui/vaultActions.ts";
 import clientWasmUrl from "../../generated/ak0/ClientCore/ClientCore.wasm?url";
@@ -18,7 +23,7 @@ import {
   type DeviceAuthEnvironmentProbe,
 } from "./adapters/deviceAuth.ts";
 import { DEFAULT_BACKUP_META, type BackupReminderMeta } from "./adapters/idb.ts";
-import { CameraSafetyGuard, SingleAccountProfileGuard } from "./adapters/profile.ts";
+import { CameraSafetyGuard, SingleAccountProfileGuard, deviceLabel, invitationCode } from "./adapters/profile.ts";
 import { tryAcquireExclusiveUnlockLock, type ExclusiveLockHandle } from "./adapters/tabLock.ts";
 import { ThemeController, type ThemePreference } from "./adapters/theme.ts";
 import { I18nController, type LocalePreference } from "./i18n/messages.ts";
@@ -123,7 +128,7 @@ let showingBankManager = false;
 let showingSettings = false;
 let showingDeviceAuthPanel = false;
 let pendingNewEntryType: vault_domain_EntryType | null = null;
-let lastActivityPingMs = 0;
+let timerRequest: number | null = null;
 
 function send(cmd: WorkerCommand, transfer?: Transferable[]): void {
   if (transfer && transfer.length > 0) {
@@ -254,7 +259,7 @@ onlineSignInBtn.addEventListener("click", async () => {
     apiBaseUrl,
     username,
     password: passInput.value,
-    deviceLabel: navigator.userAgent.slice(0, 48),
+    deviceLabel: deviceLabel(navigator.userAgent),
     clientWasmUrl,
     kdfWasmUrl,
     // B1: no admitted profile => first load on this device; worker withholds state until fully synced.
@@ -265,7 +270,7 @@ onlineSignInBtn.addEventListener("click", async () => {
 registerInviteBtn.addEventListener("click", async () => {
   if (!auth.canRegister()) return;
   bannerEl.textContent = "";
-  const inviteToken = authInviteInput.value.trim();
+  const inviteToken = invitationCode(authInviteInput.value, location.href);
   const username = authUserInput.value.trim();
   if (!inviteToken || !username || !passInput.value) {
     bannerEl.textContent = i18n.t("err_invalid_register_body");
@@ -282,7 +287,7 @@ registerInviteBtn.addEventListener("click", async () => {
     inviteToken,
     username,
     password: passInput.value,
-    deviceLabel: navigator.userAgent.slice(0, 48),
+    deviceLabel: deviceLabel(navigator.userAgent),
     clientWasmUrl,
     kdfWasmUrl,
   });
@@ -311,7 +316,16 @@ const preferencesBtn = el("button");
 const syncNotice = el("button", { className: "sync-notice" });
 const syncDetails = el("p");
 const prefsNote = el("p", { className: "muted" });
-const username = el("p");
+const username = el("strong");
+const roleLabel = el("p", { className: "muted" });
+const devicesBtn = el("button");
+const familyBtn = el("button");
+const passwordBtn = el("button");
+const inviteBtn = el("button", { className: "text-action" });
+const checkAccessBtn = el("button");
+checkAccessBtn.hidden = true;
+checkAccessBtn.onclick = () => { if (isOnline && workerInitialized) send({ type: "sync_now" }); };
+header.append(checkAccessBtn);
 const searchCard = el("section", { className: "vault-home" });
 const searchInput = el("input", { type: "search" });
 const filterRow = el("div", { className: "row space-between" });
@@ -334,7 +348,7 @@ const restoreBtn = el("button", { className: "text-action" });
 const emptyMessage = el("p", { className: "vault-empty" });
 const expandBtn = el("button", { className: "text-action" });
 const actions = el("div", { className: "sticky-actions" });
-actions.append(newEntryBtn, restoreBtn);
+actions.append(newEntryBtn, restoreBtn, inviteBtn);
 filterRow.append(typeSelect, draftsBtn);
 searchCard.append(searchInput, tabs, filterRow);
 for (const tab of Object.keys(tabButtons) as VaultTab[]) {
@@ -364,6 +378,86 @@ let updateRequired = false;
 let syncFailed = false;
 let lastSync: string | null = null;
 
+type PasswordReply = Extract<WorkerMessage, { type: "password_result" }>;
+let activeAccess: AccessPanel | null = null;
+let accessRoute: "devices" | "family" | "password" | null = null;
+let accessRevision = 0;
+let pendingAccess: { id: number; resolve: (value: AccessResult) => void } | null = null;
+let pendingPassword: { id: number; resolve: (value: {ok: boolean; code?: string; quickUnlockDisabled?: boolean}) => void } | null = null;
+let adminRole: boolean | undefined;
+
+function closeAccess(): void {
+  accessRevision++;
+  activeAccess?.dispose();
+  activeAccess = null;
+  accessRoute = null;
+  pendingAccess?.resolve({ ok: false, code: "blocked" });
+  pendingAccess = null;
+  pendingPassword?.resolve({ ok: false, code: "blocked" });
+  pendingPassword = null;
+}
+
+function openAccess(route: NonNullable<typeof accessRoute>, startInvite = false): void {
+  const profile = profileGuard.getActiveProfile();
+  if (!profile || !isUnlocked || currentMode !== "Unlocked" || (route === "family" && !adminRole)) return;
+  clearWorkspace();
+  const revision = accessRevision;
+  const epoch = currentSessionEpoch;
+  const current = () => revision === accessRevision && isUnlocked && currentSessionEpoch === epoch && currentMode === "Unlocked";
+  const onClose = () => { if (current()) clearWorkspace(); };
+  const common = { locale: i18n.getLocale(), online: isOnline, onClose };
+  accessRoute = route;
+  if (route === "password") {
+    activeAccess = renderPasswordPanel({
+      ...common,
+      onVault: () => { if (current()) { clearWorkspace(); navigate("vault"); } },
+      onChange: (currentPassword, newPassword, confirmPassword) => new Promise(resolve => {
+        if (!current() || !isOnline || pendingPassword) return resolve({ ok: false, code: isOnline ? "blocked" : "offline" });
+        const requestId = ++nextRequest;
+        pendingPassword = { id: requestId, resolve };
+        send({ type: "change_password", requestId, currentPassword, newPassword, confirmPassword });
+      }),
+    });
+  } else {
+    const call: AccessCall = request => new Promise(resolve => {
+      if (!current() || !isOnline || pendingAccess) return resolve({ ok: false, code: isOnline ? "blocked" : "offline" });
+      const requestId = ++nextRequest;
+      pendingAccess = { id: requestId, resolve };
+      send({ type: "access", requestId, epoch, request });
+    });
+    const render = route === "family" ? renderFamilyPanel : renderDevicesPanel;
+    activeAccess = render({ ...common, startInvite, accountId: profile.accountId, call,
+      onAccount: () => { if (current()) { clearWorkspace(); navigate("account"); } } });
+  }
+  workspaceSlot.replaceChildren(activeAccess.element);
+}
+
+function receivePasswordChange(msg: PasswordReply): void {
+  // Persist the confirmed version even if the user closed the panel in the meantime.
+  const update = msg.profile;
+  if (msg.ok && update) {
+    try {
+      const p = profileGuard.getActiveProfile();
+      if (p && p.accountId === update.accountId && p.deviceAuthId === update.deviceAuthId &&
+          update.passwordVersion > (p.passwordVersion ?? 0)) profileGuard.admitAccount({ ...p, ...update });
+    } catch {
+      // The authoritative wrapper is also stored with the encrypted account in IndexedDB.
+      bannerEl.textContent = i18n.t("err_profile_write_failed");
+    }
+  }
+  if (!pendingPassword || pendingPassword.id !== msg.requestId) return;
+  const { resolve } = pendingPassword;
+  pendingPassword = null;
+  resolve({ ok: msg.ok, code: msg.code, quickUnlockDisabled: msg.quickUnlockDisabled });
+}
+
+function updateAccountActions(): void {
+  familyBtn.hidden = !adminRole || currentMode !== "Unlocked";
+  devicesBtn.disabled = passwordBtn.disabled = currentMode !== "Unlocked";
+  roleLabel.hidden = adminRole === undefined;
+  roleLabel.textContent = adminRole === undefined ? "" : i18n.t(adminRole ? "adminRole" : "memberRole");
+}
+
 function renderHome(): void {
   const rows = selectRows(currentTab, items, recent);
   const filtered = !!searchInput.value || !!typeSelect.value;
@@ -375,6 +469,7 @@ function renderHome(): void {
   draftsBtn.hidden = !latestDraftStatuses.length;
   draftsBtn.textContent = i18n.t("draftsHeading", { count: latestDraftStatuses.length });
   restoreBtn.hidden = !empty || currentMode !== "Unlocked";
+  inviteBtn.hidden = !empty || !adminRole || currentMode !== "Unlocked";
   newEntryBtn.hidden = !loaded || currentMode !== "Unlocked";
   emptyMessage.hidden = rows.length > 0;
   emptyMessage.textContent = i18n.t(!loaded ? "vaultLoading" : empty ? "emptyVault" : filtered ? "noMatches"
@@ -414,11 +509,16 @@ function navigate(next: Page): void {
   bannerEl.replaceChildren();
   profilePage.replaceChildren();
   if (page === "profile") {
-    profileMenu.replaceChildren(accountBtn, syncPageBtn, backupBtn, banksBtn, settingsBtn, deviceAuthBtn, preferencesBtn);
+    profileMenu.replaceChildren(accountBtn, syncPageBtn, backupBtn, banksBtn, settingsBtn, devicesBtn, familyBtn, preferencesBtn);
+    updateAccountActions();
     profilePage.append(profileMenu);
   } else if (page === "account") {
     username.textContent = profileGuard.getActiveProfile()?.username ?? "";
-    profilePage.append(username, signOutBtn);
+    const identity = el("section", { className: "account-identity" });
+    identity.append(el("span", { className: "muted", text: i18n.t("loginName") }), username, roleLabel,
+      el("p", { className: "muted", text: i18n.t("immutableName") }));
+    updateAccountActions();
+    profilePage.append(identity, passwordBtn, signOutBtn);
   } else if (page === "languageTheme") profilePage.append(prefBar, prefsNote);
   else if (page === "syncTitle") profilePage.append(syncDetails, syncBtn, diagBtn);
   renderNavigation();
@@ -426,6 +526,10 @@ function navigate(next: Page): void {
 }
 profileBtn.onclick = () => navigate("profile");
 accountBtn.onclick = () => navigate("account");
+passwordBtn.onclick = () => openAccess("password");
+devicesBtn.onclick = () => openAccess("devices");
+familyBtn.onclick = () => openAccess("family");
+inviteBtn.onclick = () => openAccess("family", true);
 syncPageBtn.onclick = syncNotice.onclick = () => navigate("syncTitle");
 preferencesBtn.onclick = () => navigate("languageTheme");
 draftsBtn.onclick = () => navigate("drafts");
@@ -455,6 +559,11 @@ function populateLocalizedChrome(): void {
   document.title = i18n.t("appTitle");
   setHeaderIcon(profileBtn, i18n.t("profile"), "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21a8 6 0 0 1 16 0");
   accountBtn.textContent = i18n.t("account");
+  devicesBtn.textContent = i18n.t("devices");
+  familyBtn.textContent = i18n.t("family");
+  inviteBtn.textContent = i18n.t("inviteMember");
+  passwordBtn.textContent = i18n.t("changePassword");
+  checkAccessBtn.textContent = i18n.t("checkAccess");
   setHeaderIcon(backBtn, i18n.t("back"), "M20 12H4m7-7-7 7 7 7");
   preferencesBtn.textContent = i18n.t("languageTheme");
   prefsNote.textContent = i18n.t("localPreferences");
@@ -462,7 +571,7 @@ function populateLocalizedChrome(): void {
   setHeaderIcon(lockBtn, i18n.t("lockBtn"), "M8 10V7a4 4 0 0 1 8 0v3M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM12 14v3");
   banksBtn.textContent = i18n.t("banksBtn");
   backupBtn.textContent = i18n.t("backupBtn");
-  deviceAuthBtn.textContent = i18n.t("deviceAuthBtn");
+  deviceAuthBtn.textContent = i18n.t("quickUnlock");
   settingsBtn.textContent = i18n.t("timersBtn");
   diagBtn.textContent = i18n.t("diagnosticsBtn");
   signOutBtn.textContent = i18n.t("signOutLocal");
@@ -611,10 +720,12 @@ function commitDraft(draft: vault_domain_DraftPayload,
 }
 
 function clearWorkspace(): void {
+  closeAccess();
   copy.reset();
   copySource = null;
   bannerEl.replaceChildren();
   delete bannerEl.dataset.error;
+  timerRequest = null;
   mutation = null;
   workspaceSlot.inert = false;
   draftRequest = saveRequest = queuedSave = null;
@@ -623,6 +734,10 @@ function clearWorkspace(): void {
   activeDetailHandle = null;
   activeEditorHandle?.maskAllSecrets();
   activeEditorHandle = null;
+  if (showingDeviceAuthPanel) {
+    activeDeviceAuthAbort?.abort();
+    activeDeviceAuthAbort = null;
+  }
   if (activeBackupHandle) {
     backupPanelRevision++;
     activeDeviceAuthAbort?.abort();
@@ -662,6 +777,7 @@ function resetLockedView(): void {
 }
 
 function maskVisibleSecretsOnly(): void {
+  activeAccess?.mask();
   activeDetailHandle?.maskAllSecrets();
   activeEditorHandle?.maskAllSecrets();
   pwGenDialog.closeAndDiscard();
@@ -671,30 +787,56 @@ function maskVisibleSecretsOnly(): void {
   send({ type: "card_ocr_cancel" });
 }
 
-// B12/R7: Immediately hide secrets & stop camera on app switch; evaluate wall-clock timeout on return
+// Only a confirmed timer expiry may arm one automatic attempt. A failed or
+// cancelled assertion consumes it; a visibility event alone is not authorization.
+let automaticEpoch: number | null = null;
+let returning = false;
+let deviceAttempt = 0;
+let pendingUnlock: number | null = null;
+function onAutomaticReturn(): void {
+  if (automaticEpoch === null || document.visibilityState !== "visible") return;
+  const epoch = automaticEpoch;
+  automaticEpoch = null;
+  if (epoch !== currentSessionEpoch || currentMode !== "Locked" || !deviceAuthEnrolled ||
+      !deviceAuthProbe.verified || authInFlight || passInput.value) return;
+  void beginDeviceUnlock();
+}
+
+function cancelDeviceUnlock(): void {
+  if (pendingUnlock === null) return;
+  pendingUnlock = null;
+  activeDeviceAuthAbort?.abort();
+  activeDeviceAuthAbort = null;
+  authInFlight = false;
+  releaseTabLock();
+  syncControlVisibility();
+}
+
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
-    maskVisibleSecretsOnly();
+    returning = false;
+    cancelDeviceUnlock();
     if (isUnlocked) {
       privacyCurtain.hidden = false;
+      maskVisibleSecretsOnly();
       send({ type: "visibility_hidden" });
     }
+  } else if (isUnlocked) {
+    returning = true;
+    send({ type: "visibility_visible" });
   } else {
-    if (isUnlocked) {
-      send({ type: "visibility_visible" });
-    } else {
-      privacyCurtain.hidden = true;
+    returning = true;
+    privacyCurtain.hidden = true;
+    onAutomaticReturn();
+    if (workerInitialized && !authInFlight && (currentMode === "DisabledLocked" || currentMode === "PasswordChangeUnknown")) {
+      send({ type: "sync_now" });
     }
   }
 });
 
 function noteUserActivity(): void {
-  if (!isUnlocked) return;
-  const now = Date.now();
-  if (now - lastActivityPingMs >= 5_000) {
-    lastActivityPingMs = now;
-    send({ type: "user_activity" });
-  }
+  if (!isUnlocked || document.visibilityState !== "visible" || !privacyCurtain.hidden) return;
+  send({ type: "user_activity" });
 }
 for (const evName of ["pointerdown", "keydown", "input"] as const) {
   window.addEventListener(evName, noteUserActivity, { passive: true });
@@ -702,11 +844,13 @@ for (const evName of ["pointerdown", "keydown", "input"] as const) {
 
 window.addEventListener("online", () => {
   isOnline = true;
+  activeAccess?.setOnline(true);
   syncControlVisibility();
   if (workerInitialized) send({ type: "set_online", online: true });
 });
 window.addEventListener("offline", () => {
   isOnline = false;
+  activeAccess?.setOnline(false);
   syncControlVisibility();
   if (workerInitialized) send({ type: "set_online", online: false });
 });
@@ -762,22 +906,34 @@ unlockBtn.addEventListener("click", async () => {
   if (authInFlight) return;
   bannerEl.textContent = "";
   if (!passInput.value) return;
+  automaticEpoch = null;
   if (!(await acquireTabLockForAction())) return;
   send({ type: "unlock", password: passInput.value, memoryKib: 32768 });
 });
 
-unlockDeviceAuthBtn.addEventListener("click", async () => {
-  if (authInFlight) return;
+async function beginDeviceUnlock(): Promise<void> {
+  if (authInFlight || currentMode !== "Locked" || !deviceAuthEnrolled || !deviceAuthProbe.verified ||
+      document.visibilityState !== "visible") return;
+  automaticEpoch = null;
   bannerEl.textContent = "";
-  if (!deviceAuthProbe.verified) {
-    bannerEl.textContent = i18n.t("err_device_auth_unverified_environment");
+  const requestId = ++deviceAttempt;
+  pendingUnlock = requestId;
+  if (!(await acquireTabLockForAction())) {
+    if (pendingUnlock === requestId) pendingUnlock = null;
     return;
   }
-  if (!(await acquireTabLockForAction())) return;
-  send({ type: "device_auth_unlock_begin", environmentVerified: deviceAuthProbe.verified });
-});
+  if (pendingUnlock !== requestId || document.visibilityState !== "visible" || currentMode !== "Locked") {
+    if (pendingUnlock === requestId) cancelDeviceUnlock();
+    else if (!authInFlight) releaseTabLock();
+    return;
+  }
+  send({ type: "device_auth_unlock_begin", requestId, environmentVerified: deviceAuthProbe.verified });
+}
+unlockDeviceAuthBtn.addEventListener("click", () => void beginDeviceUnlock());
 
 lockBtn.addEventListener("click", () => {
+  automaticEpoch = null;
+  returning = false;
   authInFlight = false;
   maskVisibleSecretsOnly();
   clearWorkspace();
@@ -873,8 +1029,11 @@ function openBackupPanel(): void {
 
 function syncControlVisibility(): void {
   const mode = isUnlocked || initializingProfile ? "hidden" : currentMode === "Locked" ? "unlock"
-    : currentMode === "RequiresOnlineSignIn" ? "reauth" : currentMode === "SignedOut" ? "start" : "hidden";
+    : currentMode === "RequiresOnlineSignIn" || currentMode === "DisabledLocked" ? "reauth" : currentMode === "SignedOut" ? "start" : "hidden";
+  checkAccessBtn.hidden = isUnlocked || initializingProfile || currentMode !== "PasswordChangeUnknown";
+  checkAccessBtn.disabled = !isOnline || syncBusy;
   auth.update({ mode, busy: authInFlight, online: isOnline, allowTestBootstrap,
+    username: mode === "reauth" ? profileGuard.getActiveProfile()?.username : undefined,
     deviceAuth: deviceAuthEnrolled && deviceAuthProbe.verified });
   statusLine.textContent = initializingProfile || authInFlight ? i18n.t("vaultLoading")
     : currentMode === "Wiping" ? i18n.t("signingOut")
@@ -969,60 +1128,41 @@ function renderBankPanel(): void {
 }
 
 function renderTimerSettingsPanel(): void {
-  const card = el("section", { className: "card" });
-  card.append(el("h2", { text: i18n.t("timersPanelTitle") }));
-
-  const idleSelect = document.createElement("select");
-  for (const [label, ms] of [
-    ["1 minute", 60_000],
-    ["5 minutes (default)", 300_000],
-    ["15 minutes", 900_000],
-    ["30 minutes", 1_800_000],
-  ] as const) {
-    const o = document.createElement("option");
-    o.value = String(ms);
-    o.textContent = label;
-    idleSelect.append(o);
-  }
-  idleSelect.value = String(latestLockPolicy.idleTimeoutMs);
-
-  const bgSelect = document.createElement("select");
-  for (const [label, ms] of [
-    ["Immediately on switch (0s)", 0],
-    ["30 seconds away", 30_000],
-    ["1 minute away (default)", 60_000],
-    ["5 minutes away", 300_000],
-  ] as const) {
-    const o = document.createElement("option");
-    o.value = String(ms);
-    o.textContent = label;
-    bgSelect.append(o);
-  }
-  bgSelect.value = String(latestLockPolicy.backgroundTimeoutMs);
-
+  const card = el("section", { className: "card lock-settings" });
+  card.append(el("h2", { text: i18n.t("timersPanelTitle") }), el("p", { className: "muted", text: i18n.t("lockFirst") }));
+  const selector = (name: string, label: string, durations: number[], selected: number) => {
+    const group = el("label", { text: label });
+    const select = document.createElement("select");
+    select.name = name;
+    for (const ms of [...new Set([...durations, selected])].sort((a, b) => a - b)) {
+      const option = document.createElement("option");
+      option.value = String(ms);
+      option.textContent = !ms ? i18n.t("lockNow") : new Intl.NumberFormat(i18n.getLocale(), {
+        style: "unit", unit: ms % 60_000 === 0 ? "minute" : "second", unitDisplay: "long",
+      }).format(ms / (ms % 60_000 === 0 ? 60_000 : 1000));
+      select.append(option);
+    }
+    select.value = String(selected);
+    group.append(select);
+    card.append(group);
+    return select;
+  };
+  const idle = selector("idleTimeout", i18n.t("idleTimeoutLabel"), [60_000, 300_000, 900_000, 1_800_000], latestLockPolicy.idleTimeoutMs);
+  const background = selector("backgroundTimeout", i18n.t("backgroundTimeoutLabel"), [0, 30_000, 60_000, 300_000], latestLockPolicy.backgroundTimeoutMs);
   const row = el("div", { className: "row" });
-  const saveBtn = el("button", { className: "primary", text: i18n.t("saveBtn") });
-  saveBtn.addEventListener("click", () => {
-    send({
-      type: "set_lock_policy",
-      policy: {
-        idleTimeoutMs: Number(idleSelect.value),
-        backgroundTimeoutMs: Number(bgSelect.value),
-      },
-    });
-    clearWorkspace();
-  });
-  const closeBtn = el("button", { text: i18n.t("closeBtn") });
-  closeBtn.addEventListener("click", clearWorkspace);
-  row.append(saveBtn, closeBtn);
-
-  card.append(
-    el("label", { text: i18n.t("idleTimeoutLabel") }),
-    idleSelect,
-    el("label", { text: i18n.t("backgroundTimeoutLabel") }),
-    bgSelect,
-    row,
-  );
+  const save = el("button", { className: "primary", text: i18n.t("saveBtn") });
+  save.onclick = () => {
+    if (timerRequest !== null || !isUnlocked) return;
+    timerRequest = ++nextRequest;
+    bannerEl.replaceChildren();
+    workspaceSlot.inert = true;
+    send({ type: "set_lock_policy", requestId: timerRequest,
+      policy: { idleTimeoutMs: Number(idle.value), backgroundTimeoutMs: Number(background.value) } });
+  };
+  const close = el("button", { text: i18n.t("closeBtn") });
+  close.onclick = clearWorkspace;
+  row.append(save, close);
+  card.append(row, deviceAuthBtn, el("p", { className: "muted", text: i18n.t("autoUnlockHint") }));
   workspaceSlot.replaceChildren(card);
 }
 
@@ -1175,6 +1315,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     return;
   }
   if (msg.type === "error") {
+    cancelDeviceUnlock();
     initializingProfile = false;
     signOutBtn.disabled = false;
     pendingNewEntryType = null;
@@ -1187,12 +1328,24 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     return;
   }
 
+  if (msg.type === "access_result") {
+    if (pendingAccess?.id !== msg.requestId) return;
+    const { resolve } = pendingAccess;
+    pendingAccess = null;
+    resolve(msg.result);
+    return;
+  }
+  if (msg.type === "password_result") {
+    receivePasswordChange(msg);
+    return;
+  }
   if (msg.type === "auth_completed") {
     let admissionError: string | null = null;
     try {
       const admit = profileGuard.admitAccount({
         accountId: msg.accountId,
         username: msg.username,
+        isAdmin: msg.isAdmin,
         deviceAuthId: msg.deviceAuthId,
         apiBaseUrl: msg.apiBaseUrl,
         bearerToken: msg.bearerToken,
@@ -1224,21 +1377,31 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       releaseTabLock();
       syncControlVisibility();
     } else {
+      adminRole = msg.isAdmin;
       auth.clearSecrets();
     }
     return;
   }
 
+  if (msg.type === "lock_policy_result") {
+    if (timerRequest !== msg.requestId || !showingSettings || !isUnlocked) return;
+    timerRequest = null;
+    workspaceSlot.inert = false;
+    if (msg.ok) clearWorkspace();
+    else bannerEl.textContent = i18n.t("lockSaveFailed");
+    return;
+  }
+  if (msg.type === "automatic_lock") {
+    if (currentMode !== "Locked" || currentSessionEpoch !== msg.epoch || authInFlight) return;
+    automaticEpoch = msg.epoch;
+    if (msg.onReturn || returning) onAutomaticReturn();
+    return;
+  }
   if (msg.type === "visibility_result") {
-    isUnlocked = msg.unlocked;
-    if (!msg.unlocked) {
-      authInFlight = false;
-      resetLockedView();
-      releaseTabLock();
-    } else {
-      privacyCurtain.hidden = msg.privacyHidden;
+    if (msg.unlocked && isUnlocked && document.visibilityState === "visible" && !msg.privacyHidden) {
+      privacyCurtain.hidden = true;
+      returning = false;
     }
-    syncControlVisibility();
     return;
   }
 
@@ -1279,6 +1442,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   }
 
   if (msg.type === "device_auth_enroll_challenge") {
+    if (!showingDeviceAuthPanel || !isUnlocked || document.visibilityState !== "visible") return;
     if (!msg.ok || msg.opId === undefined || msg.epoch === undefined || !msg.prfSaltB64 || !msg.accountId) {
       bannerEl.textContent = i18n.translateError(msg.code ?? "device_auth_enroll_cancelled");
       return;
@@ -1295,7 +1459,8 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         signal: ac.signal,
       })
       .then((res) => {
-        if (activeDeviceAuthAbort === ac) activeDeviceAuthAbort = null;
+        if (ac.signal.aborted || activeDeviceAuthAbort !== ac || !showingDeviceAuthPanel || !isUnlocked) return;
+        activeDeviceAuthAbort = null;
         if (!res.ok) {
           bannerEl.textContent = i18n.translateError(res.code);
           send({
@@ -1328,7 +1493,9 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   }
 
   if (msg.type === "device_auth_unlock_challenge") {
+    if (msg.requestId !== pendingUnlock || !authInFlight || currentMode !== "Locked" || document.visibilityState !== "visible") return;
     if (!msg.ok || !msg.credentialIdB64 || !msg.prfSaltB64) {
+      pendingUnlock = null;
       authInFlight = false;
       syncControlVisibility();
       releaseTabLock();
@@ -1345,12 +1512,14 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         signal: ac.signal,
       })
       .then((res) => {
-        if (activeDeviceAuthAbort === ac) activeDeviceAuthAbort = null;
-        if (!res.ok) {
+        if (ac.signal.aborted || pendingUnlock !== msg.requestId || activeDeviceAuthAbort !== ac) return;
+        activeDeviceAuthAbort = null;
+        pendingUnlock = null;
+        if (!res.ok || document.visibilityState !== "visible" || currentMode !== "Locked") {
           authInFlight = false;
           syncControlVisibility();
           releaseTabLock();
-          bannerEl.textContent = i18n.translateError(res.code);
+          if (!res.ok) bannerEl.textContent = i18n.translateError(res.code);
           return;
         }
         send({
@@ -1540,11 +1709,29 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     updateRequired = msg.state.syncPausedUpdate;
     syncFailed = msg.sync.failed;
     lastSync = msg.sync.lastSyncAt;
+    const justOpened = msg.unlocked && !isUnlocked;
+    const enrollmentChanged = deviceAuthEnrolled !== msg.deviceAuthEnrolled;
     isUnlocked = msg.unlocked;
+    if (msg.state.mode !== "Locked") automaticEpoch = null;
     if (msg.unlocked) {
+      if (justOpened) {
+        returning = false;
+        if (document.visibilityState === "hidden") {
+          privacyCurtain.hidden = false;
+          send({ type: "visibility_hidden" });
+        }
+      }
       authInFlight = false;
     }
     currentMode = msg.state.mode;
+    if (msg.isAdmin !== undefined && msg.isAdmin !== adminRole) {
+      adminRole = msg.isAdmin;
+      try { profileGuard.updateRole(msg.state.accountId, msg.state.deviceAuthId, adminRole); }
+      catch { /* Only the offline display hint is stale; authority stays on the server. */ }
+      updateAccountActions();
+      renderHome();
+    }
+    if (activeAccess && (currentMode !== "Unlocked" || (accessRoute === "family" && !adminRole))) clearWorkspace();
     workerInitialized = msg.state.mode !== "SignedOut";
     currentSessionEpoch = msg.state.sessionEpoch;
     deviceAuthEnrolled = msg.deviceAuthEnrolled;
@@ -1553,7 +1740,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     hasPendingExportConfirm = msg.hasPendingExportConfirm;
     vaultShell.hidden = !msg.unlocked;
     syncControlVisibility();
-    if (showingDeviceAuthPanel && msg.unlocked && msg.items) {
+    if (showingDeviceAuthPanel && msg.unlocked && enrollmentChanged) {
       renderDeviceAuthPanel();
     }
     if (!msg.unlocked) {
@@ -1564,6 +1751,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     }
     if (msg.state.mode === "SignedOut") {
       authInFlight = false;
+      adminRole = undefined;
       profileGuard.clearProfile();
       releaseTabLock();
     }
@@ -1644,6 +1832,41 @@ deviceAuthProvider.probeEnvironment().then((probe) => {
 
 // Auto-initialize Worker for an already signed-in single-account browser profile (cold reload / offline open!)
 const existingLocalProfile = profileGuard.getActiveProfile();
+adminRole = existingLocalProfile?.isAdmin;
+
+// Only the fragment carries the one-time invitation. Remove it before any network call.
+async function openInvitationLink(): Promise<void> {
+  if (!location.hash.startsWith("#invite=")) return;
+  const code = invitationCode(location.href, location.href);
+  history.replaceState(null, "", location.pathname + location.search);
+  if (isUnlocked || authInFlight || profileGuard.getActiveProfile()) {
+    bannerEl.textContent = i18n.t("singleAccountBlocked");
+    return;
+  }
+  if (!code) {
+    bannerEl.textContent = i18n.t("err_invite_not_found");
+    return;
+  }
+  auth.openInvitation(code);
+  if (!isOnline) return;
+  let notice = i18n.t("inviteCheckFailed");
+  try {
+    const response = await fetch(`${apiBaseUrl}/api/invites/preview`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: code }),
+      redirect: "error", cache: "no-store", signal: AbortSignal.timeout(12_000),
+    });
+    if (response.ok) {
+      const preview = await response.json();
+      if (preview.valid === true) notice = i18n.t("inviteAccepted");
+      else if (preview.valid === false) notice = i18n.t(preview.status === "Expired" ? "err_invite_expired"
+        : preview.status === "AlreadyRedeemed" ? "err_invite_already_used"
+        : preview.status === "Cancelled" ? "err_invite_cancelled" : "err_invite_not_found");
+    }
+  } catch { /* The user can retry registration with the original code. */ }
+  if (!isUnlocked && !authInFlight && authInviteInput.value === code) bannerEl.textContent = notice;
+}
+window.addEventListener("hashchange", () => void openInvitationLink());
+void openInvitationLink();
 
 // Probe non-secret server capability (/api/health): fail-closed to production mode (bootstrap hidden, blank password)
 fetch(`${apiBaseUrl}/api/health`)
@@ -1662,6 +1885,7 @@ if (existingLocalProfile) {
   send({
     type: "init",
     apiBaseUrl: existingLocalProfile.apiBaseUrl,
+    isAdmin: existingLocalProfile.isAdmin,
     accountId: existingLocalProfile.accountId,
     deviceAuthId: existingLocalProfile.deviceAuthId,
     bearerToken: existingLocalProfile.bearerToken ?? "",

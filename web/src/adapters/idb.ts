@@ -37,6 +37,18 @@ export interface SignedPendingOp {
   readonly signature: string;
 }
 
+/** Local unlock metadata only. Never include a verifier, password, token or plaintext key. */
+export interface UnlockProfile {
+  readonly accountId: string;
+  readonly deviceAuthId: string;
+  readonly passwordVersion: number;
+  readonly kdfSalt: string;
+  readonly kdfMemoryKib: number;
+  readonly kdfIterations: number;
+  readonly kdfParallelism: number;
+  readonly wrappedVaultKey: protocol_EncryptedEnvelope;
+}
+
 export interface BackupReminderMeta {
   readonly firstSavedAt: string | null;
   readonly lastConfirmedBackupAt: string | null;
@@ -64,6 +76,7 @@ export interface PersistedMeta {
   readonly outboxSeqCounter: number;
   readonly mode: ClientMode;
   readonly pendingOp: SignedPendingOp | null;
+  readonly unlockProfile?: UnlockProfile;
   readonly lockPolicy?: vault_domain_LockTimerPolicy;
   readonly backupMeta?: BackupReminderMeta;
   readonly deviceAuthEnrollment?: StoredDeviceAuthEnrollment | null;
@@ -156,7 +169,7 @@ export interface AccountStore {
   ): Promise<{ readonly outboxCount: number; readonly outboxMaxSeq: number }>;
   commitPullPage(rows: readonly protocol_PullEntryRow[], nextSeq: number): Promise<void>;
   wipePriorGeneration(newGeneration: number): Promise<void>;
-  persistPendingOp(pending: SignedPendingOp | null, mode: ClientMode): Promise<void>;
+  persistPendingOp(pending: SignedPendingOp | null, mode: ClientMode, profile?: UnlockProfile): Promise<void>;
   listEntries(): Promise<StoredEntryRecord[]>;
   getEntry(entryId: string): Promise<StoredEntryRecord | null>;
   saveDraft(draft: StoredDraftRecord): Promise<void>;
@@ -175,6 +188,18 @@ export interface AccountStore {
 
 const DB_PREFIX = "pwdmngr.account.";
 const DB_VERSION = 1;
+
+// Clear the ticket and install its replacement unlock data in one transaction.
+function withPendingOp(meta: PersistedMeta, pendingOp: SignedPendingOp | null, mode: ClientMode, profile?: UnlockProfile): PersistedMeta {
+  if (profile && meta.unlockProfile && profile.passwordVersion < meta.unlockProfile.passwordVersion) {
+    throw new MutationRefused("password_changed_sign_in_required");
+  }
+  return {
+    ...meta, pendingOp, mode,
+    ...(profile ? { unlockProfile: profile } : {}),
+    ...(profile || mode === "RequiresOnlineSignIn" ? { deviceAuthEnrollment: null } : {}),
+  };
+}
 
 function openAccountDb(accountId: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -434,11 +459,11 @@ export class IdbAccountStore implements AccountStore {
     });
   }
 
-  async persistPendingOp(pending: SignedPendingOp | null, mode: ClientMode): Promise<void> {
+  async persistPendingOp(pending: SignedPendingOp | null, mode: ClientMode, profile?: UnlockProfile): Promise<void> {
     const db = await this.getDb();
     await transact(db, ["meta"], "readwrite", async (tx) => {
       const meta = await this.readMetaInTx(tx);
-      await this.writeMetaInTx(tx, { ...meta, pendingOp: pending, mode });
+      await this.writeMetaInTx(tx, withPendingOp(meta, pending, mode, profile));
     });
   }
 
@@ -674,8 +699,8 @@ export class InMemoryAccountStore implements AccountStore {
     };
   }
 
-  async persistPendingOp(pending: SignedPendingOp | null, mode: ClientMode): Promise<void> {
-    this.meta = { ...this.meta, pendingOp: pending, mode };
+  async persistPendingOp(pending: SignedPendingOp | null, mode: ClientMode, profile?: UnlockProfile): Promise<void> {
+    this.meta = withPendingOp(this.meta, pending, mode, profile);
   }
 
   async listEntries(): Promise<StoredEntryRecord[]> {

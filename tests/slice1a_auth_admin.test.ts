@@ -22,7 +22,8 @@ import {
   signInOnline,
   type AuthSessionBundle,
 } from "../web/src/adapters/accountFlow.ts";
-import { InMemoryAccountStore } from "../web/src/adapters/idb.ts";
+import { IdbAccountStore, InMemoryAccountStore } from "../web/src/adapters/idb.ts";
+import type { WorkerCommand, WorkerMessage } from "../web/src/worker/vaultWorker.ts";
 import { deriveArgon2idDisposable, type KdfParams } from "../web/src/adapters/kdf.ts";
 import { VaultRuntime, type FetchLike } from "../web/src/worker/vaultRuntime.ts";
 import { createWorkerHandler } from "../worker/src/app.ts";
@@ -82,7 +83,7 @@ async function createEnv() {
     return { status: resp.status, data };
   }
 
-  function makeRuntimeFromSession(session: AuthSessionBundle) {
+  function makeRuntimeFromSession(session: AuthSessionBundle, transport = fetchFn) {
     const store = new InMemoryAccountStore();
     const initialState: ClientState = {
       accountId: session.accountId,
@@ -110,7 +111,7 @@ async function createEnv() {
       apiBaseUrl: "https://pwdmngr.local",
       bearerToken: session.token,
       initialState,
-      fetchFn,
+      fetchFn: transport,
       now: () => clock,
     });
     runtime.localKdfSaltB64 = session.kdfSaltB64;
@@ -453,6 +454,254 @@ test("A29/A31/A32/A33: Owner promote/demote, last-admin protection, atomic invit
   } finally {
     h.db.close();
   }
+});
+
+async function passwordFixture(t: import("node:test").TestContext, intercept: (route: string, send: () => Promise<Response>) => Promise<Response>) {
+  const h = await createEnv();
+  t.after(() => h.db.close());
+  const currentPassword = "TestOriginalЁMaster#2026!";
+  const reg = await registerFromInvite({
+    core: h.clientCore, kdfWasmSource: kdfWasmBytes, apiBaseUrl: "https://pwdmngr.local",
+    inviteToken: (await issueAdminInvite(h.db, h.now())).token, username: "localtest",
+    password: currentPassword, deviceLabel: "synthetic", kdfParams: TEST_KDF, fetchFn: h.fetchFn,
+  });
+  if (!reg.ok) throw new Error("fixture registration failed");
+  const options = { currentPassword, currentKdfSaltB64: reg.session.kdfSaltB64, currentKdfParams: TEST_KDF,
+    newPassword: "AnotherNewЁMaster#2026!", newKdfParams: TEST_KDF, kdfWasmSource: kdfWasmBytes };
+  const { runtime, store } = h.makeRuntimeFromSession(reg.session, (input, init) =>
+    intercept(new URL(String(input)).pathname, () => h.fetchFn(input, init)));
+  return { runtime, store, h, session: reg.session, options };
+}
+
+test("B20: worker persists only the updated unlock profile and ignores stale init after restart", async t => {
+  const { h, options, session, store } = await passwordFixture(t, (_, send) => send());
+  const messages: WorkerMessage[] = [];
+  const scope = { postMessage: (msg: WorkerMessage) => messages.push(msg), onmessage: async (_: { data: WorkerCommand }) => {} };
+  const send = async (data: WorkerCommand) => { messages.length = 0; await scope.onmessage({ data }); };
+  const before = Object.getOwnPropertyDescriptor(globalThis, "self");
+  Object.defineProperty(globalThis, "self", { configurable: true, value: scope });
+  t.after(async () => {
+    await send({ type: "lock" });
+    if (before) Object.defineProperty(globalThis, "self", before);
+    else Reflect.deleteProperty(globalThis, "self");
+  });
+  // Only replace the storage and transport boundaries; run the actual worker and WASM.
+  for (const name of Object.getOwnPropertyNames(InMemoryAccountStore.prototype)) {
+    if (name === "constructor") continue;
+    t.mock.method(IdbAccountStore.prototype, name, Reflect.get(store, name).bind(store));
+  }
+  let submissions = 0;
+  let loseReply = false;
+  t.mock.method(globalThis, "fetch", async (input: string, init?: RequestInit) => {
+    if (input === "local:core") return new Response(clientWasmBytes);
+    if (input === "local:kdf") return new Response(kdfWasmBytes);
+    const response = await h.fetchFn(input, init);
+    if (input.endsWith("/password-change")) {
+      submissions++;
+      if (loseReply) throw new TypeError("lost reply");
+    }
+    return response;
+  });
+  await import("../web/src/worker/vaultWorker.ts");
+  const init = { type: "init", accountId: session.accountId, deviceAuthId: session.deviceAuthId,
+    apiBaseUrl: "https://pwdmngr.local", bearerToken: session.token, clientWasmUrl: "local:core", kdfWasmUrl: "local:kdf",
+    kdfSalt: session.kdfSaltB64, kdfMemoryKib: TEST_KDF.memoryKib, kdfIterations: TEST_KDF.iterations,
+    kdfParallelism: 1, passwordVersion: 1, wrappedVaultKey: session.wrappedVaultKey } as const;
+  const state = () => messages.findLast(m => m.type === "state");
+  const result = () => messages.find(m => m.type === "password_result");
+  await send(init);
+  await send({ type: "unlock", password: options.currentPassword });
+  assert.equal(state()?.unlocked, true);
+  const change = { type: "change_password", requestId: 7, currentPassword: options.currentPassword,
+    newPassword: options.newPassword, confirmPassword: options.newPassword } as const;
+  await send({ ...change, confirmPassword: "" });
+  assert.equal(result()?.code, "passwords_do_not_match");
+  assert.equal(submissions, 0);
+  await send({ ...change, currentPassword: "incorrect" });
+  assert.equal(result()?.code, "invalid_current_password");
+  await send(change);
+  assert.equal(result()?.ok, true);
+  assert.equal(result()?.requestId, 7);
+  assert.equal(result()?.profile?.passwordVersion, 2);
+  assert.equal(state()?.unlocked, true);
+  assert.equal(state()?.state.generation, 1);
+  assert.equal((await store.getMeta()).pendingOp, null);
+  for (const secret of [options.currentPassword, options.newPassword, session.vaultKeyB64, session.token, "signature", "Verifier"]) {
+    assert.equal(JSON.stringify([messages, await store.getMeta()]).includes(secret), false);
+  }
+  await send(init);
+  assert.equal(state()?.state.passwordVersion, 2);
+  await send({ type: "unlock", password: options.currentPassword });
+  assert.equal(messages.some(m => m.type === "state" && m.unlocked), false);
+  await send({ type: "unlock", password: options.newPassword });
+  assert.equal(state()?.unlocked, true);
+  loseReply = true;
+  await send({ ...change, currentPassword: options.newPassword, newPassword: options.currentPassword, confirmPassword: options.currentPassword });
+  assert.equal(result()?.code, "password_change_unknown_locked");
+  assert.equal(state()?.unlocked, false);
+  await send(init);
+  assert.equal(state()?.state.mode, "Locked");
+  assert.equal(state()?.state.passwordVersion, 3);
+  assert.equal(messages.some(m => m.type === "state" && m.unlocked), false);
+  await send(init);
+  await send({ type: "unlock", password: options.currentPassword });
+  assert.equal(state()?.unlocked, true);
+  assert.equal(submissions, 3);
+
+  // A42: another device changes the password. Re-authenticate online once and restart offline.
+  const second = await signInOnline({ core: h.clientCore, kdfWasmSource: kdfWasmBytes,
+    apiBaseUrl: init.apiBaseUrl, username: "localtest", password: options.currentPassword,
+    deviceLabel: "synthetic-second", fetchFn: h.fetchFn });
+  if (!second.ok) throw new Error("fixture sign-in failed");
+  const remote = h.makeRuntimeFromSession(second.session);
+  const changed = await remote.runtime.changeMasterPassword({ ...options, currentKdfSaltB64: second.session.kdfSaltB64 });
+  assert.equal(changed.ok && changed.outcome, "Committed");
+  await send({ type: "sync_now" });
+  assert.equal(state()?.state.mode, "RequiresOnlineSignIn");
+  assert.equal(state()?.unlocked, false);
+  await send(init);
+  assert.equal(state()?.state.mode, "RequiresOnlineSignIn");
+  await send({ type: "unlock", password: options.currentPassword });
+  assert.equal(messages.some(m => m.type === "state" && m.unlocked), false);
+  await send({ type: "online_sign_in", existingAccountId: session.accountId, apiBaseUrl: init.apiBaseUrl,
+    username: "localtest", password: options.newPassword, deviceLabel: "synthetic",
+    clientWasmUrl: init.clientWasmUrl, kdfWasmUrl: init.kdfWasmUrl });
+  const auth = messages.find(m => m.type === "auth_completed");
+  if (!auth) throw new Error("missing reauth result");
+  assert.equal(state()?.unlocked, true);
+  await send({ ...init, ...auth, type: "init" });
+  assert.equal(state()?.state.mode, "Locked");
+  await send({ type: "set_online", online: false });
+  await send({ type: "unlock", password: options.newPassword });
+  assert.equal(state()?.unlocked, true);
+});
+
+test("B20: failed durable ticket write never submits or leaves a phantom password change", async t => {
+  let submissions = 0;
+  const { runtime, store, options } = await passwordFixture(t, async (path, send) => {
+    if (path.endsWith("/password-change")) submissions++;
+    return send();
+  });
+  const persist = store.persistPendingOp.bind(store);
+  store.persistPendingOp = async (...args) => {
+    if (args[0]) throw new Error("local write failed");
+    return persist(...args);
+  };
+  const failed = await runtime.changeMasterPassword(options).catch(() => null);
+  assert.equal(submissions, 0);
+  assert.equal(runtime.getState().pendingOp == null, true); // WASM Option::None may be absent.
+  assert.equal((await store.getMeta()).pendingOp, null);
+  assert.equal(runtime.isUnlockedInMemory(), true);
+  assert.deepEqual(failed, { ok: false, code: "local_storage_error" });
+});
+
+test("B20: a cancelled resolution cannot install stale unlock data after sign-out", async t => {
+  const resolving = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { runtime, store, options } = await passwordFixture(t, async (path, send) => {
+    const response = await send();
+    if (path.endsWith("/resolve")) { resolving.resolve(); await release.promise; }
+    return response;
+  });
+  const originalSalt = runtime.localKdfSaltB64;
+  await runtime.changeMasterPassword({ ...options, faults: { dropReplyAfterCommit: true } });
+  runtime.triggerSyncNow();
+  await resolving.promise;
+  runtime.signOut(0, true);
+  release.resolve();
+  await runtime.whenIdle();
+  assert.equal(runtime.getState().mode, "SignedOut");
+  assert.equal(runtime.localKdfSaltB64 === originalSalt, true);
+  assert.equal((await store.getMeta()).unlockProfile, undefined);
+});
+
+test("B20: offline and ticket transport errors never enter A43 or submit", async t => {
+  let requests = 0;
+  const { runtime, store, options } = await passwordFixture(t, async () => {
+    requests++;
+    throw new TypeError("connection lost");
+  });
+  runtime.setOnline(false);
+  const offline = await runtime.changeMasterPassword(options).catch(() => null);
+  assert.equal(requests, 0);
+  assert.equal(offline?.ok, false);
+  runtime.setOnline(true);
+  assert.equal((await runtime.changeMasterPassword(options)).ok, false);
+  assert.equal(requests, 1);
+  assert.equal(runtime.isUnlockedInMemory(), true);
+  assert.equal((await store.getMeta()).pendingOp, null);
+});
+
+test("B20: interrupted session during ticket acquisition cannot change the password after unlock", async t => {
+  const ticket = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let submissions = 0;
+  const { runtime, store, options, session } = await passwordFixture(t, async (path, send) => {
+    if (path.endsWith("/ticket")) { ticket.resolve(); await release.promise; }
+    if (path.endsWith("/password-change")) submissions++;
+    return send();
+  });
+  const result = runtime.changeMasterPassword(options);
+  await ticket.promise;
+  runtime.lock();
+  runtime.unlockWithVaultKey(session.vaultKeyB64);
+  release.resolve();
+  assert.equal((await result).ok, false);
+  assert.equal(submissions, 0);
+  assert.equal((await store.getMeta()).pendingOp, null);
+});
+
+test("B20: lock during submission prevents transient unlock, export and premature resolution", async t => {
+  const submitted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let resolves = 0;
+  const { runtime, store, options, session } = await passwordFixture(t, async (path, send) => {
+    if (path.endsWith("/password-change")) { submitted.resolve(); await release.promise; }
+    if (path.endsWith("/resolve")) resolves++;
+    return send();
+  });
+  const result = runtime.changeMasterPassword(options);
+  await submitted.promise;
+  assert.equal((await store.getMeta()).mode, "PasswordChangeUnknown");
+  const exported = runtime.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true });
+  runtime.lock();
+  runtime.unlockWithVaultKey(session.vaultKeyB64);
+  runtime.triggerSyncNow();
+  await runtime.whenIdle();
+  release.resolve();
+  const response = await result;
+  assert.equal(exported.ok, false);
+  assert.equal(resolves, 0);
+  assert.equal(response.ok && response.outcome, "Committed");
+  assert.equal(runtime.getState().mode, "Locked");
+  assert.equal(runtime.isUnlockedInMemory(), false);
+  assert.equal((await store.getMeta()).unlockProfile?.passwordVersion, 2);
+});
+
+test("B20: lost HTTP reply after commit locks immediately, resolves without resubmission", async t => {
+  let submissions = 0;
+  const { runtime, store, options, session } = await passwordFixture(t, async (path, send) => {
+    const response = await send();
+    if (path !== "/api/account/password-change") return response;
+    submissions++;
+    assert.equal(response.status, 200);
+    throw new TypeError("lost reply");
+  });
+  runtime.setDeviceAuthEnrolled(true);
+  const result = await runtime.changeMasterPassword(options).catch(() => null);
+  assert.equal(submissions, 1);
+  assert.equal(runtime.getState().mode, "PasswordChangeUnknown");
+  assert.equal(runtime.isUnlockedInMemory(), false);
+  assert.equal((await store.getMeta()).pendingOp?.ticket.opId, result?.ok && result.ticket.opId);
+  runtime.unlockWithVaultKey(session.vaultKeyB64);
+  assert.equal(runtime.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true }).ok, false);
+  runtime.triggerSyncNow();
+  await runtime.whenIdle();
+  assert.equal(submissions, 1);
+  assert.equal(runtime.getState().mode, "Locked");
+  assert.equal(runtime.getState().passwordVersion, 2);
+  assert.equal(runtime.isDeviceAuthEnrolled(), false);
+  assert.equal(runtime.isUnlockedInMemory(), false);
 });
 
 test("A13/A27/A38/A42/A43: Online password change, other-device A42 lock+recovery, A43 unknown outcomes", async () => {
