@@ -570,7 +570,32 @@ async def run_e2e(
             await cdp.eval_js("press('Profile')")
             assert await cdp.eval_js("""![...document.querySelectorAll('.profile-menu button')].some(b => visible(b) && b.textContent.startsWith('Family'))"""), 'ordinary member profile'
             report["memberProfile"] = True
-            await cdp.eval_js("""press('Language and theme');
+            # B26/B27: system language describes the device, not the current manual choice.
+            assert await cdp.eval_js("visible(document.querySelector('.profile-menu .about-app'))"), 'About screen is missing'
+            await cdp.eval_js("press('About')")
+            await wait_until(cdp, 'running version', "visible(document.querySelector('.workspace button')) && document.querySelector('.workspace').innerText.includes('PwdMngr')")
+            await cdp.eval_js("document.querySelector('.workspace button').click()")
+            await wait_until(cdp, 'back from about', "visible(document.querySelector('.profile-menu'))")
+            await cdp.eval_js("press('Language and theme')")
+            assert await cdp.eval_js("""(() => {
+                const [language, theme] = document.querySelectorAll('.pref-bar select');
+                const choose = (field, value) => { field.value = value; field.dispatchEvent(new Event('change')); };
+                const system = navigator.language.toLowerCase().startsWith('ru') ? 'ru' : 'en';
+                choose(language, system === 'ru' ? 'en' : 'ru');
+                const correctSystem = language.options[0].textContent.includes(system === 'ru' ? 'Русский' : 'English');
+                choose(language, 'en');
+                const write = Storage.prototype.setItem;
+                Storage.prototype.setItem = function(key, value) {
+                    if (key === 'pwdmngr:v1:theme') throw new DOMException('full', 'QuotaExceededError');
+                    return write.call(this, key, value);
+                };
+                try { choose(theme, 'dark'); } finally { Storage.prototype.setItem = write; }
+                const warned = visible(document.querySelector('.preference-warning')) && document.documentElement.dataset.theme === 'dark';
+                choose(theme, 'system');
+                return correctSystem && warned && !visible(document.querySelector('.preference-warning')) && testErrors === 0;
+            })()"""), 'system language and preference write feedback'
+            report["preferenceRecovery"] = True
+            await cdp.eval_js("""
                 window.setTestLocale = locale => {
                     const selector = document.querySelector('.pref-bar select');
                     selector.value = locale;
@@ -779,9 +804,8 @@ async def run_e2e(
             await cdp.eval_js("press('Back'); press('Backup & Restore')")
             await cdp.eval_js("""(() => {
                 window.holdExport = true;
-                const format = document.querySelector('.workspace select');
-                format.value = 'plaintext';
-                format.dispatchEvent(new Event('change'));
+                press('Create backup'); press('Without password');
+                fillField('[data-bk=master-pw]', crypto.randomUUID());
                 press('Create backup file');
                 press('Close');
             })()""")
@@ -1023,30 +1047,24 @@ async def run_e2e(
 
             # Verify offline Backup Export with Device Auth in Airplane Mode (A13/A14)
             await cdp.eval_js("press('Profile'); press('Backup & Restore')")
-            await wait_until(
-                cdp,
-                "Export with device auth button visible in Backup panel",
-                """(() => [...document.querySelectorAll('.vault-shell button')].some(b => b.textContent.trim() === 'Export with device auth'))()""",
-            )
-            await cdp.eval_js(
-                """(() => {
-                    const modeSel = document.querySelector('.vault-shell .subcard select');
-                    modeSel.value = 'plaintext';
-                    modeSel.dispatchEvent(new Event('change'));
-                    if (modeSel.closest('.subcard').querySelector('input[type=checkbox]')) throw Error('Unexpected plaintext acknowledgement');
-                    const expBtn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Export with device auth');
-                    expBtn.click();
-                })()"""
-            )
-            await wait_until(
-                cdp,
-                "Offline backup export succeeded via WebAuthn PRF device auth in Airplane Mode",
-                """(() => {
-                    const btn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Yes, I saved the file');
-                    return btn && !btn.closest('.reminder-banner').hidden;
-                })()""",
-                timeout_sec=15.0,
-            )
+            await wait_until(cdp, 'backup options', "visible(document.querySelector('[data-bk=create]'))")
+            await cdp.eval_js("press('Create backup'); press('Without password')")
+            assert await cdp.eval_js("""visible(document.querySelector('[data-bk=submit-device]')) &&
+                ![...document.querySelectorAll('.workspace input[type=checkbox]')].some(visible)""")
+            await cdp.eval_js("""window.previousDate = document.querySelector('[data-bk=meta-backup]').textContent;
+                window.downloadCount = 0;
+                HTMLAnchorElement.prototype.click = function() { if (this.download) window.downloadCount++; };
+                press('Export with device auth')""")
+            await wait_until(cdp, 'offline download requested via device auth',
+                "downloadCount === 1 && visible(document.querySelector('[data-bk=confirm-yes]'))", timeout_sec=15.0)
+            assert await cdp.eval_js("document.querySelector('[data-bk=meta-backup]').textContent === previousDate")
+            await cdp.eval_js("document.querySelector('[data-bk=confirm-yes]').click()")
+            await wait_until(cdp, 'offline confirmation durably recorded',
+                "visible(document.querySelector('[data-bk=confirm-done]')) && document.querySelector('[data-bk=meta-backup]').textContent !== previousDate")
+            await cdp.eval_js("document.querySelector('[data-bk=confirm-done]').click(); press('Create backup')")
+            assert await cdp.eval_js("""downloadCount === 1 && visible(document.querySelector('[data-bk=format-encrypted]')) &&
+                visible(document.querySelector('[data-bk=format-plaintext]')) && !visible(document.querySelector('[data-bk=master-pw]'))""")
+            report["backupFormatAndConfirmation"] = True
             report["offlineDeviceAuthBackupExport"] = True
 
             # Disable Device Auth while unlocked in Airplane Mode (A15: zero extra prompt!)
@@ -1248,6 +1266,89 @@ async def run_e2e(
                 await cdp.eval_js("fillField('[name=master]',nextFixtureValue()); press('Unlock')")
                 await wait_until(cdp, 'new value and retained draft after restart', "testState.mode === 'Unlocked' && testState.drafts === 1 && document.querySelectorAll('.entry-row').length === 1")
                 report["passwordChangeAndRestart"] = True
+                # B26: switch only this in-memory server to a second shell/worker generation.
+                await cdp.eval_js("press('Profile'); press('About'); press('Check for updates')")
+                await wait_until(cdp, 'build matches running page', "!!document.querySelector('.about-panel[data-update=current]')")
+                assert await cdp.eval_js("""(async () => {
+                    const build = document.querySelector('meta[name=pwdmngr-build]').content;
+                    if (!document.querySelector('.about-version').textContent.includes(build)) return false;
+                    const reply = await fetch('/__e2e/next-build', {method:'POST'});
+                    return reply.ok;
+                })()""")
+                await cdp.eval_js("press('Check for updates')")
+                await wait_until(cdp, 'new build waiting', "visible(document.querySelector('.about-restart'))", timeout_sec=25)
+                await cdp.eval_js("press('Later')")
+                await wait_until(cdp, 'profile after deferral', "visible(document.querySelector('.profile-menu .about-app'))")
+                await cdp.eval_js("press('About')")
+                assert await cdp.eval_js("testState.mode === 'Unlocked' && !document.querySelector('.about-version').textContent.includes('ba5eba11cafe')")
+                await cdp.eval_js("press('Check for updates')")
+                await wait_until(cdp, 'reopen deferred update', "visible(document.querySelector('.about-restart'))")
+                # Hold activation after the vault worker has acknowledged locking. The old
+                # document must not offer unlock while activation is still outstanding.
+                await cdp.eval_js("""(() => {
+                    window.oldBuildStillOpen = true;
+                    const post = ServiceWorker.prototype.postMessage;
+                    ServiceWorker.prototype.postMessage = function(data, ...args) {
+                        if (data?.type !== 'activate-build') return post.call(this, data, ...args);
+                        ServiceWorker.prototype.postMessage = post;
+                        window.releaseActivation = () => post.call(this, data, ...args);
+                    };
+                    press('Lock and restart');
+                })()""")
+                await wait_until(cdp, 'locked pending activation', "typeof releaseActivation === 'function' && testState.mode === 'Locked'")
+                assert await cdp.eval_js("!visible(document.querySelector('[name=master]'))"), 'unlock offered before update activation'
+                await cdp.eval_js('releaseActivation()')
+                await wait_until(cdp, 'new build starts locked', """!window.oldBuildStillOpen &&
+                    document.querySelector('meta[name=pwdmngr-build]')?.content === 'ba5eba11cafe' &&
+                    window.testState?.mode === 'Locked' && visible(document.querySelector('[name=master]'))""", timeout_sec=25)
+                await cdp.eval_js("fillField('[name=master]',nextFixtureValue()); press('Unlock')")
+                await wait_until(cdp, 'draft retained on update', "testState.mode === 'Unlocked' && testState.drafts === 1 && document.querySelectorAll('.entry-row').length === 1")
+                report["updateDeferredAndRestartedLocked"] = True
+
+                # B24: only this disposable account and a generated in-memory file; never write a file.
+                await cdp.eval_js("""(() => {
+                    const make = URL.createObjectURL;
+                    let saved;
+                    URL.createObjectURL = function(blob) { saved = blob; return make.call(URL, blob); };
+                    HTMLAnchorElement.prototype.click = function() {};
+                    window.chooseSyntheticBackup = () => {
+                        URL.createObjectURL = make;
+                        const file = document.querySelector('[data-bk=file]');
+                        const transfer = new DataTransfer();
+                        transfer.items.add(new File([saved], 'fixture.json', {type:'application/json'}));
+                        file.files = transfer.files; file.dispatchEvent(new Event('change'));
+                        saved = null; delete window.chooseSyntheticBackup;
+                    };
+                    press('Profile'); press('Backup & Restore'); press('Create backup'); press('With password');
+                    fillField('[data-bk=file-pw]', nextFixtureValue() + 'File');
+                    fillField('[data-bk=file-pw2]', nextFixtureValue() + 'File');
+                    fillField('[data-bk=master-pw]', nextFixtureValue());
+                    document.querySelector('[data-bk=submit-master]').click();
+                })()""")
+                await wait_until(cdp, 'encrypted file generated', "visible(document.querySelector('[data-bk=confirm-no]'))")
+                await cdp.eval_js("document.querySelector('[data-bk=confirm-no]').click(); press('Close')")
+                await wait_until(cdp, 'profile after declining confirmation', "visible(document.querySelector('.profile-menu .about-app'))")
+                await cdp.eval_js("""press('Backup & Restore');
+                    document.querySelector('[data-bk=open-verify]').click(); chooseSyntheticBackup()""")
+                await wait_until(cdp, 'protected file recognized', "visible(document.querySelector('[data-bk=decrypt-pw]'))")
+                await cdp.eval_js("fillField('[data-bk=decrypt-pw]', nextFixtureValue() + 'File'); document.querySelector('[data-bk=verify]').click()")
+                await wait_until(cdp, 'verified file', "visible(document.querySelector('[data-bk=to-restore]'))")
+                assert await cdp.eval_js("""(() => {
+                    const field = name => document.querySelector(`[data-bk=${name}]`);
+                    field('to-restore').click();
+                    if (field('restore-ack').checked || !field('restore-submit').disabled || testState.drafts !== 1) return false;
+                    fillField('[data-bk=restore-master-pw]', nextFixtureValue());
+                    if (!field('restore-submit').disabled) return false;
+                    field('restore-ack').click();
+                    if (field('restore-submit').disabled) return false;
+                    field('restore-submit').click(); return true;
+                })()""")
+                await wait_until(cdp, 'verified local replacement', "document.querySelector('[data-bk=restore-status]')?.textContent.includes('Vault restored.') && testState.drafts === 0 && !testState.pending", timeout_sec=25)
+                await cdp.eval_js("press('Close')")
+                await wait_until(cdp, 'profile after restore', "visible(document.querySelector('.profile-menu .about-app'))")
+                await cdp.eval_js("press('Back')")
+                await wait_until(cdp, 'restored list', "document.querySelectorAll('.entry-row').length === 1 && testState.mode === 'Unlocked' && testErrors === 0")
+                report["encryptedBackupRestore"] = True
                 await cdp.eval_js("press('Profile'); press('Account'); press('Sign out on this device')")
                 await wait_until(cdp, "fixture sign out", "visible(document.querySelector('dialog[open] button.danger'))")
                 await cdp.eval_js("document.querySelector('dialog[open] button.danger').click()")

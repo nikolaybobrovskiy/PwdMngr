@@ -488,13 +488,26 @@ test("B20: worker persists only the updated unlock profile and ignores stale ini
   // Only replace the storage and transport boundaries; run the actual worker and WASM.
   for (const name of Object.getOwnPropertyNames(InMemoryAccountStore.prototype)) {
     if (name === "constructor") continue;
-    t.mock.method(IdbAccountStore.prototype, name, Reflect.get(store, name).bind(store));
+    const method = name as keyof IdbAccountStore;
+    t.mock.method(IdbAccountStore.prototype, method, Reflect.get(store, method).bind(store));
   }
   let submissions = 0;
   let loseReply = false;
+  const requests: string[] = [];
+  const schedule = globalThis.setTimeout;
+  const poll: { tick?: () => Promise<void> } = {};
+  t.mock.method(globalThis, "setTimeout", (fn: () => Promise<void>, delay?: number, ...args: unknown[]) => {
+    if (delay === 60_000) {
+      poll.tick = fn;
+      // The test drives this callback explicitly; no real 60-second timer.
+      return 1;
+    }
+    return schedule(fn, delay, ...args);
+  });
   t.mock.method(globalThis, "fetch", async (input: string, init?: RequestInit) => {
     if (input === "local:core") return new Response(clientWasmBytes);
     if (input === "local:kdf") return new Response(kdfWasmBytes);
+    requests.push(new URL(input).pathname);
     const response = await h.fetchFn(input, init);
     if (input.endsWith("/password-change")) {
       submissions++;
@@ -509,6 +522,51 @@ test("B20: worker persists only the updated unlock profile and ignores stale ini
     kdfParallelism: 1, passwordVersion: 1, wrappedVaultKey: session.wrappedVaultKey } as const;
   const state = () => messages.findLast(m => m.type === "state");
   const result = () => messages.find(m => m.type === "password_result");
+  // Cold offline unlock cannot rely on an offline event that happened before worker startup.
+  await send({ ...init, online: false });
+  const offlineStart = requests.length;
+  await send({ type: "unlock", password: options.currentPassword });
+  assert.equal(state()?.unlocked, true);
+  assert.equal(requests.length, offlineStart, "cold offline unlock must not contact the server");
+  assert.equal(state()?.sync.failed, false);
+  await send({ type: "set_online", online: true });
+  assert.ok(requests.includes("/api/status"));
+  const connected = requests.length;
+  await send({ type: "get_diagnostics", requestId: 42 });
+  assert.equal(requests.length, connected, "opening local diagnostics must not call health or backup APIs");
+  assert.equal(messages.find(m => m.type === "diagnostics")?.requestId, 42);
+  // A file prepared for another panel cannot be confirmed by this panel.
+  const exportOnce = async (panelId: number) => {
+    await send({ type: "export_backup_plaintext", panelId, masterPassword: options.currentPassword,
+      plaintextWarningAccepted: true });
+    const reply = messages.find(m => m.type === "backup_exported");
+    if (!reply?.ok || !reply.exportId) throw new Error("missing issued export identity");
+    return reply.exportId;
+  };
+  const previousFile = await exportOnce(51);
+  const selectedFile = await exportOnce(52);
+  assert.notEqual(previousFile, selectedFile);
+  await send({ type: "confirm_backup_saved", panelId: 51, exportId: previousFile });
+  assert.ok(messages.some(m => m.type === "backup_confirmation" && m.panelId === 51 && !m.ok));
+  assert.equal((await store.getBackupReminderMeta()).lastConfirmedBackupAt, null);
+  await send({ type: "confirm_backup_saved", panelId: 52, exportId: selectedFile });
+  assert.ok(messages.some(m => m.type === "backup_confirmation" && m.panelId === 52 && m.ok && m.meta?.lastConfirmedBackupAt));
+  delete poll.tick;
+  await send({ type: "lock", requestId: 81 });
+  assert.ok(messages.some(m => m.type === "restart_locked" && m.requestId === 81 && m.ok));
+  const getTick = () => poll.tick;
+  const nextTick = getTick();
+  if (!nextTick) throw new Error("a locked browser must continue status-only checks");
+  const beforePoll = requests.length;
+  await nextTick();
+  assert.deepEqual(requests.slice(beforePoll), ["/api/status"]);
+  const lockedStart = requests.length;
+  await send({ type: "sync_now" });
+  assert.deepEqual(requests.slice(lockedStart), ["/api/status"]);
+  assert.equal(state()?.unlocked, false);
+  await send({ type: "get_diagnostics", requestId: 43 });
+  assert.equal(messages.some(m => m.type === "diagnostics"), false);
+
   await send(init);
   await send({ type: "unlock", password: options.currentPassword });
   assert.equal(state()?.unlocked, true);

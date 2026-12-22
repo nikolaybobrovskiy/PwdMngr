@@ -44,6 +44,9 @@
 .vault-item::after, .profile-menu > button:not(.danger,.primary)::after { content: '›'; margin-left: auto; font-size: 1.35rem; color: var(--muted); }
 .vault-item:hover, .profile-menu > button:hover { color: var(--accent); }
 .profile-menu { gap: 0; }
+.shell .preference-warning { flex: 1 0 100%; margin: 0; font-size: .9rem; color: var(--danger); }
+.sync-details { display: grid; gap: .5rem; overflow-wrap: anywhere; margin: .5rem 0; }
+.profile-page > .muted { margin: 0; line-height: 1.5; }
 .profile-page > .danger { margin-top: 2rem; }
 .vault-home .type-filter { flex: 0 1 auto; width: auto; max-width: 65%; color: var(--accent); }
 .sticky-actions { position: sticky; bottom: 0; display: grid; padding: 0.6rem 0 max(0.65rem,env(safe-area-inset-bottom)); background: var(--bg); }

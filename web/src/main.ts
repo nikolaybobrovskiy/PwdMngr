@@ -26,7 +26,7 @@ import { DEFAULT_BACKUP_META, type BackupReminderMeta } from "./adapters/idb.ts"
 import { CameraSafetyGuard, SingleAccountProfileGuard, deviceLabel, invitationCode } from "./adapters/profile.ts";
 import { tryAcquireExclusiveUnlockLock, type ExclusiveLockHandle } from "./adapters/tabLock.ts";
 import { ThemeController, type ThemePreference } from "./adapters/theme.ts";
-import { I18nController, type LocalePreference } from "./i18n/messages.ts";
+import { detectDeviceLocale, I18nController, type LocalePreference } from "./i18n/messages.ts";
 import {
   renderBackupRestorePanel,
   renderDiagnosticsPanel,
@@ -45,9 +45,12 @@ import {
 } from "./ui/entryForms.ts";
 import type { WorkerCommand, WorkerMessage } from "./worker/vaultWorker.ts";
 
-if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js").catch(() => undefined);
-}
+import { registerAppWorker, runningVersion } from "./adapters/appUpdate.ts";
+import { renderAboutPanel } from "./ui/aboutPanel.ts";
+import "./ui/aboutPanel.css";
+import "./ui/backupPanels.css";
+
+void registerAppWorker().catch(() => undefined);
 
 const rootEl = document.getElementById("app")!;
 function createVaultWorker(): Worker {
@@ -83,6 +86,7 @@ let pendingDeviceAuthExportArgs:
   | null = null;
 let lockHandle: ExclusiveLockHandle | null = null;
 let authInFlight = false;
+let restarting = false;
 let allowTestBootstrap = false;
 
 let workerInitialized = false;
@@ -97,7 +101,7 @@ function releaseTabLock(): void {
 }
 
 async function acquireTabLockForAction(): Promise<boolean> {
-  if (authInFlight) return false;
+  if (authInFlight || restarting) return false;
   authInFlight = true;
   syncControlVisibility();
   if (lockHandle?.acquired) return true;
@@ -115,7 +119,9 @@ let latestBanks: readonly vault_domain_IndexedBank[] = [];
 type Snapshot = Extract<WorkerMessage, { type: "state" }>;
 let latestDraftStatuses: NonNullable<Snapshot["draftStatuses"]> = [];
 let latestBackupMeta: BackupReminderMeta = { ...DEFAULT_BACKUP_META };
-let hasPendingExportConfirm = false;
+let totalEntries = 0;
+let selectedExportId: number | null = null;
+let downloadedExportId: number | null = null;
 let latestLockPolicy: vault_domain_LockTimerPolicy = {
   idleTimeoutMs: 300_000,
   backgroundTimeoutMs: 60_000,
@@ -129,6 +135,8 @@ let showingSettings = false;
 let showingDeviceAuthPanel = false;
 let pendingNewEntryType: vault_domain_EntryType | null = null;
 let timerRequest: number | null = null;
+let diagnosticsRequest: number | null = null;
+let activeAbout: ReturnType<typeof renderAboutPanel> | null = null;
 
 function send(cmd: WorkerCommand, transfer?: Transferable[]): void {
   if (transfer && transfer.length > 0) {
@@ -192,7 +200,15 @@ const themeSelect = document.createElement("select");
 themeSelect.ariaLabel = i18n.t("themeLabel");
 themeField.append(themeLabelSpan, themeSelect);
 
-prefBar.append(langField, themeField);
+const preferenceWarning = el("p", { className: "preference-warning" });
+preferenceWarning.setAttribute("role", "status");
+prefBar.append(langField, themeField, preferenceWarning);
+function renderPreferenceWarning(): void {
+  preferenceWarning.hidden = i18n.isPersisted() && themeCtrl.isPersisted();
+  preferenceWarning.textContent = preferenceWarning.hidden ? "" : i18n.getLocale() === "ru"
+    ? "Настройки действуют сейчас, но браузер не смог их сохранить."
+    : "These settings apply now, but the browser could not save them.";
+}
 const statusLine = el("p", { className: "status-message" });
 const bannerEl = el("div", { className: "operation-feedback" });
 bannerEl.setAttribute("role", "status");
@@ -249,6 +265,7 @@ onlineSignInBtn.addEventListener("click", async () => {
     return;
   }
   const existing = profileGuard.getActiveProfile();
+  if (profileGuard.readBlocked) return syncControlVisibility();
   if (existing && existing.username !== username.toLowerCase()) {
     bannerEl.textContent = i18n.t("singleAccountBlocked");
     return;
@@ -280,6 +297,7 @@ registerInviteBtn.addEventListener("click", async () => {
     bannerEl.textContent = i18n.t("singleAccountBlocked");
     return;
   }
+  if (profileGuard.readBlocked) return syncControlVisibility();
   if (!(await acquireTabLockForAction())) return;
   send({
     type: "register_with_invite",
@@ -316,6 +334,11 @@ const preferencesBtn = el("button");
 const syncNotice = el("button", { className: "sync-notice" });
 const syncDetails = el("p");
 const prefsNote = el("p", { className: "muted" });
+const aboutBtn = el("button", { className: "about-app" });
+const syncUpdateBtn = el("button");
+const syncHint = el("p", { className: "muted" });
+syncDetails.className = "sync-details";
+syncDetails.setAttribute("role", "status");
 const username = el("strong");
 const roleLabel = el("p", { className: "muted" });
 const devicesBtn = el("button");
@@ -468,9 +491,9 @@ function renderHome(): void {
   searchCard.hidden = !loaded || (empty && !latestDraftStatuses.length);
   draftsBtn.hidden = !latestDraftStatuses.length;
   draftsBtn.textContent = i18n.t("draftsHeading", { count: latestDraftStatuses.length });
-  restoreBtn.hidden = !empty || currentMode !== "Unlocked";
+  restoreBtn.hidden = !empty || currentMode !== "Unlocked" || latestBackupMeta.loadingRestoreCount != null;
   inviteBtn.hidden = !empty || !adminRole || currentMode !== "Unlocked";
-  newEntryBtn.hidden = !loaded || currentMode !== "Unlocked";
+  newEntryBtn.hidden = !loaded || currentMode !== "Unlocked" || latestBackupMeta.loadingRestoreCount != null;
   emptyMessage.hidden = rows.length > 0;
   emptyMessage.textContent = i18n.t(!loaded ? "vaultLoading" : empty ? "emptyVault" : filtered ? "noMatches"
     : currentTab === "recent" ? "noRecent" : "noFavorites");
@@ -490,8 +513,12 @@ function renderNavigation(): void {
   prefBar.hidden = isUnlocked && (page !== "languageTheme" || panel);
   if (!isUnlocked && prefBar.parentElement !== header) header.append(prefBar);
   if (!isUnlocked) return;
-  const notices = [!isOnline ? i18n.t("offline") : "", updateRequired ? i18n.t("updateRequired")
-    : syncFailed ? i18n.t("syncProblem") : "", pendingCount ? i18n.t("syncWaiting", { count: pendingCount }) : ""].filter(Boolean);
+  const loadingRestore = latestBackupMeta.loadingRestoreCount != null;
+  const loadNotice = i18n.getLocale() === "ru"
+    ? "Сервер подтвердил замену. Повторите синхронизацию, чтобы загрузить записи."
+    : "The server confirmed the replacement. Sync again to finish loading your records.";
+  const notices = [!isOnline ? i18n.t("offline") : "", loadingRestore ? loadNotice : "", updateRequired ? i18n.t("updateRequired")
+    : syncFailed && !loadingRestore ? i18n.t("syncProblem") : "", pendingCount ? i18n.t("syncWaiting", { count: pendingCount }) : ""].filter(Boolean);
   syncNotice.hidden = !notices.length || currentMode === "RestoreReadOnly";
   syncNotice.textContent = notices.join(" · ");
   syncNotice.dataset.pending = String(isOnline && !syncFailed && !updateRequired);
@@ -499,17 +526,30 @@ function renderNavigation(): void {
   syncBtn.textContent = i18n.t(syncBusy ? "syncBusy" : "syncNow");
   const last = lastSync ? new Date(lastSync).toLocaleString(i18n.getLocale()) : "—";
   syncPageBtn.replaceChildren(i18n.t("syncTitle"), el("span", { className: "muted", text: last }));
-  syncDetails.textContent = [...notices, i18n.t("lastSuccess", { time: last })].join(" · ");
+  const ru = i18n.getLocale() === "ru";
+  const readOnly = currentMode === "RestoreReadOnly";
+  const summary = readOnly ? i18n.t("restoreReadOnlyNotice")
+    : notices.join(" · ") || (syncBusy ? i18n.t("syncBusy")
+      : lastSync ? (ru ? "Изменения отправлены и получены" : "Changes sent and received")
+      : (ru ? "Синхронизация ещё не завершалась" : "No completed sync yet"));
+  syncDetails.replaceChildren(el("strong", { text: summary }),
+    el("span", { className: "muted", text: i18n.t("lastSuccess", { time: last }) }));
+  syncHint.textContent = ru
+    ? "После сохранения отправляем изменения. Проверяем обновления при разблокировке, возврате и подключении к сети, затем каждую минуту, пока хранилище открыто. Черновики остаются здесь."
+    : "Saved changes are sent automatically. We check on unlock, return and reconnect, then every minute while unlocked. Drafts stay on this device.";
+  syncUpdateBtn.hidden = !updateRequired || readOnly;
+  syncBtn.hidden = updateRequired || readOnly;
 }
 
 function navigate(next: Page): void {
   if (!isUnlocked || workspaceSlot.childElementCount) return;
+  diagnosticsRequest = null;
   if (page === "vault") savedScroll = window.scrollY;
   page = next;
   bannerEl.replaceChildren();
   profilePage.replaceChildren();
   if (page === "profile") {
-    profileMenu.replaceChildren(accountBtn, syncPageBtn, backupBtn, banksBtn, settingsBtn, devicesBtn, familyBtn, preferencesBtn);
+    profileMenu.replaceChildren(accountBtn, syncPageBtn, backupBtn, banksBtn, settingsBtn, devicesBtn, familyBtn, preferencesBtn, aboutBtn);
     updateAccountActions();
     profilePage.append(profileMenu);
   } else if (page === "account") {
@@ -520,7 +560,7 @@ function navigate(next: Page): void {
     updateAccountActions();
     profilePage.append(identity, passwordBtn, signOutBtn);
   } else if (page === "languageTheme") profilePage.append(prefBar, prefsNote);
-  else if (page === "syncTitle") profilePage.append(syncDetails, syncBtn, diagBtn);
+  else if (page === "syncTitle") profilePage.append(syncDetails, syncBtn, syncUpdateBtn, syncHint, diagBtn);
   renderNavigation();
   window.scrollTo(0, next === "vault" ? savedScroll : 0);
 }
@@ -532,6 +572,63 @@ familyBtn.onclick = () => openAccess("family");
 inviteBtn.onclick = () => openAccess("family", true);
 syncPageBtn.onclick = syncNotice.onclick = () => navigate("syncTitle");
 preferencesBtn.onclick = () => navigate("languageTheme");
+aboutBtn.onclick = syncUpdateBtn.onclick = () => {
+  if (!isUnlocked || workspaceSlot.childElementCount) return;
+  clearWorkspace();
+  const panel = renderAboutPanel({
+    locale: i18n.getLocale(), online: isOnline,
+    onClose: () => { if (activeAbout === panel) clearWorkspace(); },
+    onRestartFailed: () => {
+      if (!restarting) return;
+      restarting = false;
+      syncControlVisibility();
+      bannerEl.textContent = i18n.getLocale() === "ru"
+        ? "Не удалось завершить обновление. Хранилище заблокировано."
+        : "Could not finish the update. The vault is locked.";
+    },
+    beforeRestart: async () => {
+      if (panel !== activeAbout || !isUnlocked || !workerInitialized || currentMode !== "Unlocked") return false;
+      // Detach the initiating panel before the normal lock cleanup disposes UI.
+      // Never let an update restart an editor or an unconfirmed replacement.
+      restarting = true;
+      activeAbout = null;
+      workspaceSlot.inert = true;
+      privacyCurtain.hidden = false;
+      const owner = worker;
+      const id = ++nextRequest;
+      return new Promise<boolean>(resolve => {
+        const finish = (ok: boolean) => {
+          clearTimeout(timeout);
+          owner.removeEventListener("message", handle);
+          if (!ok) {
+            restarting = false;
+            panel.dispose();
+            if (owner === worker && isUnlocked) {
+              clearWorkspace();
+              privacyCurtain.hidden = false;
+              send({ type: "lock" });
+            }
+            syncControlVisibility();
+            bannerEl.textContent = i18n.getLocale() === "ru"
+              ? "Не удалось подтвердить блокировку. Перезапуск отменён."
+              : "Could not confirm locking. Restart cancelled.";
+          }
+          resolve(ok);
+        };
+        const handle = ({ data }: MessageEvent<WorkerMessage>) => {
+          if (data.type === "restart_locked" && data.requestId === id) {
+            finish(data.ok && owner === worker && !isUnlocked && currentMode === "Locked");
+          }
+        };
+        const timeout = window.setTimeout(() => finish(false), 15_000);
+        owner.addEventListener("message", handle);
+        send({ type: "lock", requestId: id });
+      });
+    },
+  });
+  activeAbout = panel;
+  workspaceSlot.replaceChildren(panel.element);
+};
 draftsBtn.onclick = () => navigate("drafts");
 restoreBtn.onclick = () => openBackupPanel();
 backBtn.onclick = () => navigate(page === "profile" || page === "drafts" ? "vault" : "profile");
@@ -574,6 +671,9 @@ function populateLocalizedChrome(): void {
   deviceAuthBtn.textContent = i18n.t("quickUnlock");
   settingsBtn.textContent = i18n.t("timersBtn");
   diagBtn.textContent = i18n.t("diagnosticsBtn");
+  aboutBtn.textContent = i18n.getLocale() === "ru" ? "О приложении" : "About";
+  syncUpdateBtn.textContent = aboutBtn.textContent;
+  renderPreferenceWarning();
   signOutBtn.textContent = i18n.t("signOutLocal");
   searchInput.placeholder = i18n.t("searchPlaceholder");
   searchInput.ariaLabel = searchInput.placeholder;
@@ -601,7 +701,7 @@ function populateLocalizedChrome(): void {
   ] as const) {
     const o = document.createElement("option");
     o.value = val;
-    o.textContent = val === "system" ? `${i18n.t(key)} · ${i18n.t(i18n.getLocale() === "ru" ? "langRu" : "langEn")}` : i18n.t(key);
+    o.textContent = val === "system" ? `${i18n.t(key)} · ${i18n.t(detectDeviceLocale(navigator.language) === "ru" ? "langRu" : "langEn")}` : i18n.t(key);
     langSelect.append(o);
   }
   langSelect.value = prevLang;
@@ -665,6 +765,11 @@ langSelect.addEventListener("change", () => {
 
 themeSelect.addEventListener("change", () => {
   themeCtrl.setPreference(themeSelect.value as ThemePreference);
+  renderPreferenceWarning();
+});
+window.addEventListener("languagechange", () => {
+  // Refresh only the shell; an open editor and its unsaved text must survive.
+  populateLocalizedChrome();
 });
 
 function sendSearch(): void {
@@ -726,6 +831,9 @@ function clearWorkspace(): void {
   bannerEl.replaceChildren();
   delete bannerEl.dataset.error;
   timerRequest = null;
+  diagnosticsRequest = null;
+  activeAbout?.dispose();
+  activeAbout = null;
   mutation = null;
   workspaceSlot.inert = false;
   draftRequest = saveRequest = queuedSave = null;
@@ -742,6 +850,7 @@ function clearWorkspace(): void {
     backupPanelRevision++;
     activeDeviceAuthAbort?.abort();
     activeDeviceAuthAbort = null;
+    activeBackupHandle.dispose();
     activeBackupHandle = null;
   }
   showingBankManager = false;
@@ -764,6 +873,8 @@ function resetLockedView(): void {
   loaded = false;
   savedScroll = 0;
   latestBanks = latestDraftStatuses = items = recent = [];
+  totalEntries = 0;
+  selectedExportId = downloadedExportId = null;
   page = "vault";
   currentTab = "all";
   searchInput.value = typeSelect.value = "";
@@ -777,6 +888,11 @@ function resetLockedView(): void {
 }
 
 function maskVisibleSecretsOnly(): void {
+  activeBackupHandle?.mask();
+  if (pendingDeviceAuthExportArgs || (activeBackupHandle && activeDeviceAuthAbort)) {
+    pendingDeviceAuthExportArgs = null;
+    activeBackupHandle?.showExportedFile({ ok: false, code: "os_check_cancelled" });
+  }
   activeAccess?.mask();
   activeDetailHandle?.maskAllSecrets();
   activeEditorHandle?.maskAllSecrets();
@@ -845,12 +961,14 @@ for (const evName of ["pointerdown", "keydown", "input"] as const) {
 window.addEventListener("online", () => {
   isOnline = true;
   activeAccess?.setOnline(true);
+  activeAbout?.setOnline(true);
   syncControlVisibility();
   if (workerInitialized) send({ type: "set_online", online: true });
 });
 window.addEventListener("offline", () => {
   isOnline = false;
   activeAccess?.setOnline(false);
+  activeAbout?.setOnline(false);
   syncControlVisibility();
   if (workerInitialized) send({ type: "set_online", online: false });
 });
@@ -869,6 +987,7 @@ newEntryBtn.addEventListener("click", () => {
 bootstrapBtn.dataset.action = "test-bootstrap";
 bootstrapBtn.addEventListener("click", async () => {
   if (!allowTestBootstrap || bootstrapBtn.hidden || authInFlight || profileGuard.getActiveProfile()) return;
+  if (profileGuard.readBlocked) return syncControlVisibility();
   bannerEl.textContent = "";
   const resp = await fetch(`${apiBaseUrl}/api/test/bootstrap`, {
     method: "POST",
@@ -975,21 +1094,30 @@ settingsBtn.addEventListener("click", () => {
 });
 
 diagBtn.addEventListener("click", () => {
-  send({ type: "get_diagnostics" });
+  if (!isUnlocked || page !== "syncTitle" || workspaceSlot.childElementCount) return;
+  diagnosticsRequest = ++nextRequest;
+  send({ type: "get_diagnostics", requestId: diagnosticsRequest });
 });
 
 signOutBtn.addEventListener("click", () => {
   send({ type: "check_sign_out" });
 });
 
-function openBackupPanel(): void {
+function openBackupPanel(startCreate = false): void {
+  if (!isUnlocked) return;
   clearWorkspace();
+  selectedExportId = downloadedExportId;
   const panelId = ++backupPanelRevision;
   activeBackupHandle = renderBackupRestorePanel({
     i18n,
     backupMeta: latestBackupMeta,
-    hasPendingExportConfirm,
-    canRestoreOnline: isOnline && currentMode === "Unlocked",
+    hasPendingExportConfirm: downloadedExportId !== null,
+    startCreate,
+    entryCount: totalEntries,
+    bankCount: latestBanks.length,
+    draftCount: latestDraftStatuses.length,
+    pendingCount,
+    canRestoreOnline: isOnline && currentMode === "Unlocked" && !updateRequired && latestBackupMeta.loadingRestoreCount == null,
     canExportWithDeviceAuth: deviceAuthEnrolled && deviceAuthProbe.verified,
     onCheckBackupPassword: (password, confirmPassword) =>
       send({ type: "check_backup_password", panelId, password, confirmPassword }),
@@ -1013,7 +1141,20 @@ function openBackupPanel(): void {
         mode: "plaintext",
       });
     },
-    onConfirmSaved: () => send({ type: "confirm_backup_saved" }),
+    onDownloadStarted: () => {
+      if (panelId === backupPanelRevision && isUnlocked) downloadedExportId = selectedExportId;
+    },
+    onDeclineSaved: () => {
+      if (panelId === backupPanelRevision) downloadedExportId = selectedExportId = null;
+    },
+    onConfirmSaved: () => {
+      if (panelId !== backupPanelRevision || !isUnlocked) return;
+      if (selectedExportId === null || selectedExportId !== downloadedExportId) {
+        activeBackupHandle?.showConfirmationResult({ ok: false, code: "no_pending_export" });
+        return;
+      }
+      send({ type: "confirm_backup_saved", panelId, exportId: selectedExportId });
+    },
     onInspectBackup: (fileJson) => send({ type: "inspect_backup", panelId, fileJson }),
     onValidateBackup: (fileJson, filePassword) =>
       send({ type: "validate_backup", panelId, fileJson, filePassword }),
@@ -1028,18 +1169,22 @@ function openBackupPanel(): void {
 }
 
 function syncControlVisibility(): void {
-  const mode = isUnlocked || initializingProfile ? "hidden" : currentMode === "Locked" ? "unlock"
+  const mode = isUnlocked || restarting || initializingProfile || profileGuard.readBlocked ? "hidden" : currentMode === "Locked" ? "unlock"
     : currentMode === "RequiresOnlineSignIn" || currentMode === "DisabledLocked" ? "reauth" : currentMode === "SignedOut" ? "start" : "hidden";
   checkAccessBtn.hidden = isUnlocked || initializingProfile || currentMode !== "PasswordChangeUnknown";
   checkAccessBtn.disabled = !isOnline || syncBusy;
   auth.update({ mode, busy: authInFlight, online: isOnline, allowTestBootstrap,
     username: mode === "reauth" ? profileGuard.getActiveProfile()?.username : undefined,
     deviceAuth: deviceAuthEnrolled && deviceAuthProbe.verified });
-  statusLine.textContent = initializingProfile || authInFlight ? i18n.t("vaultLoading")
+  statusLine.textContent = restarting ? (i18n.getLocale() === "ru" ? "Применяем обновление…" : "Applying update…")
+    : profileGuard.readBlocked && !isUnlocked
+    ? (i18n.getLocale() === "ru" ? "Не удалось прочитать локальный профиль. Проверьте доступ браузера к данным сайта и откройте приложение снова. Не очищайте данные сайта."
+      : "Could not read the local profile. Check browser storage access and reopen the app. Do not clear site data.")
+    : initializingProfile || authInFlight ? i18n.t("vaultLoading")
     : currentMode === "Wiping" ? i18n.t("signingOut")
     : currentMode === "DisabledLocked" ? i18n.t("accessPaused")
     : currentMode === "PasswordChangeUnknown" ? i18n.t("checkingPasswordChange") : "";
-  activeBackupHandle?.setCanRestoreOnline(isOnline && currentMode === "Unlocked");
+  activeBackupHandle?.setCanRestoreOnline(isOnline && currentMode === "Unlocked" && !updateRequired && latestBackupMeta.loadingRestoreCount == null);
   renderNavigation();
 }
 
@@ -1415,7 +1560,17 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     return;
   }
 
+  if (msg.type === "backup_confirmation") {
+    if (msg.exportId !== selectedExportId) return;
+    if (msg.ok && msg.meta) {
+      selectedExportId = downloadedExportId = null;
+      latestBackupMeta = msg.meta;
+    }
+    activeBackupHandle?.showConfirmationResult(msg);
+    return;
+  }
   if (msg.type === "backup_exported") {
+    if (msg.ok) selectedExportId = msg.exportId ?? null;
     activeBackupHandle?.showExportedFile(msg);
     return;
   }
@@ -1536,7 +1691,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     const args = pendingDeviceAuthExportArgs;
     pendingDeviceAuthExportArgs = null;
     if (!msg.ok || !msg.credentialIdB64 || !msg.prfSaltB64 || !args) {
-      bannerEl.textContent = i18n.translateError(msg.code ?? "device_auth_not_enrolled");
+      activeBackupHandle?.showExportedFile({ ok: false, code: msg.code ?? "device_auth_not_enrolled" });
       return;
     }
     activeDeviceAuthAbort?.abort();
@@ -1552,7 +1707,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         if (panelId !== backupPanelRevision || !activeBackupHandle || !isUnlocked || ac.signal.aborted) return;
         if (activeDeviceAuthAbort === ac) activeDeviceAuthAbort = null;
         if (!res.ok) {
-          bannerEl.textContent = i18n.translateError(res.code);
+          activeBackupHandle.showExportedFile({ ok: false, code: res.code });
           return;
         }
         if (args.mode === "encrypted") {
@@ -1576,11 +1731,12 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   }
 
   if (msg.type === "diagnostics") {
+    if (!isUnlocked || page !== "syncTitle" || diagnosticsRequest !== msg.requestId || workspaceSlot.childElementCount) return;
     clearWorkspace();
     workspaceSlot.replaceChildren(
       renderDiagnosticsPanel({
         i18n,
-        snapshot: msg.snapshot,
+        snapshot: { ...msg.snapshot, appVersion: runningVersion() },
         onCopy: (text) => void copy.run(text, i18n.t("errorCode")),
         onClose: clearWorkspace,
       }),
@@ -1737,7 +1893,8 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     deviceAuthEnrolled = msg.deviceAuthEnrolled;
     latestLockPolicy = msg.lockPolicy;
     latestBackupMeta = msg.backupMeta;
-    hasPendingExportConfirm = msg.hasPendingExportConfirm;
+    if (msg.totalEntries !== undefined) totalEntries = msg.totalEntries;
+    if (msg.pendingExportId !== downloadedExportId) downloadedExportId = null;
     vaultShell.hidden = !msg.unlocked;
     syncControlVisibility();
     if (showingDeviceAuthPanel && msg.unlocked && enrollmentChanged) {
@@ -1752,7 +1909,8 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     if (msg.state.mode === "SignedOut") {
       authInFlight = false;
       adminRole = undefined;
-      profileGuard.clearProfile();
+      try { profileGuard.clearProfile(); }
+      catch { bannerEl.textContent = i18n.t("err_profile_write_failed"); }
       releaseTabLock();
     }
 
@@ -1772,7 +1930,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       );
       const actRow = el("div", { className: "row" });
       const nowBtn = el("button", { className: "primary", text: i18n.t("backupNowBtn") });
-      nowBtn.addEventListener("click", openBackupPanel);
+      nowBtn.addEventListener("click", () => openBackupPanel(true));
       const snoozeBtn = el("button", { text: i18n.t("remindLaterBtn") });
       snoozeBtn.addEventListener("click", () => send({ type: "snooze_backup_reminder" }));
       actRow.append(nowBtn, snoozeBtn);
@@ -1833,6 +1991,7 @@ deviceAuthProvider.probeEnvironment().then((probe) => {
 // Auto-initialize Worker for an already signed-in single-account browser profile (cold reload / offline open!)
 const existingLocalProfile = profileGuard.getActiveProfile();
 adminRole = existingLocalProfile?.isAdmin;
+if (profileGuard.readBlocked) syncControlVisibility();
 
 // Only the fragment carries the one-time invitation. Remove it before any network call.
 async function openInvitationLink(): Promise<void> {
@@ -1843,6 +2002,7 @@ async function openInvitationLink(): Promise<void> {
     bannerEl.textContent = i18n.t("singleAccountBlocked");
     return;
   }
+  if (profileGuard.readBlocked) return syncControlVisibility();
   if (!code) {
     bannerEl.textContent = i18n.t("err_invite_not_found");
     return;
@@ -1884,6 +2044,7 @@ if (existingLocalProfile) {
   syncControlVisibility();
   send({
     type: "init",
+    online: isOnline,
     apiBaseUrl: existingLocalProfile.apiBaseUrl,
     isAdmin: existingLocalProfile.isAdmin,
     accountId: existingLocalProfile.accountId,

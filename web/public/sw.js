@@ -9,20 +9,24 @@ const PRECACHE_URLS = /*__PWDMNGR_PRECACHE_URLS__*/ [
   "/icon.svg",
 ];
 
+const BUILD = CACHE_NAME.slice("pwdmngr-v2-".length);
+self.addEventListener("message", (event) => {
+  if (event.data?.type === "build") event.ports[0]?.postMessage(BUILD);
+  if (event.data?.type === "activate-build" && event.data.build === BUILD) {
+    event.waitUntil(self.skipWaiting());
+  }
+});
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)),
   );
-  self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))),
-    ),
-  );
-  self.clients.claim();
+  // Keep old generations: open pages can still depend on their original assets.
+  // Never delete caches belonging to other applications on the same origin.
+  event.waitUntil(self.clients.claim());
 });
 
 self.addEventListener("fetch", (event) => {
@@ -32,26 +36,19 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Navigation / index.html: network-first so app updates propagate cleanly online (B6/R4),
-  // falling back immediately to precached index.html in Airplane Mode.
+  // A worker serves only its own immutable shell, not a newer network index.
   if (event.request.mode === "navigate" || url.pathname === "/" || url.pathname === "/index.html") {
     event.respondWith(
-      fetch(event.request)
-        .then((resp) => {
-          if (resp.ok) {
-            const clone = resp.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put("/index.html", clone));
-          }
-          return resp;
-        })
-        .catch(() => caches.match("/index.html").then((cached) => cached || caches.match("/"))),
+      caches.open(CACHE_NAME).then(async (cache) =>
+        (await cache.match("/index.html")) || (await cache.match("/")) || fetch(event.request)),
     );
     return;
   }
 
-  // Content-hashed /assets/* (WASM, Workers, JS, CSS) & icons: cache-first for instant offline launch!
+  // Only serve the public asset manifest, never store arbitrary GET responses.
+  if (!PRECACHE_URLS.includes(url.pathname) || url.search) return;
   event.respondWith(
-    caches.match(event.request).then(
+    caches.open(CACHE_NAME).then((cache) => cache.match(event.request)).then(
       (cached) =>
         cached ||
         fetch(event.request).then((resp) => {

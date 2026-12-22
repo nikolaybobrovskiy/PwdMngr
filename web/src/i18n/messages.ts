@@ -146,6 +146,18 @@ const EN = {
   err_initial_load_failed: "Could not download the whole vault to this device. Nothing was saved as signed in. Check the connection and sign in again.",
   err_initial_load_pending: "The vault is still downloading. Wait until it finishes.",
   err_another_account_present: "Another account already exists in this browser profile. Sign out first.",
+  err_vault_locked: "The vault is locked. Unlock it and try again.",
+  err_offline: "You are offline. Connect to the internet and try again.",
+  err_fresh_auth_required: "Verify your master password before continuing.",
+  err_backup_password_required: "Enter the backup file password.",
+  err_loss_warning_required: "Confirm that you understand the vault will be replaced.",
+  err_password_change_unknown_locked: "The password change result is unknown. Reconnect to check it before unlocking.",
+  err_unlock_blocked_by_mode: "The vault cannot be unlocked in its current state.",
+  err_invalid_current_password: "The current master password is incorrect.",
+  err_device_auth_unwrap_failed: "Device verification could not unlock the vault. Use your master password.",
+  err_device_auth_verify_failed: "Device verification failed. Try again or use your master password.",
+  err_invalid_backup_schema: "The backup file has an invalid format.",
+  err_unavailable: "The service is unavailable. Try again later.",
   back: "Back",
   lastSuccess: "Last successful sync: {time}",
   retryDraft: "Retry saving draft",
@@ -401,6 +413,18 @@ const RU: Record<MessageKey, string> = {
   err_initial_load_failed: "Не удалось полностью загрузить хранилище на это устройство. Вход не сохранён. Проверьте подключение и войдите снова.",
   err_initial_load_pending: "Хранилище ещё загружается. Дождитесь окончания.",
   err_another_account_present: "В этом профиле браузера уже есть другой аккаунт. Сначала выполните выход.",
+  err_vault_locked: "Хранилище заблокировано. Разблокируйте его и повторите попытку.",
+  err_offline: "Нет подключения к сети. Подключитесь к интернету и повторите попытку.",
+  err_fresh_auth_required: "Подтвердите мастер-пароль перед продолжением.",
+  err_backup_password_required: "Введите пароль файла резервной копии.",
+  err_loss_warning_required: "Подтвердите, что понимаете: хранилище будет заменено.",
+  err_password_change_unknown_locked: "Результат смены пароля неизвестен. Подключитесь к сети, чтобы проверить его перед разблокировкой.",
+  err_unlock_blocked_by_mode: "В текущем состоянии хранилище нельзя разблокировать.",
+  err_invalid_current_password: "Неверный текущий мастер-пароль.",
+  err_device_auth_unwrap_failed: "Не удалось разблокировать хранилище проверкой устройства. Используйте мастер-пароль.",
+  err_device_auth_verify_failed: "Проверка устройства не удалась. Повторите попытку или используйте мастер-пароль.",
+  err_invalid_backup_schema: "Некорректный формат файла резервной копии.",
+  err_unavailable: "Сервис недоступен. Повторите попытку позже.",
   back: "Назад",
   lastSuccess: "Последняя успешная синхронизация: {time}",
   retryDraft: "Повторить сохранение черновика",
@@ -525,7 +549,8 @@ const RU: Record<MessageKey, string> = {
 const DICTIONARIES: Record<ResolvedLocale, Record<MessageKey, string>> = { en: EN, ru: RU };
 
 export class I18nController {
-  private readonly storage: KeyValueStorageLike;
+  private readonly storage: KeyValueStorageLike | undefined;
+  private persisted = false;
   private readonly getDeviceLang: () => string;
   private preference: LocalePreference;
 
@@ -533,32 +558,24 @@ export class I18nController {
     readonly storage?: KeyValueStorageLike;
     readonly getDeviceLang?: () => string;
   }) {
-    if (opts?.storage) {
-      this.storage = opts.storage;
-    } else if (typeof globalThis.localStorage !== "undefined") {
-      this.storage = globalThis.localStorage;
-    } else {
-      const mem = new Map<string, string>();
-      this.storage = {
-        getItem: (k) => mem.get(k) ?? null,
-        setItem: (k, v) => {
-          mem.set(k, v);
-        },
-        removeItem: (k) => {
-          mem.delete(k);
-        },
-      };
-    }
+    try { this.storage = opts?.storage ?? globalThis.localStorage; } catch { this.storage = undefined; }
     this.getDeviceLang =
       opts?.getDeviceLang ?? (() => (typeof navigator !== "undefined" ? navigator.language : "en"));
 
-    const saved = this.storage.getItem(LOCALE_KEY);
+    let saved: string | null = null;
+    try {
+      if (this.storage) { saved = this.storage.getItem(LOCALE_KEY); this.persisted = true; }
+    } catch { this.persisted = false; }
     this.preference = saved === "en" || saved === "ru" || saved === "system" ? saved : "system";
   }
 
   getPreference(): LocalePreference {
     return this.preference;
   }
+
+  isPersisted(): boolean { return this.persisted; }
+
+  apply(): ResolvedLocale { return this.getLocale(); }
 
   getLocale(): ResolvedLocale {
     if (this.preference === "en" || this.preference === "ru") return this.preference;
@@ -567,7 +584,8 @@ export class I18nController {
 
   setPreference(pref: LocalePreference): ResolvedLocale {
     this.preference = pref;
-    this.storage.setItem(LOCALE_KEY, pref);
+    try { this.storage?.setItem(LOCALE_KEY, pref); this.persisted = !!this.storage; }
+    catch { this.persisted = false; }
     return this.getLocale();
   }
 
@@ -588,7 +606,7 @@ export class I18nController {
     if (exactKey in EN) return this.t(exactKey);
     const lowerKey = `err_${code.toLowerCase()}` as MessageKey;
     if (lowerKey in EN) return this.t(lowerKey);
-    return code;
+    return this.t("err_worker_operation_failed");
   }
 
   formatDate(isoUtc: string | null | undefined): string {

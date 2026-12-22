@@ -49,6 +49,7 @@ export type WorkerCommand =
   | { readonly type: "access"; readonly requestId: number; readonly epoch: number; readonly request: AccessRequest }
   | {
       readonly type: "init";
+      readonly online?: boolean;
       readonly isAdmin?: boolean;
       readonly apiBaseUrl: string;
       readonly accountId: string;
@@ -87,7 +88,7 @@ export type WorkerCommand =
   | { readonly type: "unlock"; readonly password: string; readonly memoryKib?: number }
   | { readonly type: "change_password"; readonly requestId: number; readonly currentPassword: string;
       readonly newPassword: string; readonly confirmPassword: string }
-  | { readonly type: "lock" }
+  | { readonly type: "lock"; readonly requestId?: number }
   | { readonly type: "set_online"; readonly online: boolean }
   | { readonly type: "sync_now" }
   | {
@@ -143,7 +144,7 @@ export type WorkerCommand =
       readonly environmentVerified?: boolean;
       readonly plaintextWarningAccepted: boolean;
     }
-  | { readonly type: "confirm_backup_saved" }
+  | { readonly type: "confirm_backup_saved"; readonly panelId: number; readonly exportId: number }
   | { readonly type: "inspect_backup"; readonly panelId: number; readonly fileJson: string }
   | { readonly type: "validate_backup"; readonly panelId: number; readonly fileJson: string; readonly filePassword?: string }
   | {
@@ -161,7 +162,7 @@ export type WorkerCommand =
     }
   | { readonly type: "cancel_restore" }
   | { readonly type: "snooze_backup_reminder" }
-  | { readonly type: "get_diagnostics" }
+  | { readonly type: "get_diagnostics"; readonly requestId: number }
   | {
       readonly type: "card_ocr_scan";
       readonly width: number;
@@ -202,7 +203,10 @@ export type WorkerCommand =
     };
 
 export type WorkerMessage =
+  | { readonly type: "backup_confirmation"; readonly panelId: number; readonly exportId: number;
+      readonly ok: boolean; readonly meta?: BackupReminderMeta; readonly code?: string }
   | { readonly type: "access_result"; readonly requestId: number; readonly result: AccessResult }
+  | { readonly type: "restart_locked"; readonly requestId: number; readonly ok: boolean }
   | { readonly type: "automatic_lock"; readonly epoch: number; readonly onReturn: boolean }
   | { readonly type: "lock_policy_result"; readonly requestId: number; readonly ok: boolean }
   | { readonly type: "password_result"; readonly requestId: number; readonly ok: boolean; readonly code?: string;
@@ -223,7 +227,8 @@ export type WorkerMessage =
       readonly notifications: readonly string[];
       readonly backupReminder: backup_format_BackupReminderDecision;
       readonly backupMeta: BackupReminderMeta;
-      readonly hasPendingExportConfirm: boolean;
+      readonly pendingExportId: number | null;
+      readonly totalEntries?: number;
       readonly deviceAuthEnrolled: boolean;
       readonly kdfMs?: number;
       readonly kdfPeakMiB?: number;
@@ -286,6 +291,7 @@ export type WorkerMessage =
     }
   | {
       readonly type: "backup_exported";
+      readonly exportId?: number;
       readonly panelId: number;
       readonly ok: boolean;
       readonly encrypted?: boolean;
@@ -314,6 +320,7 @@ export type WorkerMessage =
     }
   | {
       readonly type: "diagnostics";
+      readonly requestId: number;
       readonly snapshot: DiagnosticsSnapshot;
     }
   | {
@@ -374,6 +381,8 @@ export type WorkerMessage =
 
 let core: ClientCore | null = null;
 let runtime: VaultRuntime | null = null;
+let lastExportRequest = 0;
+const issuedExports = new WeakMap<object, number>();
 const initialLoadGate = new InitialLoadGate();
 let kdfBytes: ArrayBuffer | null = null;
 let currentAccountId = "";
@@ -432,17 +441,29 @@ function scheduleNextPoll(): void {
     clearTimeout(pollTimerId);
     pollTimerId = null;
   }
-  if (!runtime || !runtime.isUnlockedInMemory()) return;
-  const delay = runtime.getNextPollDelayMs();
-  pollTimerId = setTimeout(async () => {
+  const owner = runtime;
+  if (!owner || !initialLoadGate.mayPublish(owner)) return;
+  const { mode, sessionEpoch } = owner.getState();
+  if (mode === "SignedOut" || mode === "Wiping" || mode === "RequiresOnlineSignIn") return;
+  // AK0 keeps ordinary transfers behind unlock. A locked poll can only check
+  // access, or resolve an already submitted operation (A10/A17/A43).
+  const timer = setTimeout(async () => {
+    if (timer !== pollTimerId || owner !== runtime) return;
     pollTimerId = null;
-    if (!runtime || !runtime.isUnlockedInMemory()) return;
-    // A24: Poll tick NEVER resets the idle lock timer!
-    runtime.pollTick();
-    await runtime.whenIdle();
-    await postFullView();
-    scheduleNextPoll();
-  }, delay);
+    try {
+      if (owner.getState().sessionEpoch !== sessionEpoch) return;
+      if (!reportExpiry(owner.checkIdleTimer())) owner.pollTick();
+      await owner.whenIdle();
+      if (owner === runtime) await postFullView();
+    } catch {
+      if (owner === runtime && owner.getState().sessionEpoch === sessionEpoch) {
+        self.postMessage({ type: "error", code: "local_storage_error" } satisfies WorkerMessage);
+      }
+    } finally {
+      if (owner === runtime && pollTimerId === null) scheduleNextPoll();
+    }
+  }, owner.getNextPollDelayMs());
+  pollTimerId = timer;
 }
 
 function reportExpiry(action: vault_domain_LockTimerAction, onReturn = false): boolean {
@@ -459,6 +480,7 @@ function startTimers(): void {
   idleTimerId = setInterval(async () => {
     if (!runtime || !runtime.isUnlockedInMemory()) {
       stopTimers();
+      scheduleNextPoll();
       return;
     }
     if (reportExpiry(runtime.checkIdleTimer())) await postFullView();
@@ -472,6 +494,7 @@ function postSnapshot(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>
   if (!runtime.isUnlockedInMemory()) {
     lastSearch = { searchText: "", typeFilter: null, favoritesOnly: false };
   }
+  const pendingExport = runtime.getPendingExportConfirmation();
   const msg: WorkerMessage = {
     type: "state",
     state: runtime.getState(),
@@ -485,7 +508,7 @@ function postSnapshot(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>
     notifications: runtime.notifications.slice(-10),
     backupReminder: runtime.evaluateBackupReminder(),
     backupMeta: runtime.getBackupMeta(),
-    hasPendingExportConfirm: runtime.getPendingExportConfirmation() !== null,
+    pendingExportId: pendingExport ? issuedExports.get(pendingExport) ?? null : null,
     deviceAuthEnrolled: runtime.isDeviceAuthEnrolled(),
     ...extra,
   };
@@ -496,6 +519,7 @@ async function postFullView(extra?: Partial<Extract<WorkerMessage, { type: "stat
   if (!runtime || !initialLoadGate.mayPublish(runtime)) return;
   if (!runtime.isUnlockedInMemory()) {
     stopTimers();
+    scheduleNextPoll();
     postSnapshot({ items: [], recents: [], banks: [], draftStatuses: [], ...extra });
     return;
   }
@@ -510,6 +534,7 @@ async function postFullView(extra?: Partial<Extract<WorkerMessage, { type: "stat
   const searchRes = owner.searchVault(query);
   const banks = owner.listManagedBanks();
   postSnapshot({
+    totalEntries: query.searchText || query.typeFilter || query.favoritesOnly ? owner.searchVault().items.length : searchRes.items.length,
     items: searchRes.items,
     recents: searchRes.recents,
     banks,
@@ -954,6 +979,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           } satisfies WorkerMessage);
         },
       });
+      runtime.setOnline(cmd.online ?? (self.navigator?.onLine !== false));
       runtime.adminRole = cmd.isAdmin;
       if (currentKdfConfig) {
         runtime.localKdfSaltB64 = currentKdfConfig.saltB64;
@@ -964,7 +990,8 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       await runtime.setLockPolicy(await store.getLockPolicy());
       await runtime.hydrateDeviceAuthState();
       postSnapshot({ ready: true });
-      if (pendingPassword && runtime.getState().mode === "PasswordChangeUnknown" && self.navigator?.onLine !== false) {
+      scheduleNextPoll();
+      if (pendingPassword && runtime.getState().mode === "PasswordChangeUnknown" && (cmd.online ?? (self.navigator?.onLine !== false))) {
         runtime.triggerSyncNow();
         await runtime.whenIdle();
         await postFullView();
@@ -1065,10 +1092,20 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "lock": {
+        const owner = runtime;
         stopTimers();
-        runtime.lock();
-        await runtime.whenIdle();
-        await postFullView();
+        owner.lock();
+        let ok = false;
+        try {
+          await owner.whenIdle();
+          if (owner !== runtime) return;
+          await postFullView();
+          ok = !owner.isUnlockedInMemory() && owner.getState().mode === "Locked" && !owner.getState().pendingOp;
+        } finally {
+          if (cmd.requestId !== undefined && owner === runtime) {
+            self.postMessage({ type: "restart_locked", requestId: cmd.requestId, ok } satisfies WorkerMessage);
+          }
+        }
         return;
       }
 
@@ -1306,108 +1343,61 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         return;
       }
 
-      case "export_backup_encrypted": {
-        let authOk = false;
-        if (cmd.deviceAuthPrfOutputB64) {
-          const daRes = await runtime.verifyDeviceAuthForExport({
-            prfOutputB64: cmd.deviceAuthPrfOutputB64,
-            environmentVerified: cmd.environmentVerified === true,
-          });
-          authOk = daRes.ok;
-        } else if (cmd.masterPassword !== undefined) {
-          authOk = await runtime.verifyFreshMasterPasswordOffline({
-            password: cmd.masterPassword,
-            kdfWasmSource: kdfBytes,
-          });
-        }
-        if (!authOk) {
-          self.postMessage({
-            type: "backup_exported", panelId: cmd.panelId,
-            ok: false,
-            code: "fresh_auth_failed",
-          } satisfies WorkerMessage);
-          return;
-        }
-        const res = await runtime.exportEncryptedBackup({
-          freshAuthVerified: true,
-          filePassword: cmd.filePassword,
-          confirmFilePassword: cmd.confirmFilePassword,
-          kdfWasmSource: kdfBytes,
-        });
-        if (!res.ok) {
-          self.postMessage({
-            type: "backup_exported", panelId: cmd.panelId,
-            ok: false,
-            code: res.code,
-          } satisfies WorkerMessage);
-          return;
-        }
-        self.postMessage({
-          type: "backup_exported", panelId: cmd.panelId,
-          ok: true,
-          encrypted: true,
-          fileJson: res.exported.fileJson,
-          createdAt: res.exported.createdAt,
-          entryCount: res.exported.entryCount,
-          bankCount: res.exported.bankCount,
-        } satisfies WorkerMessage);
-        await postFullView();
-        return;
-      }
-
+      case "export_backup_encrypted":
       case "export_backup_plaintext": {
-        let authOk = false;
-        if (cmd.deviceAuthPrfOutputB64) {
-          const daRes = await runtime.verifyDeviceAuthForExport({
-            prfOutputB64: cmd.deviceAuthPrfOutputB64,
-            environmentVerified: cmd.environmentVerified === true,
-          });
-          authOk = daRes.ok;
-        } else if (cmd.masterPassword !== undefined) {
-          authOk = await runtime.verifyFreshMasterPasswordOffline({
-            password: cmd.masterPassword,
-            kdfWasmSource: kdfBytes,
-          });
-        }
-        if (!authOk) {
-          self.postMessage({
-            type: "backup_exported", panelId: cmd.panelId,
-            ok: false,
-            code: "fresh_auth_failed",
-          } satisfies WorkerMessage);
-          return;
-        }
-        const res = runtime.exportPlaintextBackup({
-          freshAuthVerified: true,
-          plaintextWarningAccepted: cmd.plaintextWarningAccepted,
-        });
-        if (!res.ok) {
-          self.postMessage({
-            type: "backup_exported", panelId: cmd.panelId,
-            ok: false,
-            code: res.code,
-          } satisfies WorkerMessage);
-          return;
-        }
-        self.postMessage({
-          type: "backup_exported", panelId: cmd.panelId,
-          ok: true,
-          encrypted: false,
-          fileJson: res.exported.fileJson,
-          createdAt: res.exported.createdAt,
-          entryCount: res.exported.entryCount,
-          bankCount: res.exported.bankCount,
+        const owner = runtime;
+        const { sessionEpoch, passwordVersion, generation } = owner.getState();
+        const request = ++lastExportRequest;
+        const current = () => owner === runtime && owner.isUnlockedInMemory() && request === lastExportRequest &&
+          owner.getState().sessionEpoch === sessionEpoch && owner.getState().passwordVersion === passwordVersion &&
+          owner.getState().generation === generation;
+        const fail = (code: string) => self.postMessage({
+          type: "backup_exported", panelId: cmd.panelId, ok: false, code,
         } satisfies WorkerMessage);
+        try {
+          const authOk = cmd.deviceAuthPrfOutputB64
+            ? (await owner.verifyDeviceAuthForExport({
+                prfOutputB64: cmd.deviceAuthPrfOutputB64, environmentVerified: cmd.environmentVerified === true,
+              })).ok
+            : cmd.masterPassword !== undefined && await owner.verifyFreshMasterPasswordOffline({
+                password: cmd.masterPassword, kdfWasmSource: kdfBytes,
+              });
+          if (!current() || !authOk) return fail("fresh_auth_failed");
+          const res = cmd.type === "export_backup_encrypted"
+            ? await owner.exportEncryptedBackup({
+                freshAuthVerified: true, filePassword: cmd.filePassword,
+                confirmFilePassword: cmd.confirmFilePassword, kdfWasmSource: kdfBytes,
+              })
+            : owner.exportPlaintextBackup({
+                freshAuthVerified: true, plaintextWarningAccepted: cmd.plaintextWarningAccepted,
+              });
+          if (!res.ok) return fail(res.code);
+          const pending = owner.getPendingExportConfirmation();
+          if (!current() || !pending) return fail("export_failed");
+          // Match the exact in-memory snapshot, even for two exports in the same second.
+          issuedExports.set(pending, request);
+          const { fileJson, createdAt, entryCount, bankCount } = res.exported;
+          self.postMessage({
+            type: "backup_exported", panelId: cmd.panelId, exportId: request, ok: true,
+            encrypted: cmd.type === "export_backup_encrypted", fileJson, createdAt, entryCount, bankCount,
+          } satisfies WorkerMessage);
+        } catch { return fail("export_failed"); }
         await postFullView();
         return;
       }
 
       case "confirm_backup_saved": {
-        const res = await runtime.confirmSavedBackupExport();
-        if (!res.ok) {
-          self.postMessage({ type: "error", code: res.code } satisfies WorkerMessage);
-          return;
-        }
+        const owner = runtime;
+        const epoch = owner.getState().sessionEpoch;
+        const pending = owner.getPendingExportConfirmation();
+        const res = owner.isUnlockedInMemory() && pending && issuedExports.get(pending) === cmd.exportId
+          ? await owner.confirmSavedBackupExport(pending).catch(() => ({ ok: false as const, code: "local_storage_error" }))
+          : { ok: false as const, code: "no_pending_export" };
+        if (runtime !== owner || !owner.isUnlockedInMemory() || owner.getState().sessionEpoch !== epoch) return;
+        self.postMessage({
+          type: "backup_confirmation", panelId: cmd.panelId, exportId: cmd.exportId,
+          ...(res.ok ? { ok: true, meta: owner.getBackupMeta() } : res),
+        } satisfies WorkerMessage);
         await postFullView();
         return;
       }
@@ -1476,10 +1466,13 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "get_diagnostics": {
-        await runtime.refreshServiceHealth();
-        await runtime.syncBackupMetaFromServer();
-        const snapshot = await runtime.getDiagnosticsSnapshot();
-        self.postMessage({ type: "diagnostics", snapshot } satisfies WorkerMessage);
+        // Diagnostics is a read of the current local state, not a sync or a health check.
+        const owner = runtime;
+        const epoch = owner.getState().sessionEpoch;
+        if (!owner.isUnlockedInMemory() || !initialLoadGate.mayPublish(owner)) return;
+        const snapshot = await owner.getDiagnosticsSnapshot();
+        if (runtime !== owner || !owner.isUnlockedInMemory() || owner.getState().sessionEpoch !== epoch) return;
+        self.postMessage({ type: "diagnostics", requestId: cmd.requestId, snapshot } satisfies WorkerMessage);
         return;
       }
 

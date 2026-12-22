@@ -1,0 +1,6 @@
+.about-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+.about-panel h2, .about-panel p { margin: 0; overflow-wrap: anywhere; }
+.about-panel button { min-height: 44px; white-space: normal; }
+.about-panel .about-close { justify-self: end; }
+.about-status:empty { display: none; }
+.about-panel[data-update="failed"] .about-status { color: var(--danger); }

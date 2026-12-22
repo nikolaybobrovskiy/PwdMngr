@@ -32,12 +32,21 @@ const PROFILE_STORAGE_KEY = "pwdmngr:v1:active-profile";
 
 export class SingleAccountProfileGuard {
   private readonly storage: KeyValueStorageLike;
+  private blocked = false;
+
+  /** A failed read is not proof that this browser has no local account. */
+  get readBlocked(): boolean { return this.blocked; }
 
   constructor(storage?: KeyValueStorageLike) {
     if (storage) {
       this.storage = storage;
-    } else if (typeof globalThis.localStorage !== "undefined") {
-      this.storage = globalThis.localStorage;
+    } else if ("localStorage" in globalThis || typeof window !== "undefined") {
+      // Do not touch the getter until the guarded read (private browsing can deny it).
+      this.storage = {
+        getItem: key => globalThis.localStorage.getItem(key),
+        setItem: (key, value) => globalThis.localStorage.setItem(key, value),
+        removeItem: key => globalThis.localStorage.removeItem(key),
+      };
     } else {
       const mem = new Map<string, string>();
       this.storage = {
@@ -53,9 +62,10 @@ export class SingleAccountProfileGuard {
   }
 
   getActiveProfile(): ActiveLocalProfile | null {
-    const raw = this.storage.getItem(PROFILE_STORAGE_KEY);
-    if (!raw) return null;
+    this.blocked = false;
     try {
+      const raw = this.storage.getItem(PROFILE_STORAGE_KEY);
+      if (raw === null) return null;
       const parsed = JSON.parse(raw) as Partial<ActiveLocalProfile>;
       if (
         typeof parsed.accountId === "string" &&
@@ -83,10 +93,11 @@ export class SingleAccountProfileGuard {
           ...(validWrapped ? { wrappedVaultKey: validWrapped } : {}),
         };
       }
-      return null;
     } catch {
-      return null;
+      // A damaged record and an inaccessible store both require a safe retry.
     }
+    this.blocked = true;
+    return null;
   }
 
   /**
@@ -97,6 +108,7 @@ export class SingleAccountProfileGuard {
     profile: ActiveLocalProfile,
   ): { readonly ok: true } | { readonly ok: false; readonly code: "another_account_present"; readonly activeAccountId: string } {
     const existing = this.getActiveProfile();
+    if (this.blocked) throw new Error("local_storage_error");
     if (existing && existing.accountId !== profile.accountId) {
       return {
         ok: false,

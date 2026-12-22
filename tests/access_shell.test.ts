@@ -3,6 +3,30 @@ import assert from "node:assert/strict";
 import { SingleAccountProfileGuard } from "../web/src/adapters/profile.ts";
 import * as profile from "../web/src/adapters/profile.ts";
 
+test("B27: inaccessible or malformed local profile is not a new account slot", () => {
+  for (const getItem of [() => { throw new Error("storage unavailable"); }, () => "{"]) {
+    let writes = 0;
+    const guard = new SingleAccountProfileGuard({ getItem, setItem() { writes++; }, removeItem() {} });
+    assert.equal(guard.getActiveProfile(), null);
+    assert.equal(guard.readBlocked, true);
+    assert.throws(() => guard.admitAccount({ accountId: "test", username: "local", deviceAuthId: "browser", apiBaseUrl: "" }));
+    assert.equal(writes, 0);
+  }
+});
+
+test("B27: browser denying the localStorage getter keeps the sign-in boundary closed", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  try {
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, get() { throw new Error("denied"); } });
+    const guard = new SingleAccountProfileGuard();
+    assert.equal(guard.getActiveProfile(), null);
+    assert.equal(guard.readBlocked, true);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
+});
+
 test("B19: keep the server role for this device across offline restart; never reuse it across accounts", () => {
   const store = new Map<string,string>();
   const storage = { getItem: (k:string) => store.get(k) ?? null, setItem: (k:string,v:string) => { store.set(k,v); }, removeItem: (k:string) => { store.delete(k); } };

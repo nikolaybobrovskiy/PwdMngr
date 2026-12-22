@@ -69,11 +69,21 @@ async function main(): Promise<void> {
   const handler = createWorkerHandler(async () => workerCore);
 
   let seeded = false, breakPull = false;
+  let nextBuild = false;
   const server = http.createServer(async (req, res) => {
     try {
       const host = req.headers.host ?? "127.0.0.1";
       const rawUrl = req.url ?? "/";
       const url = new URL(rawUrl, `http://${host}`);
+
+      // Exercise real service worker installation without overwriting build output.
+      if (req.method === "POST" && url.pathname === "/__e2e/next-build" && seeded &&
+          req.headers.origin === `http://localhost:${req.socket.localPort}`) {
+        nextBuild = true;
+        res.writeHead(204, { "cache-control": "no-store" });
+        res.end();
+        return;
+      }
 
       if (req.method === "GET" && url.pathname === "/__e2e/logs") {
         res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
@@ -172,7 +182,13 @@ async function main(): Promise<void> {
 
       const ext = path.extname(fullPath).toLowerCase();
       const mime = MIME_TYPES[ext] ?? "application/octet-stream";
-      const fileBytes = fs.readFileSync(fullPath);
+      let fileBytes = fs.readFileSync(fullPath);
+      if (nextBuild && (reqPath === "/sw.js" || reqPath === "/index.html")) {
+        const body = fileBytes.toString("utf8").replace(
+          /(pwdmngr-v2-|name="pwdmngr-build" content=")[a-f0-9]{12}/g, "$1ba5eba11cafe",
+        );
+        fileBytes = Buffer.from(body);
+      }
       res.writeHead(200, {
         "content-type": mime,
         "cache-control": "no-store",

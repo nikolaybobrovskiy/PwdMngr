@@ -18,9 +18,12 @@ function injectSwPrecacheManifest(): Plugin {
 
       const urls = new Set<string>(["/", "/index.html", "/manifest.webmanifest"]);
       const hash = crypto.createHash("sha256");
+      // The worker is excluded from the URL walk but must still distinguish
+      // cache generations when its behavior alone changes.
+      hash.update(fs.readFileSync(swPath));
 
       const walk = (dir: string) => {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"))) {
           const full = path.join(dir, entry.name);
           if (entry.isDirectory()) {
             walk(full);
@@ -35,7 +38,14 @@ function injectSwPrecacheManifest(): Plugin {
       };
       walk(distDir);
 
-      const cacheName = `pwdmngr-v2-${hash.digest("hex").slice(0, 12)}`;
+      // Pin the open document to the same build as its worker. An activation
+      // in another tab must not change the version displayed by this page.
+      const build = hash.digest("hex").slice(0, 12);
+      const cacheName = `pwdmngr-v2-${build}`;
+      const index = path.join(distDir, "index.html");
+      const html = fs.readFileSync(index, "utf8");
+      if (!html.includes("</head>")) throw new Error("Missing document head");
+      fs.writeFileSync(index, html.replace("</head>", `<meta name="pwdmngr-build" content="${build}"></head>`));
       const sortedUrls = [...urls].sort();
       let swText = fs.readFileSync(swPath, "utf8");
       swText = swText.replace('"__PWDMNGR_CACHE_NAME__"', JSON.stringify(cacheName));

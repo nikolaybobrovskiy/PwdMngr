@@ -213,6 +213,21 @@ export function createWorkerHandler(getCore: () => Promise<WorkerCore>) {
   };
 }
 
+// Reuse the account row already read by authenticate. No extra D1 request
+// is needed to refresh a second device's reminder after a backup.
+function backupStatus(a: AccountRow) {
+  return {
+    activeGeneration: a.active_generation,
+    headSeq: a.head_seq,
+    lastBackupGen: a.last_backup_gen,
+    lastBackupCoveredSeq: a.last_backup_covered_seq,
+    lastBackupAt: a.last_backup_at ?? null,
+    lastBackupCreatedAt: a.last_backup_created_at ?? null,
+    lastRestoreAt: a.last_restore_at ?? null,
+    lastRestoreSourceCreatedAt: a.last_restore_source_created_at ?? null,
+  };
+}
+
 async function routeRequest(
   request: Request,
   url: URL,
@@ -267,6 +282,8 @@ async function routeRequest(
     return jsonResponse(env, 200, {
       ...auth.statusSnapshot,
       isAdmin: auth.statusSnapshot.status === "Active" && auth.account?.enabled === 1 && auth.account.is_admin === 1,
+      ...(auth.statusSnapshot.status === "Active" && auth.hasDeviceRow && auth.account?.enabled === 1
+        ? { backupMeta: backupStatus(auth.account) } : {}),
     }, "STATUS_OK");
   }
 
@@ -311,22 +328,7 @@ async function routeRequest(
     return handleBackupCoverage(request, env, auth);
   }
   if (method === "GET" && pathname === "/api/backup/meta") {
-    const a = auth.account;
-    return jsonResponse(
-      env,
-      200,
-      {
-        activeGeneration: a.active_generation,
-        headSeq: a.head_seq,
-        lastBackupGen: a.last_backup_gen,
-        lastBackupCoveredSeq: a.last_backup_covered_seq,
-        lastBackupAt: a.last_backup_at ?? null,
-        lastBackupCreatedAt: a.last_backup_created_at ?? null,
-        lastRestoreAt: a.last_restore_at ?? null,
-        lastRestoreSourceCreatedAt: a.last_restore_source_created_at ?? null,
-      },
-      "BACKUP_META_OK",
-    );
+    return jsonResponse(env, 200, backupStatus(auth.account), "BACKUP_META_OK");
   }
 
   // Slice 1A Account, Password Change & Device Management

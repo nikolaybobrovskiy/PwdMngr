@@ -398,6 +398,82 @@ const deletionNote: vault_domain_VaultEntryPayload = {
   schemaVersion: 1, entryType: "SimpleNote", title: "Local note", favorite: false, simpleNote: { body: "" },
 };
 
+test("B25: an interrupted incoming sync stays visible until retry finishes, even with no outbox", async () => {
+  const h = await createMatrixHarness();
+  try {
+    let failPull = false, checks = 0, pulls = 0;
+    const source = await h.bootstrapDevice();
+    const receiver = await h.bootstrapDevice({
+      accountId: source.accountId, vaultKeyB64: source.vaultKeyB64,
+      customFetch: async (input, init) => {
+        const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+        if (path === "/api/status") checks++;
+        if (path === "/api/sync/changes") {
+          pulls++;
+          if (failPull) return new Response(null, { status: 503 });
+        }
+        return h.fetchFn(input, init);
+      },
+    });
+    const { rt, store } = receiver;
+    rt.triggerSyncNow();
+    await rt.whenIdle();
+    const baseline = rt.getSyncProgress().lastSyncAt;
+    assert.ok(baseline);
+    h.advanceMs(1000);
+    const saved = await source.rt.saveDraftEntry({ draft: makeDraft(h.clientCore, deletionNote, h.isoNow()) });
+    assert.ok(saved.ok);
+    await source.rt.whenIdle();
+    failPull = true;
+    rt.pollTick();
+    await rt.whenIdle();
+    assert.ok(pulls > 0);
+    assert.equal(rt.getState().outboxCount, 0);
+    assert.equal(rt.getSyncProgress().failed, true);
+    assert.equal(rt.getSyncProgress().lastSyncAt, baseline);
+    assert.equal((await store.listEntries()).length, 0);
+    const before = checks;
+    h.advanceMs(1000);
+    failPull = false;
+    rt.triggerSyncNow();
+    rt.pollTick();
+    rt.triggerSync();
+    assert.equal(rt.getSyncProgress().failed, true, "starting a retry is not a successful sync");
+    await rt.whenIdle();
+    assert.equal(checks, before + 1, "coalesce overlapping triggers");
+    assert.equal(rt.getSyncProgress().failed, false);
+    assert.equal(rt.getSyncProgress().lastSyncAt, h.isoNow());
+    assert.equal((await store.listEntries()).length, 1);
+    assert.equal(rt.searchVault().items.length, 1);
+  } finally { h.close(); }
+});
+
+test("B25: a late failed status must not mark the next unlocked session as failed", async () => {
+  const h = await createMatrixHarness();
+  try {
+    let release!: () => void;
+    const delayed = new Promise<void>(resolve => { release = resolve; });
+    let blocked = false;
+    const dev = await h.bootstrapDevice({ customFetch: async (input, init) => {
+      if (new URL(input instanceof Request ? input.url : String(input)).pathname === "/api/status") {
+        blocked = true;
+        await delayed;
+        return new Response(null, { status: 503 });
+      }
+      return h.fetchFn(input, init);
+    } });
+    dev.rt.pollTick();
+    assert.ok(blocked);
+    dev.rt.lock();
+    dev.rt.unlockWithVaultKey(dev.vaultKeyB64);
+    release();
+    await dev.rt.whenIdle();
+    assert.equal(dev.rt.getState().mode, "Unlocked");
+    assert.equal(dev.rt.getSyncProgress().failed, false, "stale status changed the next session");
+    assert.equal(dev.rt.getNextPollDelayMs(), 60_000);
+  } finally { h.close(); }
+});
+
 test("B1: real runtime must not admit a fully transferred but unreadable entry", async () => {
   const h = await createMatrixHarness();
   try {

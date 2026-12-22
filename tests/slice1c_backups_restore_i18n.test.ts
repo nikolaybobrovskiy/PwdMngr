@@ -56,9 +56,14 @@ async function createTestHarness(initialNow = "2026-08-01T10:00:00Z") {
     logSink: (entry) => logs.push(entry),
   };
   const handler = createWorkerHandler(async () => workerCore);
+  const requests: string[] = [];
+  const transport: { intercept?: (route: string, send: () => Promise<Response>) => Promise<Response> } = {};
   const fetchFn: FetchLike = async (input, init) => {
     const req = input instanceof Request ? input : new Request(String(input), init);
-    return handler(req, env);
+    const route = new URL(req.url).pathname;
+    requests.push(route);
+    const send = () => handler(req, env);
+    return transport.intercept ? transport.intercept(route, send) : send();
   };
 
   async function registerRealAccount(username: string, masterPassword: string, deviceLabel: string) {
@@ -206,6 +211,7 @@ async function createTestHarness(initialNow = "2026-08-01T10:00:00Z") {
   }
 
   const rtStoreMap = new WeakMap<VaultRuntime, InMemoryAccountStore>();
+  const restart = new WeakMap<VaultRuntime, () => Promise<VaultRuntime>>();
   function makeRuntime(
     accountId: string,
     deviceAuthId: string,
@@ -244,6 +250,30 @@ async function createTestHarness(initialNow = "2026-08-01T10:00:00Z") {
       now: () => currentNow,
     });
     rtStoreMap.set(rt, store);
+    restart.set(rt, async () => {
+      rt.lock();
+      await rt.whenIdle();
+      const meta = await store.getMeta();
+      const outbox = await store.readOutbox(100);
+      const next = new VaultRuntime({
+        core: clientCore, store, apiBaseUrl: "https://pwdmngr.test", bearerToken: token,
+        fetchFn, now: () => currentNow, initialPendingSignature: meta.pendingOp?.signature,
+        initialState: {
+          ...initialState, mode: meta.mode === "Unlocked" ? "Locked" : meta.mode,
+          pendingOp: meta.pendingOp?.ticket ?? null, generation: meta.generation,
+          lastSeq: meta.lastSeq, latestSavedServerSeq: meta.latestSavedServerSeq,
+          outboxCount: outbox.length, outboxMaxSeq: outbox.at(-1)?.seq ?? 0,
+        },
+      });
+      next.localKdfSaltB64 = rt.localKdfSaltB64;
+      next.localWrappedVaultKey = rt.localWrappedVaultKey;
+      next.localKdfParams = FAST_KDF;
+      next.setOnline(false);
+      assert.equal(next.getState().mode, "Locked");
+      next.unlockWithVaultKey(vk);
+      await next.hydrateUnlockedCache();
+      return next;
+    });
     rt.unlockWithVaultKey(vk);
     return rt;
   }
@@ -252,6 +282,7 @@ async function createTestHarness(initialNow = "2026-08-01T10:00:00Z") {
     db,
     clientCore,
     logs,
+    requests, transport, restart: (rt: VaultRuntime) => restart.get(rt)!(),
     registerRealAccount,
     loginAdditionalDevice,
     advanceDays(days: number) {
@@ -268,6 +299,335 @@ async function createTestHarness(initialNow = "2026-08-01T10:00:00Z") {
     },
   };
 }
+
+test("B23: failed confirmation preserves the previous date and retries only the frozen export", async () => {
+  const h = await createTestHarness();
+  try {
+    const { rt, store } = await h.registerRealAccount("backup_retry", "TestBackupЁPass#2026!", "test");
+    rt.setOnline(false);
+    const create = () => rt.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true });
+    assert.ok(create().ok);
+    assert.ok((await rt.confirmSavedBackupExport()).ok);
+    h.advanceDays(7);
+    assert.ok((await rt.saveBank({ name: "One", archived: false })).ok);
+    const previous = rt.getBackupMeta();
+    const file = create();
+    const pending = rt.getPendingExportConfirmation();
+    if (!file.ok || !pending) throw new Error("expected pending export");
+    assert.deepEqual(rt.getBackupMeta(), previous);
+    assert.ok((await rt.saveBank({ name: "Two", archived: false })).ok);
+    const update = store.updateBackupReminderMeta.bind(store);
+    store.updateBackupReminderMeta = async () => { throw new Error("storage full"); };
+    assert.deepEqual(await rt.confirmSavedBackupExport(), { ok: false, code: "local_storage_error" });
+    assert.deepEqual(rt.getPendingExportConfirmation(), pending);
+    assert.deepEqual(rt.getBackupMeta(), previous);
+    assert.deepEqual(await store.getBackupReminderMeta(), previous);
+    store.updateBackupReminderMeta = update;
+    h.advanceMs(2000);
+    const confirmations = await Promise.all([rt.confirmSavedBackupExport(), rt.confirmSavedBackupExport()]);
+    assert.equal(confirmations.filter(r => r.ok).length, 1);
+    assert.equal(rt.getPendingExportConfirmation(), null);
+    assert.equal(rt.getBackupMeta().lastConfirmedBackupAt, h.isoNow());
+    assert.equal(rt.getBackupMeta().lastConfirmedBackupCreatedAt, file.exported.createdAt);
+    assert.deepEqual(rt.getBackupMeta().localConfirmedExport, file.exported.watermark);
+    assert.equal(rt.isBackupCovered(), false);
+    assert.equal((await rt.confirmSavedBackupExport(pending)).ok, false);
+    assert.ok(create().ok);
+    assert.equal((await rt.confirmSavedBackupExport(pending)).ok, false);
+    rt.lock();
+    assert.equal((await rt.confirmSavedBackupExport()).ok, false);
+  } finally { h.close(); }
+});
+
+test("B23: snooze and offline confirmation survive restart; sync retries frozen coverage, not newer edits", async () => {
+  const h = await createTestHarness();
+  try {
+    const a = await h.registerRealAccount("backup_offline", "TestBackupЁPass#2026!", "A");
+    const b = await h.loginAdditionalDevice("backup_offline", a.masterPassword, "B");
+    assert.ok((await a.rt.saveBank({ name: "One", archived: false })).ok);
+    a.rt.triggerSyncNow();
+    await a.rt.whenIdle();
+    b.rt.triggerSyncNow();
+    await b.rt.whenIdle();
+    h.advanceDays(7);
+    assert.equal(b.rt.evaluateBackupReminder().showReminder, true, "first saved record on another device");
+    await b.rt.snoozeBackupReminder();
+    const phone = await h.restart(b.rt);
+    assert.equal(phone.evaluateBackupReminder().reason, "snoozed");
+    h.advanceDays(7);
+    assert.equal(phone.evaluateBackupReminder().showReminder, true);
+    a.rt.setOnline(false);
+    assert.ok(a.rt.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true }).ok);
+    const created = h.isoNow();
+    h.advanceMs(1000);
+    assert.ok((await a.rt.confirmSavedBackupExport()).ok);
+    const confirmed = h.isoNow();
+    const laptop = await h.restart(a.rt);
+    assert.equal(laptop.isBackupCovered(), true);
+    assert.ok((await laptop.saveBank({ name: "Two", archived: false })).ok);
+    assert.equal(laptop.isBackupCovered(), false);
+    let attempts = 0;
+    h.transport.intercept = async (route, send) => {
+      if (route === "/api/backup/coverage" && ++attempts === 1) throw new Error("offline");
+      return send();
+    };
+    laptop.setOnline(true);
+    await laptop.syncBackupMetaFromServer();
+    assert.equal(laptop.getBackupMeta().lastConfirmedBackupAt, confirmed);
+    laptop.triggerSyncNow();
+    await laptop.whenIdle();
+    await laptop.syncBackupMetaFromServer();
+    assert.equal(attempts, 2);
+    let extraReads = 0;
+    h.transport.intercept = async (route, send) => {
+      if (route === "/api/backup/meta") extraReads++;
+      return send();
+    };
+    phone.setOnline(true);
+    phone.triggerSyncNow();
+    await phone.whenIdle();
+    assert.equal(phone.getBackupMeta().lastConfirmedBackupAt, confirmed,
+      "ordinary sync must refresh backup dates without opening diagnostics");
+    assert.equal(extraReads, 0, "status already has all the metadata needed for reminders");
+    await phone.syncBackupMetaFromServer();
+    assert.equal(phone.getBackupMeta().lastConfirmedBackupAt, confirmed);
+    assert.equal(phone.getBackupMeta().lastConfirmedBackupCreatedAt, created);
+    assert.equal(phone.getState().serverCoveredSeq, 1);
+    assert.equal(phone.isBackupCovered(), false);
+  } finally { h.close(); }
+});
+
+async function restoreSetup(h: Awaited<ReturnType<typeof createTestHarness>>) {
+  const dev = await h.registerRealAccount("restore_test", "ExampleЁRestore#2026!", "sample");
+  const { rt } = dev;
+  rt.localKdfParams = FAST_KDF;
+  rt.setOnline(false);
+  const file = await rt.validateBackupOffline({ fileJson: JSON.stringify({
+    app: "PwdMngr", formatVersion: 1, encrypted: false, createdAt: "2026-03-01T10:00:00Z", banks: [],
+    entries: [{ entryId: "11111111-2222-4333-8444-555555555555", editedAt: h.isoNow(),
+      payload: { schemaVersion: 1, entryType: "SimpleNote", title: "Replacement", favorite: false, simpleNote: { body: "sample" } } }],
+  }) });
+  if (!file.ok) throw new Error(file.code);
+  const draft = makeDraft(h.clientCore, { schemaVersion: 1, entryType: "Code", title: "Pending", favorite: false,
+    code: { code: "sample", notes: "" } }, h.isoNow());
+  assert.ok((await rt.saveDraftEntry({ draft })).ok);
+  const unsaved = makeDraft(h.clientCore, draft.entry, h.isoNow());
+  assert.ok((await rt.saveLocalDraft(unsaved)).ok);
+  rt.setOnline(true);
+  h.requests.length = 0;
+  return { ...dev, unsaved, options: { backup: file.backup, lossWarningAccepted: true,
+    currentPassword: dev.masterPassword, kdfWasmSource: kdfWasmBytes } };
+}
+
+for (const interruption of ["ticket", "stage", "activate", "reply"]) {
+  test(`B24: real transport interruption at ${interruption} preserves local work until resolution, never resubmits`, async () => {
+    const h = await createTestHarness();
+    try {
+      const { rt, store, unsaved, options } = await restoreSetup(h);
+      const old = await store.countLocalWork();
+      assert.deepEqual(old, { outboxCount: 1, draftCount: 1 });
+      h.transport.intercept = async (route, send) => {
+        if (route.endsWith(`/${interruption}`)) throw new Error("offline");
+        const reply = await send();
+        if (interruption === "reply" && route.endsWith("/activate")) {
+          assert.equal(reply.status, 200);
+          throw new Error("lost reply");
+        }
+        return reply;
+      };
+      const res = await rt.startRestoreFromValidatedBackup(options);
+      assert.deepEqual(await store.countLocalWork(), old);
+      if (interruption === "ticket") {
+        assert.equal(res.outcome, "Rejected");
+        assert.equal(rt.getState().mode, "Unlocked");
+        assert.equal((await store.getMeta()).pendingOp, null);
+        assert.deepEqual(h.requests, ["/api/ops/ticket"]);
+        return;
+      }
+      assert.equal(res.outcome, "StillUnknown");
+      assert.equal(rt.getState().mode, "RestoreReadOnly");
+      assert.equal((await rt.reconfirmRestoreAfterRevisionChange({ ...options, currentContentRevision: 1 })).outcome, "Rejected");
+      const pendingId = rt.getState().pendingOp?.opId;
+      assert.ok(pendingId);
+      const submittedAt = h.isoNow();
+      h.advanceMs(30_000);
+      const restarted = await h.restart(rt);
+      assert.equal(restarted.getState().mode, "RestoreReadOnly");
+      assert.equal(restarted.getState().pendingOp?.opId, pendingId);
+      assert.equal(restarted.searchVault({}).items[0]?.title, "Pending");
+      assert.ok(restarted.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true }).ok);
+      assert.equal((await restarted.saveLocalDraft(unsaved)).ok, false);
+      await restarted.discardDraft(unsaved.draftId);
+      assert.equal((await restarted.saveDraftEntry({ draft: unsaved })).ok, false);
+      assert.equal((await restarted.startRestoreFromValidatedBackup(options)).outcome, "Rejected");
+      assert.deepEqual(await store.countLocalWork(), old);
+      h.requests.length = 0;
+      restarted.setOnline(true);
+      h.transport.intercept = async (route, send) => route.endsWith("/resolve") ? Promise.reject(new Error("offline")) : send();
+      restarted.triggerSync();
+      await restarted.whenIdle();
+      assert.equal(restarted.getState().mode, "RestoreReadOnly");
+      assert.deepEqual(await store.countLocalWork(), old);
+      h.transport.intercept = undefined;
+      restarted.triggerSync();
+      await restarted.whenIdle();
+      assert.equal(restarted.getState().mode, "Unlocked");
+      assert.equal((await store.getMeta()).pendingOp, null);
+      assert.equal(h.requests.some(url => url.includes("/restore/") || url.endsWith("/push")), false);
+      if (interruption === "reply") {
+        assert.equal(restarted.getState().generation, 2);
+        assert.equal(restarted.searchVault({}).items[0]?.title, "Replacement");
+        assert.equal(restarted.getBackupMeta().lastRestoreSourceCreatedAt, options.backup.createdAt);
+        assert.equal(restarted.getBackupMeta().lastRestoreAt, submittedAt, "use actual commit time, not the later reconnect time");
+        assert.ok(restarted.isBackupCovered());
+        assert.equal(restarted.getPendingExportConfirmation(), null);
+        assert.deepEqual(await store.countLocalWork(), { outboxCount: 0, draftCount: 0 });
+      } else {
+        assert.equal(restarted.getState().generation, 1);
+        assert.deepEqual(await store.countLocalWork(), old);
+        assert.ok(restarted.notifications.includes("restore_cancelled"));
+      }
+    } finally { h.close(); }
+  });
+}
+
+test("B24: polling cannot cancel staging; stale lock cannot activate; resolve only after interruption", async () => {
+  const h = await createTestHarness();
+  try {
+    const { rt, store, options, vaultKeyB64 } = await restoreSetup(h);
+    const answer = await rt.startRestoreFromValidatedBackup({ ...options, currentKdfParams: FAST_KDF,
+      pauseBeforeActivateForTest: async () => {
+        rt.pollTick();
+        await rt.whenIdle();
+        assert.equal(h.requests.includes("/api/ops/resolve"), false);
+        rt.lock();
+      },
+    });
+    assert.equal(answer.outcome, "StillUnknown");
+    assert.equal(rt.getState().mode, "Locked");
+    assert.equal(h.requests.includes("/api/restore/activate"), false);
+    assert.deepEqual(await store.countLocalWork(), { outboxCount: 1, draftCount: 1 });
+    rt.unlockWithVaultKey(vaultKeyB64);
+    await rt.hydrateUnlockedCache();
+    assert.equal(rt.getState().mode, "RestoreReadOnly");
+    rt.pollTick();
+    await rt.whenIdle();
+    assert.equal(rt.getState().mode, "Unlocked");
+  } finally { h.close(); }
+});
+
+test("B24: failed ticket persistence refuses staging and leaves no pending replacement", async () => {
+  const h = await createTestHarness();
+  try {
+    const { rt, store, options } = await restoreSetup(h);
+    const write = store.persistPendingOp.bind(store);
+    store.persistPendingOp = async (op, mode) => {
+      if (op) throw new Error("local write refused");
+      return write(op, mode);
+    };
+    assert.deepEqual(await rt.startRestoreFromValidatedBackup(options), { outcome: "Rejected", code: "local_storage_error" });
+    assert.deepEqual(h.requests, ["/api/ops/ticket"]);
+    assert.equal(rt.getState().mode, "Unlocked");
+    assert.equal(rt.getState().pendingOp ?? null, null);
+    assert.deepEqual(await store.countLocalWork(), { outboxCount: 1, draftCount: 1 });
+  } finally { h.close(); }
+});
+
+test("B24: a server commit with interrupted pull is not local success; retry downloads without reactivation", async () => {
+  const h = await createTestHarness();
+  try {
+    const { rt, store, options } = await restoreSetup(h);
+    h.transport.intercept = async (route, send) => {
+      if (route === "/api/sync/changes") throw new Error("offline");
+      return send();
+    };
+    const result = await rt.startRestoreFromValidatedBackup(options);
+    assert.deepEqual(result, { outcome: "Committed", newGeneration: 2, localLoadPending: true });
+    assert.equal((await store.getMeta()).generation, 2);
+    assert.equal(rt.isBackupCovered(), false);
+    const next = await h.restart(rt);
+    assert.equal(next.isBackupCovered(), false);
+    assert.equal(next.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true }).ok, false);
+    assert.equal((await next.saveBank({ name: "Blocked", archived: false })).ok, false);
+    h.transport.intercept = undefined;
+    next.setOnline(true);
+    next.triggerSyncNow();
+    await next.whenIdle();
+    assert.equal(h.requests.filter(path => path.endsWith("/activate")).length, 1);
+    assert.equal(next.searchVault({}).items[0]?.title, "Replacement");
+    assert.equal(next.isBackupCovered(), true);
+    assert.ok(next.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true }).ok);
+  } finally { h.close(); }
+});
+
+test("B23: an older encrypted export cannot supersede a later file; lock fences validation and confirmation", async () => {
+  const h = await createTestHarness();
+  try {
+    const { rt, store, vaultKeyB64 } = await restoreSetup(h);
+    rt.setOnline(false);
+    const encrypted = () => rt.exportEncryptedBackup({ freshAuthVerified: true, filePassword: "FileBackupЁPass#2026!",
+      confirmFilePassword: "FileBackupЁPass#2026!", kdfWasmSource: kdfWasmBytes, kdfParams: FAST_KDF });
+    const earlier = encrypted();
+    const latest = rt.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true });
+    assert.ok(latest.ok);
+    const snapshot = rt.getPendingExportConfirmation();
+    assert.equal((await earlier).ok, false);
+    assert.equal(rt.getPendingExportConfirmation(), snapshot);
+    const file = await encrypted();
+    if (!file.ok) throw new Error(file.code);
+    const checking = rt.validateBackupOffline({ fileJson: file.exported.fileJson,
+      filePassword: "FileBackupЁPass#2026!", kdfWasmSource: kdfWasmBytes });
+    const writing = rt.confirmSavedBackupExport();
+    rt.lock();
+    rt.unlockWithVaultKey(vaultKeyB64);
+    assert.equal((await checking).ok, false);
+    assert.equal((await writing).ok, false);
+    assert.equal((await store.getBackupReminderMeta()).lastConfirmedBackupAt, null);
+    assert.equal(rt.getPendingExportConfirmation(), null);
+    assert.deepEqual(h.requests, []);
+  } finally { h.close(); }
+});
+
+test("B24: locked unresolved status never grants read-only access without unlock", async () => {
+  const h = await createTestHarness();
+  try {
+    const { rt, options, vaultKeyB64 } = await restoreSetup(h);
+    const outcome = await rt.startRestoreFromValidatedBackup({ ...options, faults: { dropBeforeActivate: true } });
+    assert.equal(outcome.outcome, "StillUnknown");
+    rt.lock();
+    h.transport.intercept = async (route, send) => route.endsWith("/resolve") ? Promise.reject(new Error("offline")) : send();
+    rt.triggerSync();
+    await rt.whenIdle();
+    assert.equal(rt.getState().mode, "Locked");
+    assert.equal(rt.isUnlockedInMemory(), false);
+    rt.unlockWithVaultKey(vaultKeyB64);
+    assert.equal(rt.isUnlockedInMemory(), true);
+    assert.equal(rt.getState().mode, "RestoreReadOnly");
+  } finally { h.close(); }
+});
+
+test("B24: local replacement failure retains the signed ticket, never mixes two generations", async () => {
+  const h = await createTestHarness();
+  try {
+    const { rt, store, options } = await restoreSetup(h);
+    const replace = store.wipePriorGeneration.bind(store);
+    store.wipePriorGeneration = async () => { throw new Error("local storage refused"); };
+    const result = await rt.startRestoreFromValidatedBackup(options);
+    assert.deepEqual(result, { outcome: "Committed", newGeneration: 2, localLoadPending: true });
+    await rt.whenIdle();
+    assert.equal((await store.getMeta()).pendingOp?.ticket.opKind, "Restore");
+    assert.equal((await store.getMeta()).generation, 1);
+    assert.deepEqual(await store.countLocalWork(), { outboxCount: 1, draftCount: 1 });
+    assert.equal(h.requests.includes("/api/sync/changes"), false);
+    store.wipePriorGeneration = replace;
+    const next = await h.restart(rt);
+    next.setOnline(true);
+    next.triggerSync();
+    await next.whenIdle();
+    assert.equal(next.getState().generation, 2);
+    assert.equal(next.searchVault({}).items[0]?.title, "Replacement");
+  } finally { h.close(); }
+});
 
 function makeDraft(
   core: ClientCore,
@@ -740,6 +1100,16 @@ test("Slice 1C: Online staged restore (A13 fresh password, A18 live edit + 2nd e
     if (a18First.outcome !== "RevisionChanged") throw new Error("expected RevisionChanged");
     const revAfterEdit1 = a18First.currentContentRevision;
     assert.equal(devA.rt.getState().generation, 1, "live vault untouched on RevisionChanged");
+    devA.rt.pollTick();
+    await devA.rt.whenIdle();
+    assert.equal(devA.rt.getState().pendingOp?.opId, a18First.ticket.opId);
+    const activations = h.requests.filter(r => r.endsWith("/activate")).length;
+    const badRevision = await devA.rt.reconfirmRestoreAfterRevisionChange({
+      currentContentRevision: revAfterEdit1 + 1, currentPassword: devA.masterPassword,
+      kdfWasmSource: kdfWasmBytes, currentKdfParams: FAST_KDF,
+    });
+    assert.equal(badRevision.outcome, "Rejected");
+    assert.equal(h.requests.filter(r => r.endsWith("/activate")).length, activations);
 
     // Device B pushes a SECOND live edit BEFORE Device A clicks Restore anyway!
     h.advanceMs(2_000);

@@ -63,6 +63,16 @@ import { executeAccess } from "./accessService.ts";
 import type { StoredDeviceAuthEnrollment } from "../adapters/deviceAuth.ts";
 import { deriveArgon2idDisposable, type KdfParams } from "../adapters/kdf.ts";
 
+interface BackupStatus {
+  activeGeneration: number;
+  lastBackupGen: number;
+  lastBackupCoveredSeq: number;
+  lastBackupAt: string | null;
+  lastBackupCreatedAt: string | null;
+  lastRestoreAt: string | null;
+  lastRestoreSourceCreatedAt: string | null;
+}
+
 export interface DiagnosticsSnapshot {
   readonly appVersion: string;
   readonly clientWasmSha256: string;
@@ -84,7 +94,7 @@ export interface DiagnosticsSnapshot {
 }
 
 export type ValidatedRestoreResult =
-  | { readonly outcome: "Committed"; readonly newGeneration: number }
+  | { readonly outcome: "Committed"; readonly newGeneration: number; readonly localLoadPending?: true }
   | {
       readonly outcome: "RevisionChanged";
       readonly currentContentRevision: number;
@@ -203,21 +213,28 @@ export class VaultRuntime {
   private hiddenSinceMs: number | null = null;
   private privacyHidden = false;
   private consecutiveSyncErrors = 0;
+  // Retry pacing is independent of the last completed exchange shown by the UI.
+  private syncIncomplete = false;
   /** B5: per-operation guarded-save outcome slots, FIFO per draftId (no shared "last" state). */
   private readonly guardedSaveSlots = new Map<string, GuardedSaveSlot[]>();
 
   // Slice 1C Backup/Reminder state & local-only diagnostics (B3/B5/R8/R11/A18)
   private backupMeta: BackupReminderMeta = { ...DEFAULT_BACKUP_META };
+  private coverageTask: Promise<void> | null = null;
+  private exportAttempt = 0;
   private pendingExportConfirmation: {
     readonly watermark: protocol_BackupWatermark;
     readonly createdAt: string;
   } | null = null;
   private pendingA18Restore: {
+    readonly currentContentRevision: number;
     readonly ticket: protocol_OpTicket;
     readonly signature: string;
     readonly expectedCount: number;
     readonly sourceBackupCreatedAt: string;
   } | null = null;
+  private submittingRestore: string | null = null;
+  private readonly restoreSnapshots = new WeakMap<ClientEvent, SignedPendingOp["restore"]>();
   private readonly appVersion = "0.2.0-gate2";
   private lastSyncAt: string | null = null;
   private completedSyncs = 0;
@@ -244,7 +261,9 @@ export class VaultRuntime {
     this.onStateChange = config.onStateChange;
     this.onOcrSuggestion = config.onOcrSuggestion;
     this.onDeviceAuthEnrollRequested = config.onDeviceAuthEnrollRequested;
-    this.state = config.initialState;
+    // A persisted restore ticket survives restart, but an unlocked key never does.
+    this.state = config.initialState.mode === "RestoreReadOnly"
+      ? { ...config.initialState, mode: "Locked" } : config.initialState;
     this.deviceAuthEnrolled = config.initialState.deviceAuthEnrolled === true;
     this.pendingSignature = config.initialPendingSignature ?? null;
     this.lastUserActivityMs = this.now().getTime();
@@ -283,6 +302,8 @@ export class VaultRuntime {
     this.recentEntryIds.length = 0;
     this.lastGeneratedPasswordPreview = null;
     this.pendingExportConfirmation = null;
+    this.pendingA18Restore = null;
+    this.submittingRestore = null;
     this.pendingDeviceAuthEnrollOp = null;
     this.discardTransientOcrState();
     this.onOcrSuggestion?.(null);
@@ -327,7 +348,7 @@ export class VaultRuntime {
   }
 
   isBackupCovered(): boolean {
-    return this.core.clientIsBackupCovered(this.state);
+    return this.backupMeta.loadingRestoreCount == null && this.core.clientIsBackupCovered(this.state);
   }
 
   /** Supply decrypted vault key (from disposable KDF unwrap) and transition Locked -> Unlocked. */
@@ -393,7 +414,9 @@ export class VaultRuntime {
   private checkWritable(epoch: number, generation: number): void {
     const s = this.state;
     if (!this.vaultKeyB64 || s.sessionEpoch !== epoch) throw new MutationRefused("vault_locked");
-    if (s.mode !== "Unlocked" || s.pendingOp || s.generation !== generation) throw new MutationRefused("edits_blocked");
+    if (s.mode !== "Unlocked" || s.pendingOp || s.generation !== generation || this.backupMeta.loadingRestoreCount != null) {
+      throw new MutationRefused("edits_blocked");
+    }
   }
 
   private async commitMutation(event: ClientEvent, guard: LocalSaveGuardOptions): Promise<MutationResult> {
@@ -413,22 +436,12 @@ export class VaultRuntime {
 
   triggerSync(): void {
     // Resolving a ticket can cancel it. Never race that request against the live submission.
+    if (this.submittingRestore || this.pendingA18Restore) return;
     if (this.state.pendingOp?.opKind === "PasswordChange" &&
         (this.state.mode === "Unlocked" || this.state.mode === "Locked")) return;
     this.dispatch({ kind: "SyncTriggered", online: this.online });
   }
 
-  confirmBackupExport(exportedServerSeq: number, includedOutboxMaxSeq: number): void {
-    this.dispatch({
-      kind: "BackupExportConfirmed",
-      watermark: {
-        generation: this.state.generation,
-        exportedServerSeq,
-        includedOutboxMaxSeq,
-      },
-      nowUtc: this.isoNow(),
-    });
-  }
 
   /** Decrypt all live (non-deleted) entries from local store using in-memory vault key. */
   async decryptStoredEntries(): Promise<
@@ -789,8 +802,16 @@ export class VaultRuntime {
       this.clearInMemorySecrets();
       return;
     }
-    this.lockPolicy = await this.store.getLockPolicy();
-    this.backupMeta = await this.store.getBackupReminderMeta();
+    const { sessionEpoch, generation } = this.state;
+    const current = () => this.vaultKeyB64 && this.state.sessionEpoch === sessionEpoch && this.state.generation === generation;
+    const policy = await this.store.getLockPolicy();
+    const backup = await this.store.getBackupReminderMeta();
+    if (!current()) return;
+    this.lockPolicy = policy;
+    this.backupMeta = backup;
+    if ((backup.serverCoveredSeq ?? 0) > this.state.serverCoveredSeq) {
+      this.state = { ...this.state, serverCoveredSeq: backup.serverCoveredSeq! };
+    }
     if (
       this.backupMeta.localConfirmedExport &&
       this.backupMeta.localConfirmedExport.generation === this.state.generation &&
@@ -802,6 +823,7 @@ export class VaultRuntime {
       this.store.listEntries(),
       this.store.listDrafts(),
     ]);
+    if (!current()) return;
     this.decryptedEntries.clear();
     this.decryptedBanks.clear();
     this.decryptedDrafts.clear();
@@ -1071,7 +1093,8 @@ export class VaultRuntime {
     draft: vault_domain_DraftPayload,
   ): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string }> {
     if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
-    const epoch = this.state.sessionEpoch;
+    if (this.state.mode !== "Unlocked" || this.state.pendingOp) return { ok: false, code: "edits_blocked" };
+    const { sessionEpoch: epoch, generation } = this.state;
     const entryJson = JSON.stringify(draft.entry);
     const sealed = this.core.sealLocalDraft(
       this.vaultKeyB64,
@@ -1092,6 +1115,7 @@ export class VaultRuntime {
     let persisted = false;
     await this.enqueueStorage(async () => {
       try {
+        this.checkWritable(epoch, generation);
         await this.store.saveDraft(rec);
         persisted = true;
       } catch {
@@ -1108,7 +1132,10 @@ export class VaultRuntime {
   }
 
   async discardDraft(draftId: string): Promise<void> {
+    if (!this.vaultKeyB64 || this.state.mode !== "Unlocked" || this.state.pendingOp) return;
+    const { sessionEpoch, generation } = this.state;
     await this.enqueueStorage(async () => {
+      this.checkWritable(sessionEpoch, generation);
       await this.store.deleteDraft(draftId);
     });
     this.decryptedDrafts.delete(draftId);
@@ -1371,14 +1398,46 @@ export class VaultRuntime {
   // --- A24 Sync Polling & Backoff ---
 
   getSyncProgress() {
-    return { lastSyncAt: this.lastSyncAt, failed: this.consecutiveSyncErrors > 0 };
+    return { lastSyncAt: this.lastSyncAt, failed: this.syncIncomplete };
+  }
+
+  private recordSyncFailure(epoch: number, code: string): void {
+    if (this.state.sessionEpoch !== epoch) return;
+    this.syncIncomplete = true;
+    this.consecutiveSyncErrors += 1;
+    this.lastErrorCode = code;
   }
 
   private completeSync(epoch: number): void {
     const s = this.state;
     if (s.sessionEpoch !== epoch || s.mode !== "Unlocked" || s.syncPausedUpdate || s.pendingOp ||
         s.activeSyncOpId != null || s.outboxCount !== 0 || !this.vaultKeyB64) return;
+    if (this.backupMeta.loadingRestoreCount != null) {
+      const expected = this.backupMeta.loadingRestoreCount;
+      this.enqueueStorage(async () => {
+        try {
+          if (this.state.generation !== s.generation || this.state.sessionEpoch !== epoch ||
+              this.state.lastSeq < expected || await this.countUnreadableRecords() !== 0) {
+            throw new Error("restore_load_failed");
+          }
+          const saved = await this.store.updateBackupReminderMeta({ loadingRestoreCount: null }, meta => {
+            if (meta.generation !== s.generation || this.state.generation !== s.generation ||
+                this.state.sessionEpoch !== epoch || this.state.activeSyncOpId != null) throw new MutationRefused("stale_restore");
+          });
+          if (this.state.generation !== s.generation || this.state.sessionEpoch !== epoch) return;
+          this.backupMeta = saved;
+          this.completeSync(epoch);
+        } catch {
+          if (this.state.generation !== s.generation || this.state.sessionEpoch !== epoch) return;
+          this.recordSyncFailure(epoch, "RESTORE_LOAD_FAILED");
+          this.onStateChange?.(this.state);
+        }
+      });
+      return;
+    }
     this.completedSyncs++;
+    this.syncIncomplete = false;
+    if (this.backupMeta.pendingCoverage) this.track(this.flushBackupCoverage());
     this.lastSyncAt = this.isoNow();
     this.lastErrorCode = null;
     this.consecutiveSyncErrors = 0;
@@ -1400,7 +1459,7 @@ export class VaultRuntime {
 
   /** A24: Explicit Sync Now button resets error backoff and triggers sync. */
   triggerSyncNow(): void {
-    this.consecutiveSyncErrors = 0;
+    if (this.online && this.state.activeSyncOpId == null) this.consecutiveSyncErrors = 0;
     this.triggerSync();
   }
 
@@ -1425,7 +1484,7 @@ export class VaultRuntime {
     readonly kdfParams?: KdfParams;
   }): Promise<boolean> {
     if (!this.vaultKeyB64 || this.state.pendingOp?.opKind === "PasswordChange") return false;
-    const { sessionEpoch, passwordVersion } = this.state;
+    const { sessionEpoch, passwordVersion, generation } = this.state;
     const saltBytes = opts.kdfSaltB64
       ? base64ToBytes(opts.kdfSaltB64)
       : this.localKdfSaltB64
@@ -1435,7 +1494,8 @@ export class VaultRuntime {
     const kdf = await deriveArgon2idDisposable(opts.kdfWasmSource, opts.password, saltBytes, params);
     const kdfB64 = bytesToBase64(kdf.key);
     kdf.key.fill(0);
-    if (this.state.sessionEpoch !== sessionEpoch || this.state.passwordVersion !== passwordVersion) return false;
+    if (this.state.sessionEpoch !== sessionEpoch || this.state.passwordVersion !== passwordVersion ||
+        this.state.generation !== generation || this.getState().pendingOp?.opKind === "PasswordChange") return false;
     const kekRes = this.core.deriveAccountKek(kdfB64, this.state.accountId);
     if (!kekRes.ok) return false;
     if (this.localWrappedVaultKey) {
@@ -1470,10 +1530,13 @@ export class VaultRuntime {
     | { readonly ok: true; readonly exported: backup_format_BackupExportResult }
     | { readonly ok: false; readonly code: string } {
     if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
-    if (this.state.pendingOp?.opKind === "PasswordChange") return { ok: false, code: "edits_blocked" };
+    if (this.state.pendingOp?.opKind === "PasswordChange" || this.backupMeta.loadingRestoreCount != null) {
+      return { ok: false, code: "edits_blocked" };
+    }
     if (!opts.freshAuthVerified) return { ok: false, code: "fresh_auth_required" };
     if (!opts.plaintextWarningAccepted) return { ok: false, code: "plaintext_warning_required" };
     if (this.hasMissingCardBank()) return { ok: false, code: "backup_missing_bank" };
+    this.exportAttempt++;
     const nowStr = opts.nowUtc ?? this.isoNow();
     const res = this.core.exportVaultBackupPlaintext(
       [...this.decryptedEntries.values()],
@@ -1484,11 +1547,14 @@ export class VaultRuntime {
       nowStr,
     );
     if (!res.ok) return { ok: false, code: res.error };
-    this.pendingExportConfirmation = {
-      watermark: res.value.watermark,
-      createdAt: res.value.createdAt,
-    };
+    this.rememberExport(res.value);
     return { ok: true, exported: res.value };
+  }
+
+  private rememberExport(file: backup_format_BackupExportResult): void {
+    this.pendingExportConfirmation = Object.freeze({
+      watermark: Object.freeze({ ...file.watermark }), createdAt: file.createdAt,
+    });
   }
 
   /**
@@ -1508,8 +1574,10 @@ export class VaultRuntime {
   > {
     if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
     if (!opts.freshAuthVerified) return { ok: false, code: "fresh_auth_required" };
-    const { sessionEpoch, passwordVersion } = this.state;
+    const { sessionEpoch, passwordVersion, generation } = this.state;
+    const attempt = ++this.exportAttempt;
     const blocked = () => !this.vaultKeyB64 || this.state.sessionEpoch !== sessionEpoch ||
+      attempt !== this.exportAttempt || this.state.generation !== generation || this.backupMeta.loadingRestoreCount != null ||
       this.state.passwordVersion !== passwordVersion || this.state.pendingOp?.opKind === "PasswordChange";
     if (blocked()) return { ok: false, code: "edits_blocked" };
     const pwCheck = this.core.checkNewBackupPassword(opts.filePassword, opts.confirmFilePassword);
@@ -1546,10 +1614,7 @@ export class VaultRuntime {
       params.parallelism,
     );
     if (!res.ok) return { ok: false, code: res.error };
-    this.pendingExportConfirmation = {
-      watermark: res.value.watermark,
-      createdAt: res.value.createdAt,
-    };
+    this.rememberExport(res.value);
     return { ok: true, exported: res.value };
   }
 
@@ -1562,21 +1627,40 @@ export class VaultRuntime {
     readonly createdAt?: string;
     readonly nowUtc?: string;
   }): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string }> {
-    const wm = opts?.watermark ?? this.pendingExportConfirmation?.watermark ?? null;
-    const createdAt = opts?.createdAt ?? this.pendingExportConfirmation?.createdAt ?? this.isoNow();
-    if (!wm) return { ok: false, code: "no_pending_export" };
+    const pending = this.pendingExportConfirmation;
+    // Arguments identify the issued snapshot; they cannot supply a replacement watermark.
+    if (!pending || (opts?.watermark && opts.watermark !== pending.watermark) ||
+        (opts?.createdAt && opts.createdAt !== pending.createdAt)) return { ok: false, code: "no_pending_export" };
+    const { watermark, createdAt } = pending;
+    const { sessionEpoch, passwordVersion } = this.state;
     const nowStr = opts?.nowUtc ?? this.isoNow();
-    this.pendingExportConfirmation = null;
-
-    this.backupMeta = await this.store.updateBackupReminderMeta({
-      lastConfirmedBackupAt: nowStr,
-      lastConfirmedBackupCreatedAt: createdAt,
-      snoozedUntil: null,
-      localConfirmedExport: wm,
+    const current = () => this.vaultKeyB64 && this.pendingExportConfirmation === pending &&
+      this.state.sessionEpoch === sessionEpoch && this.state.passwordVersion === passwordVersion &&
+      this.state.generation === watermark.generation && this.state.pendingOp?.opKind !== "PasswordChange";
+    let code = "no_pending_export";
+    await this.enqueueStorage(async () => {
+      if (!current()) return;
+      try {
+        const saved = await this.store.updateBackupReminderMeta({
+          lastConfirmedBackupAt: nowStr, lastConfirmedBackupCreatedAt: createdAt,
+          snoozedUntil: null, localConfirmedExport: watermark,
+          pendingCoverage: {
+            generation: watermark.generation, coveredServerSeq: watermark.exportedServerSeq,
+            confirmedAt: nowStr, backupCreatedAt: createdAt,
+          },
+        }, meta => {
+          if (!current() || meta.generation !== watermark.generation) throw new MutationRefused("no_pending_export");
+        });
+        if (!current()) return;
+        this.backupMeta = saved;
+        this.pendingExportConfirmation = null;
+        this.dispatch({ kind: "BackupExportConfirmed", watermark, nowUtc: nowStr });
+        code = "";
+      } catch (error) {
+        code = error instanceof MutationRefused ? error.message : "local_storage_error";
+      }
     });
-    this.dispatch({ kind: "BackupExportConfirmed", watermark: wm, nowUtc: nowStr });
-    await this.whenIdle();
-    return { ok: true };
+    return code ? { ok: false, code } : { ok: true };
   }
 
   /** A12 / B6: Offline inspection of backup header (never mutates vault). */
@@ -1608,6 +1692,7 @@ export class VaultRuntime {
     }
     if (!opts.filePassword) return { ok: false, code: "backup_password_required" };
     if (!opts.kdfWasmSource) return { ok: false, code: "kdf_wasm_required" };
+    const { sessionEpoch, generation, passwordVersion } = this.state;
     const kdf = await deriveArgon2idDisposable(
       opts.kdfWasmSource,
       opts.filePassword,
@@ -1620,6 +1705,8 @@ export class VaultRuntime {
     );
     const kdfB64 = bytesToBase64(kdf.key);
     kdf.key.fill(0);
+    if (!this.vaultKeyB64 || this.state.sessionEpoch !== sessionEpoch || this.state.generation !== generation ||
+        this.state.passwordVersion !== passwordVersion) return { ok: false, code: "vault_locked" };
     const res = this.core.validateVaultBackupEncrypted(opts.fileJson, kdfB64);
     return res.ok ? { ok: true, backup: res.value } : { ok: false, code: res.error };
   }
@@ -1643,28 +1730,16 @@ export class VaultRuntime {
     if (!this.online) return { outcome: "Rejected", code: "offline_restore_not_allowed" };
     if (!opts.lossWarningAccepted) return { outcome: "Rejected", code: "loss_warning_required" };
 
-    // A13: Fresh master-password verifier (device auth NEVER accepted for restore!)
-    let currentAuthVerifier: string | undefined;
-    if (opts.currentPassword !== undefined) {
-      if (!opts.kdfWasmSource) return { outcome: "Rejected", code: "kdf_wasm_required" };
-      const saltB64 = opts.currentKdfSaltB64 ?? this.localKdfSaltB64;
-      if (!saltB64) return { outcome: "Rejected", code: "missing_kdf_salt" };
-      const params: KdfParams = opts.currentKdfParams ?? {
-        memoryKib: 32768,
-        iterations: 3,
-        parallelism: 1,
-      };
-      const kdf = await deriveArgon2idDisposable(
-        opts.kdfWasmSource,
-        opts.currentPassword,
-        base64ToBytes(saltB64),
-        params,
-      );
-      const vRes = this.core.deriveAccountAuthVerifier(bytesToBase64(kdf.key), this.state.accountId);
-      kdf.key.fill(0);
-      if (!vRes.ok) return { outcome: "Rejected", code: "kdf_derive_failed" };
-      currentAuthVerifier = vRes.value;
-    }
+    const { sessionEpoch: epoch, generation, passwordVersion, deviceAuthId } = this.state;
+    const current = () => this.online && this.vaultKeyB64 && this.state.sessionEpoch === epoch &&
+      this.state.deviceAuthId === deviceAuthId && this.state.generation === generation &&
+      this.state.passwordVersion === passwordVersion && !this.state.syncPausedUpdate;
+    const ready = () => current() && this.state.mode === "Unlocked" && !this.state.pendingOp &&
+      this.state.activeSyncOpId == null && this.backupMeta.loadingRestoreCount == null;
+    if (!ready()) return { outcome: "Rejected", code: "edits_blocked" };
+    const auth = await this.restoreVerifier(opts);
+    if (!ready()) return { outcome: "Rejected", code: "edits_blocked" };
+    if ("outcome" in auth) return auth;
 
     // Build staged records for ALL active + archived banks AND all entries
     const stageItems: RestoreStageInput[] = [];
@@ -1697,72 +1772,83 @@ export class VaultRuntime {
       });
     }
 
-    const ticketResp = await this.apiJson<{ ticket: protocol_OpTicket; signature: string }>(
-      "POST",
-      "/api/ops/ticket",
-      { opKind: "Restore" },
-    );
-    if (!ticketResp.ok) {
-      this.lastErrorCode = `TICKET_${ticketResp.status}`;
-      return { outcome: "Rejected", code: `ticket_failed_${ticketResp.status}` };
-    }
+    const ticketResp = await this.apiJson<SignedPendingOp>(
+      "POST", "/api/ops/ticket", { opKind: "Restore" }, AbortSignal.timeout(30_000),
+    ).catch(() => null);
+    if (!ticketResp?.ok || !ticketResp.data) return { outcome: "Rejected", code: "unavailable" };
     const { ticket, signature } = ticketResp.data;
+    if (!ready() || !signature || ticket?.opKind !== "Restore" || !ticket.opId ||
+        ticket.basePasswordVersion !== passwordVersion || ticket.accountId !== this.state.accountId ||
+        ticket.baseGeneration !== generation) return { outcome: "Rejected", code: "edits_blocked" };
     const targetGen = ticket.baseGeneration + 1;
 
+    const unknown = { outcome: "StillUnknown", ticket, signature } as const;
+    const owns = () => current() && this.submittingRestore === ticket.opId &&
+      this.state.mode === "RestoreReadOnly" && this.state.pendingOp?.opId === ticket.opId;
+    this.submittingRestore = ticket.opId;
     this.pendingSignature = signature;
-    this.dispatch({ kind: "RestoreSubmitted", ticket });
-    await this.whenIdle();
-
-    for (let i = 0; i < stageItems.length; i += 50) {
-      const slice = stageItems.slice(i, i + 50);
-      const stagedBatch = slice.map((e) => {
-        const sealed = this.core.sealVaultEntry(
-          this.vaultKeyB64!,
-          this.state.accountId,
-          targetGen,
-          e.entryId,
-          e.opKind,
-          e.plaintextJson,
-        );
-        if (!sealed.ok) throw new Error(`Seal failed during restore staging: ${sealed.error}`);
-        return {
-          entryId: e.entryId,
-          opKind: e.opKind,
-          isDeleted: false,
-          editedAt: e.editedAt,
-          envelope: sealed.value,
-        };
-      });
-      const stageResp = await this.apiJson("POST", "/api/restore/stage", {
-        ticket,
-        signature,
-        entries: stagedBatch,
-      });
-      if (!stageResp.ok) {
-        this.lastErrorCode = `RESTORE_STAGE_${stageResp.status}`;
-        return { outcome: "StillUnknown", ticket, signature };
+    const submitted: ClientEvent = { kind: "RestoreSubmitted", ticket };
+    this.restoreSnapshots.set(submitted, { expectedCount: stageItems.length, sourceBackupCreatedAt: opts.backup.createdAt });
+    this.dispatch(submitted);
+    try {
+      const persisted = await this.whenIdle().then(() => true, () => false);
+      if (!persisted) {
+        if (this.getState().pendingOp?.opId === ticket.opId) {
+          this.dispatch({ kind: "RestoreActivateReply", epoch, opId: this.state.nextOpSeq,
+            outcome: "DefinitivelyNotCommitted", newGeneration: null });
+          await this.whenIdle().catch(() => undefined);
+        }
+        return { outcome: "Rejected", code: "local_storage_error" };
       }
+      for (let i = 0; i < stageItems.length; i += 50) {
+        if (!owns()) return unknown;
+        const batch = stageItems.slice(i, i + 50);
+        const entries = [];
+        for (const e of batch) {
+          const sealed = this.core.sealVaultEntry(this.vaultKeyB64!, this.state.accountId, targetGen,
+            e.entryId, e.opKind, e.plaintextJson);
+          if (!sealed.ok) return unknown;
+          entries.push({ entryId: e.entryId, opKind: e.opKind, isDeleted: false, editedAt: e.editedAt, envelope: sealed.value });
+        }
+        const staged = await this.apiJson("POST", "/api/restore/stage", { ticket, signature, entries },
+          AbortSignal.timeout(30_000)).catch(() => null);
+        if (!staged?.ok) return unknown;
+      }
+      await opts.pauseBeforeActivateForTest?.();
+      if (!owns()) return unknown;
+      return await this.executeRestoreActivate({
+        ticket, signature, expectedCount: stageItems.length, sourceBackupCreatedAt: opts.backup.createdAt,
+        currentAuthVerifier: auth.verifier, faults: opts.faults,
+      });
+    } finally {
+      if (this.submittingRestore === ticket.opId) this.submittingRestore = null;
     }
+  }
 
-    if (opts.pauseBeforeActivateForTest) {
-      await opts.pauseBeforeActivateForTest();
+  private async restoreVerifier(opts: {
+    readonly currentPassword?: string;
+    readonly kdfWasmSource?: BufferSource | WebAssembly.Module;
+    readonly currentKdfSaltB64?: Base64Bytes;
+    readonly currentKdfParams?: KdfParams;
+  }): Promise<{ verifier?: string } | ValidatedRestoreResult> {
+    // Only the synthetic bootstrap harness has no account KDF profile. The server verifies independently.
+    if (!opts.currentPassword) return !this.localKdfSaltB64 && !this.localWrappedVaultKey && !opts.kdfWasmSource
+      ? {} : { outcome: "AuthFailed" };
+    if (!opts.kdfWasmSource) return { outcome: "Rejected", code: "kdf_wasm_required" };
+    const salt = opts.currentKdfSaltB64 ?? this.localKdfSaltB64;
+    if (!salt) return { outcome: "Rejected", code: "missing_kdf_salt" };
+    const params = opts.currentKdfParams ?? this.localKdfParams ?? { memoryKib: 32768, iterations: 3, parallelism: 1 };
+    const kdf = await deriveArgon2idDisposable(opts.kdfWasmSource, opts.currentPassword, base64ToBytes(salt), params);
+    const key = bytesToBase64(kdf.key);
+    kdf.key.fill(0);
+    if (this.localWrappedVaultKey) {
+      const kek = this.core.deriveAccountKek(key, this.state.accountId);
+      if (!kek.ok) return { outcome: "AuthFailed" };
+      const opened = this.core.unwrapAccountVaultKey(kek.value, this.state.accountId, this.state.passwordVersion, this.localWrappedVaultKey);
+      if (!opened.ok || opened.value !== this.vaultKeyB64) return { outcome: "AuthFailed" };
     }
-
-    this.pendingA18Restore = {
-      ticket,
-      signature,
-      expectedCount: stageItems.length,
-      sourceBackupCreatedAt: opts.backup.createdAt,
-    };
-
-    return this.executeRestoreActivate({
-      ticket,
-      signature,
-      expectedCount: stageItems.length,
-      sourceBackupCreatedAt: opts.backup.createdAt,
-      currentAuthVerifier,
-      faults: opts.faults,
-    });
+    const result = this.core.deriveAccountAuthVerifier(key, this.state.accountId);
+    return result.ok ? { verifier: result.value } : { outcome: "Rejected", code: "kdf_derive_failed" };
   }
 
   /** A18: User clicks "Restore anyway" bound to the newly observed content_revision. */
@@ -1773,40 +1859,31 @@ export class VaultRuntime {
     readonly currentKdfSaltB64?: Base64Bytes;
     readonly currentKdfParams?: KdfParams;
   }): Promise<ValidatedRestoreResult> {
-    if (!this.pendingA18Restore) {
+    const pending = this.pendingA18Restore;
+    if (!pending || this.submittingRestore || pending.currentContentRevision !== opts.currentContentRevision ||
+        !this.vaultKeyB64 || !this.online || this.state.mode !== "RestoreReadOnly" ||
+        this.state.pendingOp?.opId !== pending.ticket.opId) {
       return { outcome: "Rejected", code: "no_pending_restore_to_reconfirm" };
     }
-    let currentAuthVerifier: string | undefined;
-    if (opts.currentPassword !== undefined) {
-      if (!opts.kdfWasmSource) return { outcome: "Rejected", code: "kdf_wasm_required" };
-      const saltB64 = opts.currentKdfSaltB64 ?? this.localKdfSaltB64;
-      if (!saltB64) return { outcome: "Rejected", code: "missing_kdf_salt" };
-      const params: KdfParams = opts.currentKdfParams ?? {
-        memoryKib: 32768,
-        iterations: 3,
-        parallelism: 1,
-      };
-      const kdf = await deriveArgon2idDisposable(
-        opts.kdfWasmSource,
-        opts.currentPassword,
-        base64ToBytes(saltB64),
-        params,
-      );
-      const vRes = this.core.deriveAccountAuthVerifier(bytesToBase64(kdf.key), this.state.accountId);
-      kdf.key.fill(0);
-      if (!vRes.ok) return { outcome: "Rejected", code: "kdf_derive_failed" };
-      currentAuthVerifier = vRes.value;
+    const auth = await this.restoreVerifier(opts);
+    if ("outcome" in auth) return auth;
+    if (this.pendingA18Restore !== pending || !this.online || this.state.pendingOp?.opId !== pending.ticket.opId) {
+      return { outcome: "Rejected", code: "no_pending_restore_to_reconfirm" };
     }
-    return this.executeRestoreActivate({
-      ...this.pendingA18Restore,
-      reconfirmedContentRevision: opts.currentContentRevision,
-      currentAuthVerifier,
-    });
+    this.pendingA18Restore = null;
+    this.submittingRestore = pending.ticket.opId;
+    try {
+      return await this.executeRestoreActivate({ ...pending, reconfirmedContentRevision: pending.currentContentRevision,
+        currentAuthVerifier: auth.verifier });
+    } finally {
+      if (this.submittingRestore === pending.ticket.opId) this.submittingRestore = null;
+    }
   }
 
   /** A18/A22: Cancel a pending or RevisionChanged restore, deleting staged rows and lifting read-only. */
   async cancelPendingRestore(): Promise<void> {
     this.pendingA18Restore = null;
+    this.submittingRestore = null;
     if (!this.state.pendingOp || this.state.pendingOp.opKind !== "Restore") return;
     this.triggerSyncNow();
     await this.whenIdle();
@@ -1849,11 +1926,16 @@ export class VaultRuntime {
       currentAuthVerifier: opts.currentAuthVerifier,
       reconfirmedContentRevision: opts.reconfirmedContentRevision,
       sourceBackupCreatedAt: opts.sourceBackupCreatedAt,
-    });
+    }, AbortSignal.timeout(30_000)).catch(() => null);
 
-    if (actResp.status === 401) {
+    if (!actResp || this.state.sessionEpoch !== epoch || this.submittingRestore !== opts.ticket.opId ||
+        this.state.pendingOp?.opId !== opts.ticket.opId || !this.vaultKeyB64) {
+      return { outcome: "StillUnknown", ticket: opts.ticket, signature: opts.signature };
+    }
+    if (actResp.status === 401 && actResp.data?.code === "INVALID_CREDENTIALS") {
       this.lastErrorCode = "RESTORE_AUTH_FAILED";
       await this.cancelPendingRestore();
+      if (this.state.pendingOp) return { outcome: "StillUnknown", ticket: opts.ticket, signature: opts.signature };
       return { outcome: "AuthFailed" };
     }
 
@@ -1869,8 +1951,14 @@ export class VaultRuntime {
       return { outcome: "StillUnknown", ticket: opts.ticket, signature: opts.signature };
     }
 
-    if (actResp.data?.reason === "revision_changed" && typeof actResp.data.currentContentRevision === "number") {
+    if (actResp.status === 409 && actResp.data?.reason === "revision_changed" &&
+        typeof actResp.data.currentContentRevision === "number" && Number.isSafeInteger(actResp.data.currentContentRevision) &&
+        actResp.data.currentContentRevision > (opts.reconfirmedContentRevision ?? opts.ticket.baseContentRevision)) {
       // A18: Keep live vault untouched & staged rows ready; require explicit Cancel vs Restore anyway!
+      this.pendingA18Restore = {
+        ticket: opts.ticket, signature: opts.signature, expectedCount: opts.expectedCount,
+        sourceBackupCreatedAt: opts.sourceBackupCreatedAt, currentContentRevision: actResp.data.currentContentRevision,
+      };
       return {
         outcome: "RevisionChanged",
         currentContentRevision: actResp.data.currentContentRevision,
@@ -1880,16 +1968,9 @@ export class VaultRuntime {
     }
 
     const outcome: protocol_OpOutcomeKind = actResp.data?.outcome ?? "StillUnknown";
-    if (outcome === "Committed" && typeof actResp.data?.newGeneration === "number") {
+    if (actResp.ok && outcome === "Committed" && actResp.data.newGeneration === opts.ticket.baseGeneration + 1) {
       this.pendingA18Restore = null;
-      const nowStr = this.isoNow();
-      // B5: Treat restored data as covered, reset snooze, start fresh cycle from restore keeping source file date separate!
-      this.backupMeta = await this.store.updateBackupReminderMeta({
-        lastRestoreAt: nowStr,
-        lastRestoreSourceCreatedAt: opts.sourceBackupCreatedAt,
-        snoozedUntil: null,
-        localConfirmedExport: null,
-      });
+      const before = this.completedSyncs;
       this.dispatch({
         kind: "RestoreActivateReply",
         opId,
@@ -1897,18 +1978,16 @@ export class VaultRuntime {
         outcome: "Committed",
         newGeneration: actResp.data.newGeneration,
       });
-      await this.whenIdle();
-      // Align restoreBaselineSeq & serverCoveredSeq with the restored generation's initial item count
-      this.state = {
-        ...this.state,
-        restoreBaselineSeq: opts.expectedCount,
-        serverCoveredSeq: Math.max(this.state.serverCoveredSeq, opts.expectedCount),
-      };
-      await this.hydrateUnlockedCache();
+      await this.whenIdle().catch(() => undefined);
+      if (this.state.generation !== actResp.data.newGeneration || this.state.sessionEpoch !== epoch ||
+          this.completedSyncs === before || this.backupMeta.loadingRestoreCount != null) {
+        return { outcome: "Committed", newGeneration: actResp.data.newGeneration, localLoadPending: true };
+      }
       return { outcome: "Committed", newGeneration: actResp.data.newGeneration };
     }
 
-    if (outcome === "Superseded") {
+    if (outcome === "Superseded" && typeof actResp.data.newGeneration === "number" &&
+        Number.isSafeInteger(actResp.data.newGeneration) && actResp.data.newGeneration > opts.ticket.baseGeneration) {
       this.pendingA18Restore = null;
       this.dispatch({
         kind: "RestoreActivateReply",
@@ -1963,40 +2042,93 @@ export class VaultRuntime {
 
   /** B5 / R8: Postpone backup reminder for exactly one week (7 days). */
   async snoozeBackupReminder(nowUtc?: string): Promise<string> {
+    const { sessionEpoch, generation } = this.state;
     const until = this.core.computeBackupReminderSnoozeUntil(nowUtc ?? this.isoNow());
-    this.backupMeta = await this.store.updateBackupReminderMeta({ snoozedUntil: until });
+    await this.enqueueStorage(async () => {
+      this.checkWritable(sessionEpoch, generation);
+      const saved = await this.store.updateBackupReminderMeta({ snoozedUntil: until }, meta => {
+        this.checkWritable(sessionEpoch, meta.generation);
+        if (generation !== meta.generation) throw new MutationRefused("edits_blocked");
+      });
+      if (this.state.generation === generation) this.backupMeta = saved;
+    });
     return until;
   }
 
+  // Keep the exact outgoing snapshot separate from the dates received from another device.
+  private async flushBackupCoverage(): Promise<void> {
+    if (this.coverageTask) return this.coverageTask;
+    const body = this.backupMeta.pendingCoverage;
+    const { sessionEpoch, generation } = this.state;
+    const current = () => this.online && this.vaultKeyB64 && this.state.mode === "Unlocked" &&
+      !this.state.pendingOp && !this.state.syncPausedUpdate && this.state.generation === generation &&
+      this.state.sessionEpoch === sessionEpoch;
+    if (!current() || body?.generation !== generation) return;
+    this.coverageTask = (async () => {
+      const reply = await this.apiJson<{ ok: boolean }>("POST", "/api/backup/coverage", body, AbortSignal.timeout(20_000));
+      if (!current() || !reply.ok || !reply.data?.ok) return;
+      await this.enqueueStorage(async () => {
+        if (!current()) return;
+        try {
+          const saved = await this.store.updateBackupReminderMeta({ pendingCoverage: null }, meta => {
+            const queued = meta.backupMeta?.pendingCoverage;
+            if (!current() || meta.generation !== generation || queued?.confirmedAt !== body.confirmedAt ||
+                queued.backupCreatedAt !== body.backupCreatedAt || queued.coveredServerSeq !== body.coveredServerSeq) {
+              throw new MutationRefused("stale_coverage");
+            }
+          });
+          if (current()) this.backupMeta = saved;
+        } catch { /* Retry a failed acknowledgement on sync; never erase a newer confirmation. */ }
+      });
+    })().catch(() => undefined).finally(() => { this.coverageTask = null; });
+    return this.coverageTask;
+  }
+
   /** Sync account-level backup & restore metadata (last backup date, restore date) from Worker. */
-  async syncBackupMetaFromServer(): Promise<void> {
-    if (!this.online) return;
+  async syncBackupMetaFromServer(status?: BackupStatus): Promise<void> {
+    const { sessionEpoch, generation } = this.state;
+    const current = () => this.online && this.vaultKeyB64 && this.state.mode === "Unlocked" &&
+      this.state.sessionEpoch === sessionEpoch && this.state.generation === generation && !this.state.pendingOp;
+    if (!current()) return;
     try {
-      const res = await this.apiJson<{
-        activeGeneration: number;
-        lastBackupGen: number;
-        lastBackupCoveredSeq: number;
-        lastBackupAt: string | null;
-        lastBackupCreatedAt: string | null;
-        lastRestoreAt: string | null;
-        lastRestoreSourceCreatedAt: string | null;
-      }>("GET", "/api/backup/meta");
-      if (!res.ok || !res.data) return;
-      const d = res.data;
-      const patch: Partial<BackupReminderMeta> = {
-        ...(d.lastBackupAt ? { lastConfirmedBackupAt: d.lastBackupAt } : {}),
-        ...(d.lastBackupCreatedAt ? { lastConfirmedBackupCreatedAt: d.lastBackupCreatedAt } : {}),
-        ...(d.lastRestoreAt ? { lastRestoreAt: d.lastRestoreAt } : {}),
-        ...(d.lastRestoreSourceCreatedAt
-          ? { lastRestoreSourceCreatedAt: d.lastRestoreSourceCreatedAt }
-          : {}),
-      };
-      if (Object.keys(patch).length > 0) {
-        this.backupMeta = await this.store.updateBackupReminderMeta(patch);
+      await this.flushBackupCoverage();
+      if (!current()) return;
+      let data = status;
+      if (!data) {
+        const res = await this.apiJson<BackupStatus>("GET", "/api/backup/meta", undefined, AbortSignal.timeout(20_000));
+        if (!res.ok || !res.data) return;
+        data = res.data;
       }
-      if (d.lastBackupGen === this.state.generation && d.lastBackupCoveredSeq > this.state.serverCoveredSeq) {
-        this.state = { ...this.state, serverCoveredSeq: d.lastBackupCoveredSeq };
-      }
+      if (!current() || data.activeGeneration !== generation) return;
+      const d = data;
+      await this.enqueueStorage(async () => {
+        if (!current()) return;
+        const prev = this.backupMeta;
+        const newer = (date: string | null, old: string | null) => date && Date.parse(date) > (old ? Date.parse(old) : -Infinity);
+        const patch: Partial<BackupReminderMeta> = {
+          ...(d.lastBackupGen === generation && Number.isSafeInteger(d.lastBackupCoveredSeq) &&
+            d.lastBackupCoveredSeq > (prev.serverCoveredSeq ?? 0) ? { serverCoveredSeq: d.lastBackupCoveredSeq } : {}),
+          ...(newer(d.lastBackupAt, prev.lastConfirmedBackupAt) ? {
+            lastConfirmedBackupAt: d.lastBackupAt, lastConfirmedBackupCreatedAt: d.lastBackupCreatedAt ?? null,
+          } : {}),
+          // There is only one restore per generation. Its server time, not the later
+          // local resolution time, is authoritative even when it is earlier.
+          ...(d.lastRestoreAt && Number.isFinite(Date.parse(d.lastRestoreAt)) &&
+              (d.lastRestoreAt !== prev.lastRestoreAt || (d.lastRestoreSourceCreatedAt ?? null) !== prev.lastRestoreSourceCreatedAt) ? {
+            lastRestoreAt: d.lastRestoreAt, lastRestoreSourceCreatedAt: d.lastRestoreSourceCreatedAt ?? null,
+          } : {}),
+        };
+        if (!Object.keys(patch).length) return;
+        try {
+          const saved = await this.store.updateBackupReminderMeta(patch, meta => {
+            if (!current() || meta.generation !== generation) throw new MutationRefused("stale_coverage");
+          });
+          if (!current()) return;
+          this.backupMeta = saved;
+          this.state = { ...this.state, serverCoveredSeq: Math.max(this.state.serverCoveredSeq, saved.serverCoveredSeq ?? 0) };
+          this.onStateChange?.(this.state);
+        } catch { /* Best effort; local confirmation remains authoritative for this device. */ }
+      });
     } catch {
       // non-fatal best-effort metadata refresh
     }
@@ -2297,7 +2429,10 @@ export class VaultRuntime {
     readonly environmentVerified: boolean;
   }): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string }> {
     if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
+    const { sessionEpoch, generation, passwordVersion } = this.state;
     const rec = await this.hydrateDeviceAuthState();
+    if (!this.vaultKeyB64 || this.state.sessionEpoch !== sessionEpoch || this.state.generation !== generation ||
+        this.state.passwordVersion !== passwordVersion) return { ok: false, code: "vault_locked" };
     const gate = this.canUseDeviceAuthForAction("ExportBackup", opts.environmentVerified);
     if (!gate.ok) return gate;
     if (!rec) return { ok: false, code: "device_auth_not_enrolled" };
@@ -2341,10 +2476,19 @@ export class VaultRuntime {
       while (this.eventQueue.length > 0) {
         const ev = this.eventQueue.shift()!;
         const currentStatus = ev.kind === "StatusCheckResult" && ev.opId === this.state.activeSyncOpId;
-        const out = this.core.clientStep(this.state, ev);
+        const previous = this.state;
+        const out = this.core.clientStep(previous, ev);
         this.state = out.nextState;
+        // A failed resolution while locked cannot act as an unlock.
+        if (ev.kind === "ResolvePendingOpReply" && previous.mode === "Locked" && this.state.mode === "RestoreReadOnly") {
+          this.state = { ...this.state, mode: "Locked" };
+        }
         for (const eff of out.effects) {
-          this.handleEffect(eff, ev);
+          // The generation transaction itself clears the signed restore ticket. An independent
+          // write would erase the only recovery path if that transaction aborts.
+          if (eff.kind === "PersistPendingOp" && !eff.ticket && previous.pendingOp?.opKind === "Restore" &&
+              previous.generation !== out.nextState.generation) continue;
+          this.handleEffect(eff, ev, previous);
         }
         // Never publish the next locked mode with the previous in-memory key still installed.
         this.onStateChange?.(this.state);
@@ -2374,7 +2518,7 @@ export class VaultRuntime {
     return next;
   }
 
-  private handleEffect(eff: HostEffect, event: ClientEvent): void {
+  private handleEffect(eff: HostEffect, event: ClientEvent, previous: ClientState): void {
     const mutation = this.localMutations.get(event);
     const finalPull = event.kind === "PullPageResult" && !event.hasMore;
     const requiredBankId = event.kind === "SaveDraftRequested" && event.draft.entry.entryType === "PaymentCard"
@@ -2588,8 +2732,7 @@ export class VaultRuntime {
             if (finalPull) this.completeSync(eff.epoch);
           } catch {
             // A7: Atomic pull page failed (e.g., storage full / crash) — cancel chained pull and roll back cursor
-            this.consecutiveSyncErrors += 1;
-            this.lastErrorCode = "PULL_COMMIT_FAILED";
+            this.recordSyncFailure(eff.epoch, "PULL_COMMIT_FAILED");
             if (this.state.activeSyncOpId !== null && this.state.activeSyncOpId !== undefined) {
               const cancel = this.activeOps.get(this.state.activeSyncOpId);
               if (cancel) {
@@ -2611,9 +2754,34 @@ export class VaultRuntime {
         return;
 
       case "WipePriorGeneration":
+        this.pendingExportConfirmation = null;
+        this.pendingA18Restore = null;
+        this.decryptedEntries.clear();
+        this.decryptedBanks.clear();
+        this.decryptedDrafts.clear();
+        this.recentEntryIds.length = 0;
+        this.backupMeta = { ...DEFAULT_BACKUP_META, loadingRestoreCount: 0 };
         this.enqueueStorage(async () => {
-          await this.store.wipePriorGeneration(eff.newGeneration);
+          const committed = (event.kind === "RestoreActivateReply" || event.kind === "ResolvePendingOpReply") &&
+            event.outcome === "Committed";
+          try {
+            await this.store.wipePriorGeneration(eff.newGeneration, committed ? this.isoNow() : undefined);
+          } catch {
+            // Pull waits for storageChain. Cancel it before it can mix new rows into the old store.
+            if (this.state.generation === eff.newGeneration &&
+                (this.state.mode === "Unlocked" || this.state.mode === "Locked")) {
+              this.lock();
+              this.state = { ...previous, sessionEpoch: this.state.sessionEpoch, nextOpSeq: this.state.nextOpSeq,
+                activeSyncOpId: null, mode: "Locked" };
+              this.lastErrorCode = "RESTORE_LOAD_FAILED";
+              this.onNotify?.("local_storage_error");
+              this.onStateChange?.(this.state);
+            }
+            return;
+          }
+          this.pendingSignature = null;
           if (this.vaultKeyB64) await this.hydrateUnlockedCache();
+          if (event.kind === "ResolvePendingOpReply" && this.vaultKeyB64) this.track(this.syncBackupMetaFromServer());
         });
         return;
 
@@ -2641,7 +2809,7 @@ export class VaultRuntime {
         this.enqueueStorage(async () => {
           const signed: SignedPendingOp | null =
             eff.ticket && this.pendingSignature
-              ? { ticket: eff.ticket, signature: this.pendingSignature }
+              ? { ticket: eff.ticket, signature: this.pendingSignature, restore: this.restoreSnapshots.get(event) }
               : null;
           if (!eff.ticket) this.pendingSignature = null;
           const mode = eff.ticket?.opKind === "PasswordChange" && eff.mode === "Unlocked"
@@ -2659,7 +2827,7 @@ export class VaultRuntime {
           (async () => {
             try {
               if (!this.online) throw new Error("offline");
-              const res = await this.apiJson<protocol_StatusSnapshot & { isAdmin?: boolean }>(
+              const res = await this.apiJson<protocol_StatusSnapshot & { isAdmin?: boolean; backupMeta?: BackupStatus }>(
                 "GET",
                 "/api/status",
                 undefined,
@@ -2667,8 +2835,7 @@ export class VaultRuntime {
               );
               this.activeOps.delete(eff.opId);
               if (!res.ok || !res.data) {
-                this.consecutiveSyncErrors += 1;
-                this.lastErrorCode = `STATUS_${res.status}`;
+                this.recordSyncFailure(eff.epoch, `STATUS_${res.status}`);
                 this.dispatch({
                   kind: "StatusCheckResult",
                   opId: eff.opId,
@@ -2679,10 +2846,13 @@ export class VaultRuntime {
                 });
                 return;
               }
-              const { isAdmin, ...snapshot } = res.data;
+              const { isAdmin, backupMeta, ...snapshot } = res.data;
               if (this.state.sessionEpoch === eff.epoch && this.state.activeSyncOpId === eff.opId &&
-                  this.state.deviceAuthId === reqDeviceAuthId && snapshot.status === "Active" && typeof isAdmin === "boolean") {
-                this.adminRole = isAdmin;
+                  this.state.deviceAuthId === reqDeviceAuthId && snapshot.status === "Active") {
+                if (typeof isAdmin === "boolean") this.adminRole = isAdmin;
+                if (backupMeta && backupMeta.activeGeneration === this.state.generation) {
+                  this.track(this.syncBackupMetaFromServer(backupMeta));
+                }
               }
               this.dispatch({
                 kind: "StatusCheckResult",
@@ -2694,8 +2864,7 @@ export class VaultRuntime {
               });
             } catch {
               this.activeOps.delete(eff.opId);
-              this.consecutiveSyncErrors += 1;
-              this.lastErrorCode = "STATUS_NETWORK_ERROR";
+              this.recordSyncFailure(eff.epoch, "STATUS_NETWORK_ERROR");
               this.dispatch({
                 kind: "StatusCheckResult",
                 opId: eff.opId,
@@ -2742,8 +2911,7 @@ export class VaultRuntime {
               );
               this.activeOps.delete(eff.opId);
               if (!res.ok || !res.data) {
-                this.consecutiveSyncErrors += 1;
-                this.lastErrorCode = `PUSH_${res.status}`;
+                this.recordSyncFailure(eff.epoch, `PUSH_${res.status}`);
                 this.dispatch({
                   kind: "PushBatchResult",
                   opId: eff.opId,
@@ -2765,8 +2933,7 @@ export class VaultRuntime {
             } catch {
               this.activeOps.delete(eff.opId);
               if (!ac.signal.aborted && this.state.sessionEpoch === eff.epoch) {
-                this.consecutiveSyncErrors += 1;
-                this.lastErrorCode = "PUSH_NETWORK_ERROR";
+                this.recordSyncFailure(eff.epoch, "PUSH_NETWORK_ERROR");
               }
               this.dispatch({
                 kind: "PushBatchResult",
@@ -2789,7 +2956,9 @@ export class VaultRuntime {
           (async () => {
             try {
               await this.storageChain;
-              if (!this.online || ac.signal.aborted) throw new Error("offline_or_aborted");
+              if (!this.online || ac.signal.aborted || this.state.generation !== eff.generation || !this.vaultKeyB64) {
+                throw new Error("offline_or_aborted");
+              }
               const res = await this.apiJson<{
                 generationMismatch: number | null;
                 rows: protocol_PullEntryRow[];
@@ -2803,8 +2972,7 @@ export class VaultRuntime {
               );
               this.activeOps.delete(eff.opId);
               if (!res.ok || !res.data) {
-                this.consecutiveSyncErrors += 1;
-                this.lastErrorCode = `PULL_${res.status}`;
+                this.recordSyncFailure(eff.epoch, `PULL_${res.status}`);
                 this.dispatch({
                   kind: "PullPageResult",
                   opId: eff.opId,
@@ -2830,8 +2998,7 @@ export class VaultRuntime {
             } catch {
               this.activeOps.delete(eff.opId);
               if (!ac.signal.aborted && this.state.sessionEpoch === eff.epoch) {
-                this.consecutiveSyncErrors += 1;
-                this.lastErrorCode = "PULL_NETWORK_ERROR";
+                this.recordSyncFailure(eff.epoch, "PULL_NETWORK_ERROR");
               }
               this.dispatch({
                 kind: "PullPageResult",
@@ -2851,9 +3018,8 @@ export class VaultRuntime {
 
       case "ResolvePendingOp": {
         const ac = new AbortController();
-        const ownsResolution = () => eff.ticket.opKind !== "PasswordChange" ||
-          (!ac.signal.aborted && this.state.pendingOp?.opId === eff.ticket.opId &&
-            this.state.activeSyncOpId === eff.opId && this.state.sessionEpoch === eff.epoch);
+        const ownsResolution = () => !ac.signal.aborted && this.state.pendingOp?.opId === eff.ticket.opId &&
+          this.state.activeSyncOpId === eff.opId && this.state.sessionEpoch === eff.epoch;
         this.activeOps.set(eff.opId, () => ac.abort());
         this.track(
           (async () => {
@@ -2876,11 +3042,15 @@ export class VaultRuntime {
                 "POST",
                 "/api/ops/resolve",
                 { ticket: eff.ticket, signature: sig },
-                ac.signal,
+                AbortSignal.any([ac.signal, AbortSignal.timeout(30_000)]),
               );
               if (!ownsResolution()) return;
               if (!res.ok || !res.data || !["Committed", "DefinitivelyNotCommitted", "Superseded", "StillUnknown"].includes(res.data.outcome)) {
                 throw new Error("unresolved_operation");
+              }
+              if (eff.ticket.opKind === "Restore" && (res.data.outcome === "Committed" || res.data.outcome === "Superseded") &&
+                  (!Number.isSafeInteger(res.data.newGeneration) || (res.data.newGeneration ?? 0) <= eff.ticket.baseGeneration)) {
+                throw new Error("incomplete_restore_resolution");
               }
               if (eff.ticket.opKind === "PasswordChange" && res.data.outcome === "Committed") {
                 const { kdfSalt, kdfMemoryKib, kdfIterations, kdfParallelism, wrappedVaultKey, newPasswordVersion } = res.data;
@@ -2919,30 +3089,7 @@ export class VaultRuntime {
       }
 
       case "SyncBackupCoverage": {
-        const ac = new AbortController();
-        this.activeOps.set(eff.opId, () => ac.abort());
-        this.track(
-          (async () => {
-            try {
-              if (!this.online) return;
-              await this.apiJson(
-                "POST",
-                "/api/backup/coverage",
-                {
-                  generation: eff.generation,
-                  coveredServerSeq: eff.coveredServerSeq,
-                  confirmedAt: eff.confirmedAt,
-                  backupCreatedAt: this.backupMeta.lastConfirmedBackupCreatedAt ?? eff.confirmedAt,
-                },
-                ac.signal,
-              );
-            } catch {
-              // best-effort; retried on next confirmation or sync
-            } finally {
-              this.activeOps.delete(eff.opId);
-            }
-          })(),
-        );
+        this.track(this.flushBackupCoverage());
         return;
       }
     }

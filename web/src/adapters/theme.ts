@@ -16,7 +16,8 @@ export function resolveTheme(pref: ThemePreference, systemPrefersDark: boolean):
 }
 
 export class ThemeController {
-  private readonly storage: KeyValueStorageLike;
+  private readonly storage: KeyValueStorageLike | undefined;
+  private persisted = false;
   private readonly getSystemDark: () => boolean;
   private readonly applyDom?: (resolved: ResolvedTheme) => void;
   private preference: ThemePreference;
@@ -26,22 +27,7 @@ export class ThemeController {
     readonly getSystemDark?: () => boolean;
     readonly applyDom?: (resolved: ResolvedTheme) => void;
   }) {
-    if (opts?.storage) {
-      this.storage = opts.storage;
-    } else if (typeof globalThis.localStorage !== "undefined") {
-      this.storage = globalThis.localStorage;
-    } else {
-      const mem = new Map<string, string>();
-      this.storage = {
-        getItem: (k) => mem.get(k) ?? null,
-        setItem: (k, v) => {
-          mem.set(k, v);
-        },
-        removeItem: (k) => {
-          mem.delete(k);
-        },
-      };
-    }
+    try { this.storage = opts?.storage ?? globalThis.localStorage; } catch { this.storage = undefined; }
     this.getSystemDark =
       opts?.getSystemDark ??
       (() =>
@@ -62,7 +48,10 @@ export class ThemeController {
         }
       });
 
-    const saved = this.storage.getItem(THEME_KEY);
+    let saved: string | null = null;
+    try {
+      if (this.storage) { saved = this.storage.getItem(THEME_KEY); this.persisted = true; }
+    } catch { this.persisted = false; }
     this.preference = saved === "light" || saved === "dark" || saved === "system" ? saved : "system";
     this.apply();
   }
@@ -71,13 +60,16 @@ export class ThemeController {
     return this.preference;
   }
 
+  isPersisted(): boolean { return this.persisted; }
+
   getResolvedTheme(): ResolvedTheme {
     return resolveTheme(this.preference, this.getSystemDark());
   }
 
   setPreference(pref: ThemePreference): ResolvedTheme {
     this.preference = pref;
-    this.storage.setItem(THEME_KEY, pref);
+    try { this.storage?.setItem(THEME_KEY, pref); this.persisted = !!this.storage; }
+    catch { this.persisted = false; }
     return this.apply();
   }
 

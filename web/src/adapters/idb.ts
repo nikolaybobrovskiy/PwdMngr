@@ -35,6 +35,7 @@ export interface OutboxRecord {
 export interface SignedPendingOp {
   readonly ticket: protocol_OpTicket;
   readonly signature: string;
+  readonly restore?: { readonly sourceBackupCreatedAt: string; readonly expectedCount: number };
 }
 
 /** Local unlock metadata only. Never include a verifier, password, token or plaintext key. */
@@ -50,6 +51,15 @@ export interface UnlockProfile {
 }
 
 export interface BackupReminderMeta {
+  /** Present until the confirmed replacement was fully pulled and decoded, including an empty file. */
+  readonly loadingRestoreCount?: number | null;
+  readonly pendingCoverage?: {
+    readonly generation: number;
+    readonly coveredServerSeq: number;
+    readonly confirmedAt: string;
+    readonly backupCreatedAt: string;
+  } | null;
+  readonly serverCoveredSeq?: number;
   readonly firstSavedAt: string | null;
   readonly lastConfirmedBackupAt: string | null;
   readonly lastConfirmedBackupCreatedAt: string | null;
@@ -80,6 +90,23 @@ export interface PersistedMeta {
   readonly lockPolicy?: vault_domain_LockTimerPolicy;
   readonly backupMeta?: BackupReminderMeta;
   readonly deviceAuthEnrollment?: StoredDeviceAuthEnrollment | null;
+}
+
+function pulledReminder(meta: PersistedMeta, rows: readonly protocol_PullEntryRow[]): BackupReminderMeta {
+  const previous = meta.backupMeta ?? DEFAULT_BACKUP_META;
+  if (previous.firstSavedAt) return previous;
+  const first = rows.find(row => !row.isDeleted);
+  return first ? { ...previous, firstSavedAt: first.editedAt } : previous;
+}
+
+function replacementReminder(meta: PersistedMeta, restoredAt?: string): BackupReminderMeta {
+  const previous = meta.backupMeta ?? DEFAULT_BACKUP_META;
+  const snapshot = restoredAt ? meta.pendingOp?.restore : undefined;
+  return {
+    ...previous, snoozedUntil: null, localConfirmedExport: null, pendingCoverage: null,
+    loadingRestoreCount: snapshot?.expectedCount ?? null, serverCoveredSeq: snapshot?.expectedCount ?? 0,
+    ...(snapshot && restoredAt ? { lastRestoreAt: restoredAt, lastRestoreSourceCreatedAt: snapshot.sourceBackupCreatedAt } : {}),
+  };
 }
 
 export class MutationRefused extends Error {}
@@ -119,7 +146,7 @@ function checkLocalTarget(
   drafts: readonly StoredDraftRecord[],
   bankSnapshot?: { entries: readonly StoredEntryRecord[]; outboxCount: number },
 ): void {
-  if (meta.generation !== op.generation || meta.pendingOp || meta.mode === "Wiping") {
+  if (meta.generation !== op.generation || meta.pendingOp || meta.backupMeta?.loadingRestoreCount != null || meta.mode === "Wiping") {
     throw new MutationRefused("edits_blocked");
   }
   if (op.opKind === "DeleteEntry" && guard.bankDeleteProof) {
@@ -168,7 +195,7 @@ export interface AccountStore {
     maxAppliedSeq: number,
   ): Promise<{ readonly outboxCount: number; readonly outboxMaxSeq: number }>;
   commitPullPage(rows: readonly protocol_PullEntryRow[], nextSeq: number): Promise<void>;
-  wipePriorGeneration(newGeneration: number): Promise<void>;
+  wipePriorGeneration(newGeneration: number, restoredAt?: string): Promise<void>;
   persistPendingOp(pending: SignedPendingOp | null, mode: ClientMode, profile?: UnlockProfile): Promise<void>;
   listEntries(): Promise<StoredEntryRecord[]>;
   getEntry(entryId: string): Promise<StoredEntryRecord | null>;
@@ -179,7 +206,7 @@ export interface AccountStore {
   getLockPolicy(): Promise<vault_domain_LockTimerPolicy>;
   setLockPolicy(policy: vault_domain_LockTimerPolicy): Promise<void>;
   getBackupReminderMeta(): Promise<BackupReminderMeta>;
-  updateBackupReminderMeta(patch: Partial<BackupReminderMeta>): Promise<BackupReminderMeta>;
+  updateBackupReminderMeta(patch: Partial<BackupReminderMeta>, check?: (meta: PersistedMeta) => void): Promise<BackupReminderMeta>;
   getDeviceAuthEnrollment(): Promise<StoredDeviceAuthEnrollment | null>;
   setDeviceAuthEnrollment(enrollment: StoredDeviceAuthEnrollment | null): Promise<void>;
   getMeta(): Promise<PersistedMeta>;
@@ -435,18 +462,18 @@ export class IdbAccountStore implements AccountStore {
         ...meta,
         lastSeq: nextSeq,
         latestSavedServerSeq: Math.max(meta.latestSavedServerSeq, nextSeq),
+        backupMeta: pulledReminder(meta, rows),
       });
     });
   }
 
-  async wipePriorGeneration(newGeneration: number): Promise<void> {
+  async wipePriorGeneration(newGeneration: number, restoredAt?: string): Promise<void> {
     const db = await this.getDb();
     await transact(db, ["entries", "outbox", "drafts", "meta"], "readwrite", async (tx) => {
       await reqPromise(tx.objectStore("entries").clear());
       await reqPromise(tx.objectStore("outbox").clear());
       await reqPromise(tx.objectStore("drafts").clear());
       const meta = await this.readMetaInTx(tx);
-      const prevBm = meta.backupMeta ?? DEFAULT_BACKUP_META;
       await this.writeMetaInTx(tx, {
         ...meta,
         generation: newGeneration,
@@ -454,7 +481,8 @@ export class IdbAccountStore implements AccountStore {
         latestSavedServerSeq: 0,
         outboxSeqCounter: 0,
         pendingOp: null,
-        backupMeta: { ...prevBm, snoozedUntil: null, localConfirmedExport: null },
+        mode: meta.mode === "RestoreReadOnly" ? "Locked" : meta.mode,
+        backupMeta: replacementReminder(meta, restoredAt),
       });
     });
   }
@@ -532,12 +560,14 @@ export class IdbAccountStore implements AccountStore {
     return meta.backupMeta ?? DEFAULT_BACKUP_META;
   }
 
-  async updateBackupReminderMeta(patch: Partial<BackupReminderMeta>): Promise<BackupReminderMeta> {
+  async updateBackupReminderMeta(patch: Partial<BackupReminderMeta>, check?: (meta: PersistedMeta) => void): Promise<BackupReminderMeta> {
     const db = await this.getDb();
     return transact(db, ["meta"], "readwrite", async (tx) => {
       const meta = await this.readMetaInTx(tx);
+      check?.(meta);
       const next: BackupReminderMeta = { ...(meta.backupMeta ?? DEFAULT_BACKUP_META), ...patch };
       await this.writeMetaInTx(tx, { ...meta, backupMeta: next });
+      check?.(meta);
       return next;
     });
   }
@@ -680,14 +710,14 @@ export class InMemoryAccountStore implements AccountStore {
       ...this.meta,
       lastSeq: nextSeq,
       latestSavedServerSeq: Math.max(this.meta.latestSavedServerSeq, nextSeq),
+      backupMeta: pulledReminder(this.meta, rows),
     };
   }
 
-  async wipePriorGeneration(newGeneration: number): Promise<void> {
+  async wipePriorGeneration(newGeneration: number, restoredAt?: string): Promise<void> {
     this.entries.clear();
     this.outbox.clear();
     this.drafts.clear();
-    const prevBm = this.meta.backupMeta ?? DEFAULT_BACKUP_META;
     this.meta = {
       ...this.meta,
       generation: newGeneration,
@@ -695,7 +725,8 @@ export class InMemoryAccountStore implements AccountStore {
       latestSavedServerSeq: 0,
       outboxSeqCounter: 0,
       pendingOp: null,
-      backupMeta: { ...prevBm, snoozedUntil: null, localConfirmedExport: null },
+      mode: this.meta.mode === "RestoreReadOnly" ? "Locked" : this.meta.mode,
+      backupMeta: replacementReminder(this.meta, restoredAt),
     };
   }
 
@@ -739,7 +770,8 @@ export class InMemoryAccountStore implements AccountStore {
     return { ...(this.meta.backupMeta ?? DEFAULT_BACKUP_META) };
   }
 
-  async updateBackupReminderMeta(patch: Partial<BackupReminderMeta>): Promise<BackupReminderMeta> {
+  async updateBackupReminderMeta(patch: Partial<BackupReminderMeta>, check?: (meta: PersistedMeta) => void): Promise<BackupReminderMeta> {
+    check?.(this.meta);
     const next: BackupReminderMeta = { ...(this.meta.backupMeta ?? DEFAULT_BACKUP_META), ...patch };
     this.meta = { ...this.meta, backupMeta: next };
     return { ...next };
