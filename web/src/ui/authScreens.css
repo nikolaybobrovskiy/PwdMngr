@@ -1,0 +1,21 @@
+.auth-screens { box-sizing: border-box; max-width: 38rem; margin: 1.5rem auto; padding: clamp(1.25rem, 4vw, 2.5rem); border: 1px solid var(--border); border-radius: 1.25rem; background: var(--surface); color: var(--text); box-shadow: 0 12px 36px color-mix(in srgb, var(--text) 8%, transparent); }
+.auth-screens[hidden], .auth-screens [hidden] { display: none !important; }
+.auth-screens h2 { margin: 0 0 .45rem; line-height: 1.2; }
+.auth-screens p { line-height: 1.5; }
+.auth-screens .auth-intro, .auth-screens .auth-hint { color: var(--muted); }
+.auth-screens .auth-choices, .auth-screens .auth-fields, .auth-screens .auth-actions { display: grid; gap: .8rem; margin-top: 1.1rem; }
+.auth-screens label { display: grid; gap: .35rem; font-weight: 600; }
+.auth-screens input, .auth-screens button, .auth-screens summary { box-sizing: border-box; min-height: 44px; font: inherit; }
+.auth-screens input { width: 100%; padding: .65rem .8rem; border: 1px solid var(--border); border-radius: .65rem; background: var(--bg); color: var(--text); }
+.auth-screens button { width: 100%; padding: .65rem 1rem; border: 1px solid var(--border); border-radius: .65rem; background: var(--surface); color: var(--text); cursor: pointer; }
+.auth-screens .auth-primary, .auth-screens .auth-actions button:not([hidden]):first-child { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.auth-screens button:disabled { opacity: .55; cursor: not-allowed; }
+.auth-screens :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.auth-screens .auth-back { width: auto; margin: 0 0 1rem; padding-inline: .75rem; }
+.auth-screens .auth-hint, .auth-screens .auth-error { margin: 0; font-size: .9rem; }
+.auth-screens .auth-error { color: var(--danger); }
+.auth-screens .auth-shared { margin-top: 1.25rem; padding: 1rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--bg); }
+.auth-screens .auth-shared p { margin: .4rem 0 0; }
+.auth-screens .auth-recovery { margin-top: 1rem; color: var(--muted); }
+.auth-screens summary { display: flex; align-items: center; cursor: pointer; text-decoration: underline; }
+@media (max-width: 480px) { .auth-screens { margin: .75rem 0; border-radius: .85rem; } }

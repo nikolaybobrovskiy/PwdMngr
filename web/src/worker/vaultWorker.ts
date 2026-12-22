@@ -1,4 +1,5 @@
 /// <reference lib="webworker" />
+import { InitialLoadGate, isInitialLoad, runInitialLoad } from "./initialLoad.ts";
 import {
   base64ToBytes,
   bytesToBase64,
@@ -76,6 +77,8 @@ export type WorkerCommand =
       readonly deviceLabel: string;
       readonly clientWasmUrl: string;
       readonly kdfWasmUrl: string;
+      /** B1: accountId of an already admitted (fully loaded) local profile, if any. */
+      readonly existingAccountId?: string;
     }
   | { readonly type: "unlock"; readonly password: string; readonly memoryKib?: number }
   | { readonly type: "lock" }
@@ -89,17 +92,20 @@ export type WorkerCommand =
     }
   | { readonly type: "open_entry"; readonly entryId: string }
   | { readonly type: "open_draft"; readonly draftId: string }
-  | { readonly type: "save_draft"; readonly draft: vault_domain_DraftPayload }
+  | { readonly type: "save_draft"; readonly draft: vault_domain_DraftPayload; readonly requestId: number }
   | { readonly type: "discard_draft"; readonly draftId: string }
   | {
       readonly type: "save_draft_entry";
+      readonly requestId: number;
       readonly draft: vault_domain_DraftPayload;
       readonly intent: vault_domain_DraftSaveIntent;
       readonly acknowledgedServerVersion: number | null;
     }
-  | { readonly type: "delete_entry"; readonly entryId: string }
+  | { readonly type: "delete_entry"; readonly requestId: number; readonly entryId: string; readonly expectedChangeSeq: number; readonly hasDraft: boolean }
+  | { readonly type: "delete_bank"; readonly requestId: number; readonly bankId: string; readonly expectedChangeSeq: number }
   | {
       readonly type: "save_bank";
+      readonly requestId: number;
       readonly bankId: string | null;
       readonly name: string;
       readonly archived: boolean;
@@ -113,9 +119,10 @@ export type WorkerCommand =
   | { readonly type: "visibility_visible" }
   | { readonly type: "check_sign_out" }
   | { readonly type: "sign_out"; readonly confirmDiscard: boolean }
-  | { readonly type: "check_backup_password"; readonly password: string; readonly confirmPassword: string }
+  | { readonly type: "check_backup_password"; readonly panelId: number; readonly password: string; readonly confirmPassword: string }
   | {
       readonly type: "export_backup_encrypted";
+      readonly panelId: number;
       readonly masterPassword?: string;
       readonly deviceAuthPrfOutputB64?: Base64Bytes;
       readonly environmentVerified?: boolean;
@@ -124,22 +131,25 @@ export type WorkerCommand =
     }
   | {
       readonly type: "export_backup_plaintext";
+      readonly panelId: number;
       readonly masterPassword?: string;
       readonly deviceAuthPrfOutputB64?: Base64Bytes;
       readonly environmentVerified?: boolean;
       readonly plaintextWarningAccepted: boolean;
     }
   | { readonly type: "confirm_backup_saved" }
-  | { readonly type: "inspect_backup"; readonly fileJson: string }
-  | { readonly type: "validate_backup"; readonly fileJson: string; readonly filePassword?: string }
+  | { readonly type: "inspect_backup"; readonly panelId: number; readonly fileJson: string }
+  | { readonly type: "validate_backup"; readonly panelId: number; readonly fileJson: string; readonly filePassword?: string }
   | {
       readonly type: "restore_backup";
+      readonly panelId: number;
       readonly backup: backup_format_ValidatedBackup;
       readonly lossWarningAccepted: boolean;
       readonly masterPassword?: string;
     }
   | {
       readonly type: "reconfirm_restore";
+      readonly panelId: number;
       readonly currentContentRevision: number;
       readonly masterPassword?: string;
     }
@@ -180,11 +190,13 @@ export type WorkerCommand =
     }
   | {
       readonly type: "device_auth_export_begin";
+      readonly panelId: number;
       readonly environmentVerified: boolean;
       readonly mode: "encrypted" | "plaintext";
     };
 
 export type WorkerMessage =
+  | { readonly type: "mutation_result"; readonly requestId: number; readonly ok: boolean; readonly code?: string }
   | {
       readonly type: "state";
       readonly ready?: boolean;
@@ -195,6 +207,7 @@ export type WorkerMessage =
       readonly backupCovered: boolean;
       readonly lockPolicy: vault_domain_LockTimerPolicy;
       readonly nextPollDelayMs: number;
+      readonly sync: ReturnType<VaultRuntime["getSyncProgress"]>;
       readonly notifications: readonly string[];
       readonly backupReminder: backup_format_BackupReminderDecision;
       readonly backupMeta: BackupReminderMeta;
@@ -205,7 +218,7 @@ export type WorkerMessage =
       readonly items?: readonly vault_domain_EntryListItem[];
       readonly recents?: readonly vault_domain_EntryListItem[];
       readonly banks?: readonly vault_domain_IndexedBank[];
-      readonly draftStatuses?: readonly vault_domain_DraftStatusItem[];
+      readonly draftStatuses?: readonly (vault_domain_DraftStatusItem & { readonly title: string })[];
     }
   | {
       readonly type: "entry_detail";
@@ -227,8 +240,10 @@ export type WorkerMessage =
       readonly type: "selectable_banks";
       readonly banks: readonly vault_domain_BankChoice[];
     }
+  | { readonly type: "draft_saved"; readonly requestId: number; readonly error?: string }
   | {
       readonly type: "save_result";
+      readonly requestId: number;
       readonly ok: boolean;
       readonly entryId?: string;
       readonly decision?: vault_domain_DraftSaveDecision;
@@ -253,11 +268,13 @@ export type WorkerMessage =
     }
   | {
       readonly type: "backup_password_checked";
+      readonly panelId: number;
       readonly policy: crypto_format_PasswordPolicyResult;
       readonly matches: boolean;
     }
   | {
       readonly type: "backup_exported";
+      readonly panelId: number;
       readonly ok: boolean;
       readonly encrypted?: boolean;
       readonly fileJson?: string;
@@ -268,16 +285,19 @@ export type WorkerMessage =
     }
   | {
       readonly type: "backup_header";
+      readonly panelId: number;
       readonly header: backup_format_BackupHeaderInfo;
     }
   | {
       readonly type: "backup_validated";
+      readonly panelId: number;
       readonly ok: boolean;
       readonly backup?: backup_format_ValidatedBackup;
       readonly code?: string;
     }
   | {
       readonly type: "restore_result";
+      readonly panelId: number;
       readonly result: ValidatedRestoreResult;
     }
   | {
@@ -312,6 +332,7 @@ export type WorkerMessage =
     }
   | {
       readonly type: "device_auth_export_challenge";
+      readonly panelId: number;
       readonly ok: boolean;
       readonly mode: "encrypted" | "plaintext";
       readonly credentialIdB64?: Base64Bytes;
@@ -339,6 +360,7 @@ export type WorkerMessage =
 
 let core: ClientCore | null = null;
 let runtime: VaultRuntime | null = null;
+const initialLoadGate = new InitialLoadGate();
 let kdfBytes: ArrayBuffer | null = null;
 let currentAccountId = "";
 let currentKdfConfig: {
@@ -421,7 +443,10 @@ function startTimers(): void {
 }
 
 function postSnapshot(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>): void {
-  if (!runtime) return;
+  if (!runtime || !initialLoadGate.mayPublish(runtime)) return;
+  if (!runtime.isUnlockedInMemory()) {
+    lastSearch = { searchText: "", typeFilter: null, favoritesOnly: false };
+  }
   const msg: WorkerMessage = {
     type: "state",
     state: runtime.getState(),
@@ -430,6 +455,7 @@ function postSnapshot(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>
     backupCovered: runtime.isBackupCovered(),
     lockPolicy: runtime.getLockPolicy(),
     nextPollDelayMs: runtime.getNextPollDelayMs(),
+    sync: runtime.getSyncProgress(),
     notifications: runtime.notifications.slice(-10),
     backupReminder: runtime.evaluateBackupReminder(),
     backupMeta: runtime.getBackupMeta(),
@@ -441,15 +467,22 @@ function postSnapshot(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>
 }
 
 async function postFullView(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>): Promise<void> {
-  if (!runtime) return;
+  if (!runtime || !initialLoadGate.mayPublish(runtime)) return;
   if (!runtime.isUnlockedInMemory()) {
     stopTimers();
     postSnapshot({ items: [], recents: [], banks: [], draftStatuses: [], ...extra });
     return;
   }
-  const searchRes = runtime.searchVault(lastSearch);
-  const banks = runtime.listManagedBanks();
-  const draftStatuses = await runtime.listDraftStatuses();
+  const owner = runtime;
+  const epoch = owner.getState().sessionEpoch;
+  const query = lastSearch;
+  const drafts = await owner.listDraftStatuses();
+  if (owner !== runtime || !owner.isUnlockedInMemory() || owner.getState().sessionEpoch !== epoch || query !== lastSearch) return;
+  const draftStatuses = drafts.map((draft) => ({
+    ...draft, title: owner.getDecryptedDraft(draft.draftId)?.entry.title ?? "",
+  }));
+  const searchRes = owner.searchVault(query);
+  const banks = owner.listManagedBanks();
   postSnapshot({
     items: searchRes.items,
     recents: searchRes.recents,
@@ -464,6 +497,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
   try {
     if (cmd.type === "register_with_invite") {
       stopTimers();
+      initialLoadGate.clear();
       const { core: loadedCore, kdfBytes: loadedKdf } = await ensureWasmLoaded(
         cmd.clientWasmUrl,
         cmd.kdfWasmUrl,
@@ -699,6 +733,12 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         self.postMessage({ type: "error", code: "UNWRAP_VAULT_KEY_FAILED" } satisfies WorkerMessage);
         return;
       }
+      const loadKind = isInitialLoad(cmd.existingAccountId, loginBody.accountId);
+      if (loadKind === "another_account_present") {
+        self.postMessage({ type: "error", code: "another_account_present" } satisfies WorkerMessage);
+        return;
+      }
+      if (runtime && runtime.isUnlockedInMemory()) runtime.lock();
       currentAccountId = loginBody.accountId;
       currentKdfConfig = {
         saltB64: paramsBody.kdfSalt,
@@ -731,7 +771,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         outboxMaxSeq,
         nextOpSeq: 1,
       };
-      runtime = new VaultRuntime({
+      const signInRuntime: VaultRuntime = new VaultRuntime({
         core: loadedCore,
         store,
         apiBaseUrl,
@@ -748,14 +788,34 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           } satisfies WorkerMessage);
         },
       });
+      // B1: gate BEFORE publishing the runtime so no intermediate state reaches the UI.
+      if (loadKind === "initial") initialLoadGate.begin(signInRuntime);
+      else initialLoadGate.clear();
+      runtime = signInRuntime;
       runtime.localKdfSaltB64 = paramsBody.kdfSalt;
       runtime.localWrappedVaultKey = loginBody.wrappedVaultKey;
       await runtime.setLockPolicy(await store.getLockPolicy());
       await runtime.hydrateDeviceAuthState();
       runtime.unlockWithVaultKey(unwrapped.value);
       await runtime.hydrateUnlockedCache();
-      runtime.triggerSyncNow();
-      await runtime.whenIdle();
+      if (loadKind === "initial") {
+        const loaded = await runInitialLoad(signInRuntime, initialLoadGate);
+        if (!loaded.ok || runtime !== signInRuntime) {
+          stopTimers();
+          if (signInRuntime.isUnlockedInMemory()) signInRuntime.lock();
+          initialLoadGate.fail(signInRuntime);
+          if (runtime === signInRuntime) {
+            runtime = null;
+            currentAccountId = "";
+            currentKdfConfig = null;
+          }
+          self.postMessage({ type: "error", code: "initial_load_failed" } satisfies WorkerMessage);
+          return;
+        }
+      } else {
+        runtime.triggerSyncNow();
+        await runtime.whenIdle();
+      }
       if (runtime.isUnlockedInMemory()) {
         startTimers();
       }
@@ -783,6 +843,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
 
     if (cmd.type === "init") {
       stopTimers();
+      initialLoadGate.clear();
       await ensureWasmLoaded(cmd.clientWasmUrl, cmd.kdfWasmUrl);
       currentAccountId = cmd.accountId;
       currentKdfConfig =
@@ -846,6 +907,11 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       await runtime.setLockPolicy(await store.getLockPolicy());
       await runtime.hydrateDeviceAuthState();
       postSnapshot({ ready: true });
+      return;
+    }
+
+    if (initialLoadGate.blocksCommand(cmd.type)) {
+      self.postMessage({ type: "error", code: "initial_load_pending" } satisfies WorkerMessage);
       return;
     }
 
@@ -928,6 +994,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "search": {
+        if (!runtime.isUnlockedInMemory()) return;
         lastSearch = {
           searchText: cmd.searchText,
           typeFilter: cmd.typeFilter,
@@ -983,11 +1050,11 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "save_draft": {
-        const res = await runtime.saveLocalDraft(cmd.draft);
-        if (!res.ok) {
-          self.postMessage({ type: "error", code: res.code } satisfies WorkerMessage);
-          return;
-        }
+        const res = await runtime.saveLocalDraft(cmd.draft).catch(() => ({ ok: false as const, code: "draft_storage_error" }));
+        self.postMessage({
+          type: "draft_saved", requestId: cmd.requestId, error: res.ok ? undefined : res.code,
+        } satisfies WorkerMessage);
+        if (!res.ok) return;
         await postFullView();
         return;
       }
@@ -1003,49 +1070,32 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           draft: cmd.draft,
           intent: cmd.intent,
           acknowledgedServerVersion: cmd.acknowledgedServerVersion,
-        });
-        if (res.ok) {
-          self.postMessage({
-            type: "save_result",
-            ok: true,
-            entryId: res.entryId,
-          } satisfies WorkerMessage);
-        } else if ("decision" in res) {
-          self.postMessage({
-            type: "save_result",
-            ok: false,
-            decision: res.decision,
-          } satisfies WorkerMessage);
-        } else {
-          self.postMessage({
-            type: "save_result",
-            ok: false,
-            txConflict: res.txConflict,
-            currentServerVersion: res.currentServerVersion,
-          } satisfies WorkerMessage);
-        }
+        }).catch(() => ({
+          ok: false as const, decision: { kind: "Rejected" as const, code: "worker_operation_failed" },
+        }));
+        self.postMessage({ type: "save_result", requestId: cmd.requestId, ...res } satisfies WorkerMessage);
         await postFullView();
         return;
       }
 
-      case "delete_entry": {
-        runtime.deleteEntry(cmd.entryId);
-        await runtime.whenIdle();
-        await postFullView();
-        return;
-      }
-
+      case "delete_entry":
+      case "delete_bank":
       case "save_bank": {
-        const res = await runtime.saveBank({
-          bankId: cmd.bankId,
-          name: cmd.name,
-          archived: cmd.archived,
-        });
-        if (!res.ok) {
-          self.postMessage({ type: "error", code: res.code } satisfies WorkerMessage);
-          return;
+        const owner = runtime;
+        let result: { ok: true } | { ok: false; code: string };
+        try {
+          result = cmd.type === "delete_entry"
+            ? await owner.deleteSavedEntry(cmd.entryId, cmd.expectedChangeSeq, cmd.hasDraft)
+            : cmd.type === "delete_bank"
+              ? await owner.deleteBank(cmd.bankId, cmd.expectedChangeSeq)
+              : await owner.saveBank({ bankId: cmd.bankId, name: cmd.name, archived: cmd.archived });
+        } catch {
+          result = { ok: false, code: "local_storage_error" };
         }
-        await postFullView();
+        if (runtime !== owner) return;
+        self.postMessage({ type: "mutation_result", requestId: cmd.requestId,
+          ok: result.ok, ...(!result.ok ? { code: result.code } : {}) } satisfies WorkerMessage);
+        if (result.ok || cmd.type !== "save_bank") await postFullView();
         return;
       }
 
@@ -1146,7 +1196,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       case "check_backup_password": {
         const policy = core.checkMasterPassword(cmd.password);
         self.postMessage({
-          type: "backup_password_checked",
+          type: "backup_password_checked", panelId: cmd.panelId,
           policy,
           matches: cmd.password === cmd.confirmPassword,
         } satisfies WorkerMessage);
@@ -1169,7 +1219,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         }
         if (!authOk) {
           self.postMessage({
-            type: "backup_exported",
+            type: "backup_exported", panelId: cmd.panelId,
             ok: false,
             code: "fresh_auth_failed",
           } satisfies WorkerMessage);
@@ -1183,14 +1233,14 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         });
         if (!res.ok) {
           self.postMessage({
-            type: "backup_exported",
+            type: "backup_exported", panelId: cmd.panelId,
             ok: false,
             code: res.code,
           } satisfies WorkerMessage);
           return;
         }
         self.postMessage({
-          type: "backup_exported",
+          type: "backup_exported", panelId: cmd.panelId,
           ok: true,
           encrypted: true,
           fileJson: res.exported.fileJson,
@@ -1218,7 +1268,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         }
         if (!authOk) {
           self.postMessage({
-            type: "backup_exported",
+            type: "backup_exported", panelId: cmd.panelId,
             ok: false,
             code: "fresh_auth_failed",
           } satisfies WorkerMessage);
@@ -1230,14 +1280,14 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         });
         if (!res.ok) {
           self.postMessage({
-            type: "backup_exported",
+            type: "backup_exported", panelId: cmd.panelId,
             ok: false,
             code: res.code,
           } satisfies WorkerMessage);
           return;
         }
         self.postMessage({
-          type: "backup_exported",
+          type: "backup_exported", panelId: cmd.panelId,
           ok: true,
           encrypted: false,
           fileJson: res.exported.fileJson,
@@ -1261,7 +1311,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
 
       case "inspect_backup": {
         const header = runtime.inspectBackupHeader(cmd.fileJson);
-        self.postMessage({ type: "backup_header", header } satisfies WorkerMessage);
+        self.postMessage({ type: "backup_header", panelId: cmd.panelId, header } satisfies WorkerMessage);
         return;
       }
 
@@ -1273,13 +1323,13 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         });
         if (res.ok) {
           self.postMessage({
-            type: "backup_validated",
+            type: "backup_validated", panelId: cmd.panelId,
             ok: true,
             backup: res.backup,
           } satisfies WorkerMessage);
         } else {
           self.postMessage({
-            type: "backup_validated",
+            type: "backup_validated", panelId: cmd.panelId,
             ok: false,
             code: res.code,
           } satisfies WorkerMessage);
@@ -1294,7 +1344,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           currentPassword: cmd.masterPassword,
           kdfWasmSource: kdfBytes,
         });
-        self.postMessage({ type: "restore_result", result } satisfies WorkerMessage);
+        self.postMessage({ type: "restore_result", panelId: cmd.panelId, result } satisfies WorkerMessage);
         await postFullView();
         return;
       }
@@ -1305,7 +1355,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           currentPassword: cmd.masterPassword,
           kdfWasmSource: kdfBytes,
         });
-        self.postMessage({ type: "restore_result", result } satisfies WorkerMessage);
+        self.postMessage({ type: "restore_result", panelId: cmd.panelId, result } satisfies WorkerMessage);
         await postFullView();
         return;
       }
@@ -1441,7 +1491,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         const res = await runtime.getDeviceAuthChallenge("ExportBackup", cmd.environmentVerified);
         if (res.ok) {
           self.postMessage({
-            type: "device_auth_export_challenge",
+            type: "device_auth_export_challenge", panelId: cmd.panelId,
             ok: true,
             mode: cmd.mode,
             credentialIdB64: res.credentialIdB64,
@@ -1449,7 +1499,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           } satisfies WorkerMessage);
         } else {
           self.postMessage({
-            type: "device_auth_export_challenge",
+            type: "device_auth_export_challenge", panelId: cmd.panelId,
             ok: false,
             mode: cmd.mode,
             code: res.code,
@@ -1459,6 +1509,18 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
     }
   } catch {
+    // B1: an unexpected failure during a pending first load must fail closed, never leave it unlocked.
+    if (runtime && initialLoadGate.isPending(runtime)) {
+      stopTimers();
+      const failedRuntime = runtime;
+      if (failedRuntime.isUnlockedInMemory()) failedRuntime.lock();
+      initialLoadGate.fail(failedRuntime);
+      runtime = null;
+      currentAccountId = "";
+      currentKdfConfig = null;
+      self.postMessage({ type: "error", code: "initial_load_failed" } satisfies WorkerMessage);
+      return;
+    }
     self.postMessage({ type: "error", code: "WORKER_OPERATION_FAILED" } satisfies WorkerMessage);
   }
 };

@@ -1,10 +1,12 @@
 import "./styles.css";
+import "./ui/authScreens.css";
+import { createAuthScreens } from "./ui/authScreens.ts";
+import { createCopyAction, selectRows, type VaultTab } from "./ui/vaultActions.ts";
 import clientWasmUrl from "../../generated/ak0/ClientCore/ClientCore.wasm?url";
 import kdfWasmUrl from "../../generated/ak0/Kdf/ak0_wasm_kdf.wasm?url";
 import type {
   vault_domain_DraftConflictStatus,
   vault_domain_DraftPayload,
-  vault_domain_DraftStatusItem,
   vault_domain_EntryListItem,
   vault_domain_EntryType,
   vault_domain_IndexedBank,
@@ -43,9 +45,10 @@ if ("serviceWorker" in navigator) {
 }
 
 const rootEl = document.getElementById("app")!;
-const worker = new Worker(new URL("./worker/vaultWorker.ts", import.meta.url), {
-  type: "module",
-});
+function createVaultWorker(): Worker {
+  return new Worker(new URL("./worker/vaultWorker.ts", import.meta.url), { type: "module" });
+}
+let worker = createVaultWorker();
 
 // Per-device offline localization & single-file CSS theme switching (active BEFORE unlock!)
 const i18n = new I18nController();
@@ -76,8 +79,7 @@ let pendingDeviceAuthExportArgs:
 let lockHandle: ExclusiveLockHandle | null = null;
 let authInFlight = false;
 let allowTestBootstrap = false;
-let passInputTouchedByUser = false;
-let onlineAuthTouchedByUser = false;
+
 let workerInitialized = false;
 let initializingProfile = false;
 let isOnline = typeof navigator !== "undefined" ? navigator.onLine : true;
@@ -90,17 +92,23 @@ function releaseTabLock(): void {
 }
 
 async function acquireTabLockForAction(): Promise<boolean> {
+  if (authInFlight) return false;
+  authInFlight = true;
+  syncControlVisibility();
   if (lockHandle?.acquired) return true;
-  const handle = await tryAcquireExclusiveUnlockLock();
-  if (!handle.acquired) {
-    bannerEl.textContent = i18n.t("tabLockBlocked");
+  const handle = await tryAcquireExclusiveUnlockLock().catch(() => null);
+  if (!handle?.acquired) {
+    authInFlight = false;
+    syncControlVisibility();
+    bannerEl.textContent = i18n.t(!handle || handle.unavailable ? "tabLockUnavailable" : "tabLockBlocked");
     return false;
   }
   lockHandle = handle;
   return true;
 }
 let latestBanks: readonly vault_domain_IndexedBank[] = [];
-let latestDraftStatuses: readonly vault_domain_DraftStatusItem[] = [];
+type Snapshot = Extract<WorkerMessage, { type: "state" }>;
+let latestDraftStatuses: NonNullable<Snapshot["draftStatuses"]> = [];
 let latestBackupMeta: BackupReminderMeta = { ...DEFAULT_BACKUP_META };
 let hasPendingExportConfirm = false;
 let latestLockPolicy: vault_domain_LockTimerPolicy = {
@@ -110,6 +118,7 @@ let latestLockPolicy: vault_domain_LockTimerPolicy = {
 let activeDetailHandle: DetailViewHandle | null = null;
 let activeEditorHandle: EntryEditorHandle | null = null;
 let activeBackupHandle: BackupPanelHandle | null = null;
+let backupPanelRevision = 0;
 let showingBankManager = false;
 let showingSettings = false;
 let showingDeviceAuthPanel = false;
@@ -136,7 +145,7 @@ document.body.append(privacyCurtain);
 const pwGenDialog = createPasswordGeneratorDialog({
   onGenerate: (options) => send({ type: "generate_password", options }),
   onUse: (password) => activeEditorHandle?.applyGeneratedPassword(password),
-  onClearPreview: () => send({ type: "clear_password_preview" }),
+  onClearPreview: () => { if (workerInitialized) send({ type: "clear_password_preview" }); },
 });
 document.body.append(pwGenDialog.dialog);
 
@@ -150,19 +159,19 @@ const signOutCancelBtn = el("button", { text: i18n.t("cancelBtn") });
 const signOutDiscardBtn = el("button", { className: "danger", text: i18n.t("signOutDiscardBtn") });
 signOutCancelBtn.addEventListener("click", () => signOutDialog.close());
 signOutDiscardBtn.addEventListener("click", () => {
+  if (!signOutDialog.open || !isUnlocked) return;
   signOutDialog.close();
-  authInFlight = false;
+  signOutBtn.disabled = true;
+  bannerEl.textContent = i18n.t("signingOut");
   send({ type: "sign_out", confirmDiscard: true });
-  profileGuard.clearProfile();
-  releaseTabLock();
 });
 signOutActions.append(signOutCancelBtn, signOutDiscardBtn);
 signOutDialog.append(signOutTitle, signOutBody, signOutActions);
 document.body.append(signOutDialog);
 
 // Header card with instant offline EN/RU & Light/Dark/System selectors (available BEFORE unlock!)
-const header = el("section", { className: "card" });
-const headerTop = el("div", { className: "row space-between" });
+const header = el("header", { className: "shell-header" });
+const headerTop = el("div", { className: "shell-bar" });
 const h1 = el("h1", { text: i18n.t("appTitle") });
 
 const prefBar = el("div", { className: "row pref-bar" });
@@ -179,14 +188,13 @@ themeSelect.ariaLabel = i18n.t("themeLabel");
 themeField.append(themeLabelSpan, themeSelect);
 
 prefBar.append(langField, themeField);
-headerTop.append(h1, prefBar);
-
-const statusLine = el("p", { className: "muted", text: i18n.t("notConnected") });
-const bannerEl = el("p", { className: "banner-warn", text: "" });
-header.append(headerTop, statusLine, bannerEl);
+const statusLine = el("p", { className: "status-message" });
+const bannerEl = el("div", { className: "operation-feedback" });
+bannerEl.setAttribute("role", "status");
+header.append(headerTop, statusLine);
 
 // Connection / Lock bar
-const connectCard = el("section", { className: "card" });
+
 const apiBaseUrl = (
   typeof window !== "undefined" &&
   window.location.origin.startsWith("http") &&
@@ -199,13 +207,13 @@ const passInput = el("input", {
   value: "",
   placeholder: i18n.t("masterPassPlaceholder"),
 });
-const connectRow = el("div", { className: "row" });
+
 const bootstrapBtn = el("button", { className: "primary", text: i18n.t("bootstrapBtn") });
 const unlockBtn = el("button", { text: i18n.t("unlockBtn") });
 const unlockDeviceAuthBtn = el("button", { text: i18n.t("unlockDeviceAuthBtn") });
 unlockDeviceAuthBtn.hidden = true;
 const lockBtn = el("button", { text: i18n.t("lockBtn") });
-const offlineToggle = el("button", { text: i18n.t("online") });
+
 const syncBtn = el("button", { text: i18n.t("syncNow") });
 const banksBtn = el("button", { text: i18n.t("banksBtn") });
 const backupBtn = el("button", { text: i18n.t("backupBtn") });
@@ -213,37 +221,19 @@ const deviceAuthBtn = el("button", { text: i18n.t("deviceAuthBtn") });
 const settingsBtn = el("button", { text: i18n.t("timersBtn") });
 const diagBtn = el("button", { text: i18n.t("diagnosticsBtn") });
 const signOutBtn = el("button", { className: "danger", text: i18n.t("signOutBtn") });
-connectRow.append(
-  bootstrapBtn,
-  unlockBtn,
-  unlockDeviceAuthBtn,
-  lockBtn,
-  offlineToggle,
-  syncBtn,
-  banksBtn,
-  backupBtn,
-  deviceAuthBtn,
-  settingsBtn,
-  diagBtn,
-  signOutBtn,
-);
-connectCard.append(passInput, connectRow);
 
-// Multi-device Online Sign-In & Invite Registration panel (open by default in production; collapsed on staging when test bootstrap is active)
-const onlineAuthDetails = document.createElement("details");
-onlineAuthDetails.open = true;
-const onlineAuthSummary = el("summary", {
-  className: "muted",
-  text: i18n.t("onlineAuthSummary"),
-});
-const onlineAuthForm = el("div", { className: "row" });
 const authUserInput = el("input", { placeholder: i18n.t("usernamePlaceholder") });
 const authInviteInput = el("input", { placeholder: i18n.t("inviteTokenPlaceholder") });
 const onlineSignInBtn = el("button", { text: i18n.t("onlineSignInBtn") });
 const registerInviteBtn = el("button", { text: i18n.t("registerInviteBtn") });
-onlineAuthForm.append(authUserInput, authInviteInput, onlineSignInBtn, registerInviteBtn);
-onlineAuthDetails.append(onlineAuthSummary, onlineAuthForm);
-connectCard.append(onlineAuthDetails);
+authUserInput.name = "username";
+authInviteInput.name = "invite";
+passInput.name = "master";
+const auth = createAuthScreens({ i18n, passInput, authUserInput, authInviteInput, bootstrapBtn,
+  unlockBtn, unlockDeviceAuthBtn, onlineSignInBtn, registerInviteBtn });
+auth.element.addEventListener("click", (event) => {
+  if ((event.target as Element).closest(".auth-back, .auth-choices")) bannerEl.replaceChildren();
+});
 
 onlineSignInBtn.addEventListener("click", async () => {
   if (authInFlight) return;
@@ -259,7 +249,6 @@ onlineSignInBtn.addEventListener("click", async () => {
     return;
   }
   if (!(await acquireTabLockForAction())) return;
-  authInFlight = true;
   send({
     type: "online_sign_in",
     apiBaseUrl,
@@ -268,11 +257,13 @@ onlineSignInBtn.addEventListener("click", async () => {
     deviceLabel: navigator.userAgent.slice(0, 48),
     clientWasmUrl,
     kdfWasmUrl,
+    // B1: no admitted profile => first load on this device; worker withholds state until fully synced.
+    ...(existing ? { existingAccountId: existing.accountId } : {}),
   });
 });
 
 registerInviteBtn.addEventListener("click", async () => {
-  if (authInFlight) return;
+  if (!auth.canRegister()) return;
   bannerEl.textContent = "";
   const inviteToken = authInviteInput.value.trim();
   const username = authUserInput.value.trim();
@@ -285,7 +276,6 @@ registerInviteBtn.addEventListener("click", async () => {
     return;
   }
   if (!(await acquireTabLockForAction())) return;
-  authInFlight = true;
   send({
     type: "register_with_invite",
     apiBaseUrl,
@@ -310,78 +300,181 @@ a17Banner.hidden = true;
 const reminderBanner = el("div", { className: "reminder-banner" });
 reminderBanner.hidden = true;
 
-// Search & Filter Card
-const searchCard = el("section", { className: "card" });
-const searchInput = el("input", { placeholder: i18n.t("searchPlaceholder") });
-const filterRow = el("div", { className: "row" });
+const home = el("section", { className: "vault-home" });
+const profileBtn = el("button");
+const backBtn = el("button");
+const profilePage = el("section", { className: "profile-page" });
+const profileMenu = el("nav", { className: "profile-menu" });
+const accountBtn = el("button");
+const syncPageBtn = el("button");
+const preferencesBtn = el("button");
+const syncNotice = el("button", { className: "sync-notice" });
+const syncDetails = el("p");
+const prefsNote = el("p", { className: "muted" });
+const username = el("p");
+const searchCard = el("section", { className: "vault-home" });
+const searchInput = el("input", { type: "search" });
+const filterRow = el("div", { className: "row space-between" });
 const typeSelect = document.createElement("select");
-const favOnlyLabel = el("label", { className: "checkbox-row" });
-const favOnlyCheck = el("input", { type: "checkbox" });
-const favOnlySpan = el("span", { text: i18n.t("favoritesOnly") });
-favOnlyLabel.append(favOnlyCheck, favOnlySpan);
-
-const newTypeSelect = document.createElement("select");
-const newEntryBtn = el("button", { className: "primary", text: i18n.t("newEntry") });
-filterRow.append(typeSelect, favOnlyLabel, newTypeSelect, newEntryBtn);
-searchCard.append(searchInput, filterRow);
-
-// Drafts Banner Card (surfaces A25/A26 and unfinished drafts)
-const draftsCard = el("section", { className: "card" });
-draftsCard.hidden = true;
-
-// Recents Card
-const recentsCard = el("section", { className: "card" });
-recentsCard.hidden = true;
-
-// Entries List Card
-const listCard = el("section", { className: "card" });
-const entriesHeading = el("h2", { text: i18n.t("entriesHeading") });
+typeSelect.className = "type-filter";
+const tabs = el("div", { className: "vault-tabs" });
+const tabButtons = { all: el("button"), favorites: el("button"), recent: el("button") };
+let currentTab: VaultTab = "all";
+let items: readonly vault_domain_EntryListItem[] = [];
+let recent: readonly vault_domain_EntryListItem[] = [];
+let loaded = false;
+let savedScroll = 0;
+const draftsBtn = el("button", { className: "text-action" });
+const draftsCard = el("section", { className: "profile-page" });
+const newEntryBtn = el("button", { className: "primary" });
+const picker = document.createElement("dialog");
+picker.className = "modal-dialog type-picker";
+document.body.append(picker);
+const restoreBtn = el("button", { className: "text-action" });
+const emptyMessage = el("p", { className: "vault-empty" });
+const expandBtn = el("button", { className: "text-action" });
+const actions = el("div", { className: "sticky-actions" });
+actions.append(newEntryBtn, restoreBtn);
+filterRow.append(typeSelect, draftsBtn);
+searchCard.append(searchInput, tabs, filterRow);
+for (const tab of Object.keys(tabButtons) as VaultTab[]) {
+  const btn = tabButtons[tab];
+  btn.dataset.tab = tab;
+  btn.addEventListener("click", () => { currentTab = tab; renderHome(); });
+  tabs.append(btn);
+}
+expandBtn.addEventListener("click", () => {
+  currentTab = "all";
+  typeSelect.value = "";
+  renderHome();
+  sendSearch();
+});
 const entryList = el("ul", { className: "list" });
-listCard.append(entriesHeading, entryList);
+const workspaceSlot = el("div", { className: "workspace" });
+home.append(syncNotice, reminderBanner, searchCard, emptyMessage, expandBtn, entryList, actions);
+vaultShell.append(a17Banner, home, profilePage, draftsCard, workspaceSlot);
+headerTop.append(profileBtn, backBtn, h1, lockBtn);
+header.append(prefBar);
+rootEl.append(header, bannerEl, auth.element, vaultShell);
+type Page = "vault" | "profile" | "account" | "languageTheme" | "syncTitle" | "drafts";
+let page: Page = "vault";
+let pendingCount = 0;
+let syncBusy = false;
+let updateRequired = false;
+let syncFailed = false;
+let lastSync: string | null = null;
 
-// Dynamic workspace (Detail, Editor, Bank Manager, Backup/Restore, Timers, or Diagnostics)
-const workspaceSlot = el("div");
+function renderHome(): void {
+  const rows = selectRows(currentTab, items, recent);
+  const filtered = !!searchInput.value || !!typeSelect.value;
+  const empty = loaded && !filtered && currentTab === "all" && items.length === 0;
+  for (const key of Object.keys(tabButtons) as VaultTab[]) {
+    tabButtons[key].setAttribute("aria-pressed", String(currentTab === key));
+  }
+  searchCard.hidden = !loaded || (empty && !latestDraftStatuses.length);
+  draftsBtn.hidden = !latestDraftStatuses.length;
+  draftsBtn.textContent = i18n.t("draftsHeading", { count: latestDraftStatuses.length });
+  restoreBtn.hidden = !empty || currentMode !== "Unlocked";
+  newEntryBtn.hidden = !loaded || currentMode !== "Unlocked";
+  emptyMessage.hidden = rows.length > 0;
+  emptyMessage.textContent = i18n.t(!loaded ? "vaultLoading" : empty ? "emptyVault" : filtered ? "noMatches"
+    : currentTab === "recent" ? "noRecent" : "noFavorites");
+  expandBtn.hidden = !loaded || rows.length > 0 || !searchInput.value || (currentTab === "all" && !typeSelect.value);
+  renderEntryListRows(entryList, rows);
+}
 
-vaultShell.append(
-  a17Banner,
-  reminderBanner,
-  searchCard,
-  draftsCard,
-  recentsCard,
-  listCard,
-  workspaceSlot,
-);
-rootEl.append(header, connectCard, vaultShell);
+function renderNavigation(): void {
+  const panel = workspaceSlot.childElementCount > 0;
+  home.hidden = panel || page !== "vault";
+  profilePage.hidden = panel || page === "vault" || page === "drafts";
+  draftsCard.hidden = panel || page !== "drafts";
+  profileBtn.hidden = !isUnlocked || home.hidden;
+  backBtn.hidden = !isUnlocked || panel || page === "vault";
+  lockBtn.hidden = !isUnlocked;
+  h1.textContent = !isUnlocked ? "PwdMngr" : page === "drafts" ? draftsBtn.textContent : i18n.t(page);
+  prefBar.hidden = isUnlocked && (page !== "languageTheme" || panel);
+  if (!isUnlocked && prefBar.parentElement !== header) header.append(prefBar);
+  if (!isUnlocked) return;
+  const notices = [!isOnline ? i18n.t("offline") : "", updateRequired ? i18n.t("updateRequired")
+    : syncFailed ? i18n.t("syncProblem") : "", pendingCount ? i18n.t("syncWaiting", { count: pendingCount }) : ""].filter(Boolean);
+  syncNotice.hidden = !notices.length || currentMode === "RestoreReadOnly";
+  syncNotice.textContent = notices.join(" · ");
+  syncNotice.dataset.pending = String(isOnline && !syncFailed && !updateRequired);
+  syncBtn.disabled = !isOnline || syncBusy || updateRequired || currentMode !== "Unlocked";
+  syncBtn.textContent = i18n.t(syncBusy ? "syncBusy" : "syncNow");
+  const last = lastSync ? new Date(lastSync).toLocaleString(i18n.getLocale()) : "—";
+  syncPageBtn.replaceChildren(i18n.t("syncTitle"), el("span", { className: "muted", text: last }));
+  syncDetails.textContent = [...notices, i18n.t("lastSuccess", { time: last })].join(" · ");
+}
+
+function navigate(next: Page): void {
+  if (!isUnlocked || workspaceSlot.childElementCount) return;
+  if (page === "vault") savedScroll = window.scrollY;
+  page = next;
+  bannerEl.replaceChildren();
+  profilePage.replaceChildren();
+  if (page === "profile") {
+    profileMenu.replaceChildren(accountBtn, syncPageBtn, backupBtn, banksBtn, settingsBtn, deviceAuthBtn, preferencesBtn);
+    profilePage.append(profileMenu);
+  } else if (page === "account") {
+    username.textContent = profileGuard.getActiveProfile()?.username ?? "";
+    profilePage.append(username, signOutBtn);
+  } else if (page === "languageTheme") profilePage.append(prefBar, prefsNote);
+  else if (page === "syncTitle") profilePage.append(syncDetails, syncBtn, diagBtn);
+  renderNavigation();
+  window.scrollTo(0, next === "vault" ? savedScroll : 0);
+}
+profileBtn.onclick = () => navigate("profile");
+accountBtn.onclick = () => navigate("account");
+syncPageBtn.onclick = syncNotice.onclick = () => navigate("syncTitle");
+preferencesBtn.onclick = () => navigate("languageTheme");
+draftsBtn.onclick = () => navigate("drafts");
+restoreBtn.onclick = () => openBackupPanel();
+backBtn.onclick = () => navigate(page === "profile" || page === "drafts" ? "vault" : "profile");
+new MutationObserver(() => {
+  if (!home.hidden && workspaceSlot.childElementCount) savedScroll = window.scrollY;
+  renderNavigation();
+  window.scrollTo(0, home.hidden ? 0 : savedScroll);
+}).observe(workspaceSlot, { childList: true });
+
+function setHeaderIcon(button: HTMLButtonElement, label: string, pathData: string): void {
+  const ns = "http://www.w3.org/2000/svg";
+  const icon = document.createElementNS(ns, "svg");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", pathData);
+  icon.append(path);
+  button.title = label;
+  button.ariaLabel = label;
+  button.replaceChildren(icon);
+}
 
 function populateLocalizedChrome(): void {
   document.documentElement.lang = i18n.getLocale();
-  h1.textContent = i18n.t("appTitle");
-  if (!workerInitialized) {
-    statusLine.textContent = i18n.t(allowTestBootstrap ? "notConnectedStaging" : "notConnected");
-  }
-  passInput.placeholder = i18n.t("masterPassPlaceholder");
-  onlineAuthSummary.textContent = i18n.t("onlineAuthSummary");
-  authUserInput.placeholder = i18n.t("usernamePlaceholder");
-  authInviteInput.placeholder = i18n.t("inviteTokenPlaceholder");
-  onlineSignInBtn.textContent = i18n.t("onlineSignInBtn");
-  registerInviteBtn.textContent = i18n.t("registerInviteBtn");
+  document.title = i18n.t("appTitle");
+  setHeaderIcon(profileBtn, i18n.t("profile"), "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21a8 6 0 0 1 16 0");
+  accountBtn.textContent = i18n.t("account");
+  setHeaderIcon(backBtn, i18n.t("back"), "M20 12H4m7-7-7 7 7 7");
+  preferencesBtn.textContent = i18n.t("languageTheme");
+  prefsNote.textContent = i18n.t("localPreferences");
   privacyCurtain.textContent = i18n.t("privacyCurtain");
-  bootstrapBtn.textContent = i18n.t("bootstrapBtn");
-  unlockBtn.textContent = i18n.t("unlockBtn");
-  unlockDeviceAuthBtn.textContent = i18n.t("unlockDeviceAuthBtn");
-  lockBtn.textContent = i18n.t("lockBtn");
-  offlineToggle.textContent = isOnline ? i18n.t("online") : i18n.t("offline");
-  syncBtn.textContent = i18n.t("syncNow");
+  setHeaderIcon(lockBtn, i18n.t("lockBtn"), "M8 10V7a4 4 0 0 1 8 0v3M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM12 14v3");
   banksBtn.textContent = i18n.t("banksBtn");
   backupBtn.textContent = i18n.t("backupBtn");
   deviceAuthBtn.textContent = i18n.t("deviceAuthBtn");
   settingsBtn.textContent = i18n.t("timersBtn");
   diagBtn.textContent = i18n.t("diagnosticsBtn");
-  signOutBtn.textContent = i18n.t("signOutBtn");
+  signOutBtn.textContent = i18n.t("signOutLocal");
   searchInput.placeholder = i18n.t("searchPlaceholder");
-  favOnlySpan.textContent = i18n.t("favoritesOnly");
-  newEntryBtn.textContent = i18n.t("newEntry");
-  entriesHeading.textContent = i18n.t("entriesHeading");
+  searchInput.ariaLabel = searchInput.placeholder;
+  typeSelect.ariaLabel = i18n.t("allTypes");
+  tabButtons.all.textContent = i18n.t("allTab");
+  tabButtons.favorites.textContent = i18n.t("favoritesTab");
+  tabButtons.recent.textContent = i18n.t("recentHeading");
+  newEntryBtn.textContent = i18n.t("addEntry");
+  restoreBtn.textContent = i18n.t("restoreFromFile");
+  expandBtn.textContent = i18n.t("searchAll");
   signOutTitle.textContent = i18n.t("signOutTitle");
   signOutCancelBtn.textContent = i18n.t("cancelBtn");
   signOutDiscardBtn.textContent = i18n.t("signOutDiscardBtn");
@@ -399,7 +492,7 @@ function populateLocalizedChrome(): void {
   ] as const) {
     const o = document.createElement("option");
     o.value = val;
-    o.textContent = i18n.t(key);
+    o.textContent = val === "system" ? `${i18n.t(key)} · ${i18n.t(i18n.getLocale() === "ru" ? "langRu" : "langEn")}` : i18n.t(key);
     langSelect.append(o);
   }
   langSelect.value = prevLang;
@@ -432,15 +525,23 @@ function populateLocalizedChrome(): void {
   }
   typeSelect.value = prevType;
 
-  const prevNewType = newTypeSelect.value || "WebsiteLogin";
-  newTypeSelect.replaceChildren();
+  picker.replaceChildren(el("h2", { text: i18n.t("chooseType") }));
   for (const t of ENTRY_TYPES) {
-    const o = document.createElement("option");
-    o.value = t.id;
-    o.textContent = `+ ${i18n.entryTypeLabel(t.id)}`;
-    newTypeSelect.append(o);
+    const btn = el("button", { text: i18n.entryTypeLabel(t.id) });
+    btn.dataset.entryType = t.id;
+    btn.onclick = () => {
+      picker.close();
+      if (!isUnlocked || currentMode !== "Unlocked" || pendingNewEntryType) return;
+      pendingNewEntryType = t.id;
+      send({ type: "list_selectable_banks", currentCardBankId: null });
+    };
+    picker.append(btn);
   }
-  newTypeSelect.value = prevNewType;
+  const cancel = el("button", { text: i18n.t("cancelBtn") });
+  cancel.onclick = () => picker.close();
+  picker.append(cancel);
+  renderHome();
+  syncControlVisibility();
 }
 
 populateLocalizedChrome();
@@ -462,21 +563,102 @@ function sendSearch(): void {
     type: "search",
     searchText: searchInput.value,
     typeFilter: (typeSelect.value || null) as vault_domain_EntryType | null,
-    favoritesOnly: favOnlyCheck.checked,
+    favoritesOnly: false,
   });
 }
 
+let copySource: HTMLButtonElement | null = null;
+const copy = createCopyAction((text) => navigator.clipboard.writeText(text), (state, label) => {
+  bannerEl.dataset.error = String(state === "failed");
+  bannerEl.textContent = state === "copied" ? i18n.t("copiedNotice", { label })
+    : i18n.t(state === "pending" ? "copying" : state === "password" ? "passwordCopied" : "copyFailed");
+  if (state === "failed") {
+    const close = el("button", { className: "text-action", text: i18n.t("closeBtn") });
+    close.onclick = () => bannerEl.replaceChildren();
+    if (copySource) {
+      const retry = el("button", { text: i18n.t("retry") });
+      retry.onclick = () => { if (isUnlocked && copySource?.isConnected) copySource.click(); };
+      bannerEl.append(retry);
+    }
+    bannerEl.append(close);
+  }
+});
+let nextRequest = 0;
+let draftRequest: number | null = null;
+let saveRequest: number | null = null;
+let draftConfirmed = false;
+let queuedSave: Extract<WorkerCommand, { type: "save_draft_entry" }> | null = null;
+
+function persistDraft(draft: vault_domain_DraftPayload): void {
+  if (!isUnlocked || !activeEditorHandle || saveRequest !== null) return;
+  draftConfirmed = false;
+  draftRequest = ++nextRequest;
+  bannerEl.replaceChildren();
+  send({ type: "save_draft", draft, requestId: draftRequest });
+}
+
+function commitDraft(draft: vault_domain_DraftPayload,
+  intent: Extract<WorkerCommand, { type: "save_draft_entry" }>["intent"],
+  acknowledgedServerVersion: number | null = null): void {
+  if (!activeEditorHandle || saveRequest !== null || !isUnlocked) return;
+  if (!draftConfirmed && draftRequest === null) persistDraft(draft);
+  saveRequest = ++nextRequest;
+  activeEditorHandle.setSaving(true);
+  bannerEl.replaceChildren();
+  const command = { type: "save_draft_entry" as const, draft, intent, acknowledgedServerVersion, requestId: saveRequest };
+  if (draftRequest !== null) queuedSave = command;
+  else send(command);
+}
+
 function clearWorkspace(): void {
+  copy.reset();
+  copySource = null;
+  bannerEl.replaceChildren();
+  delete bannerEl.dataset.error;
+  mutation = null;
+  workspaceSlot.inert = false;
+  draftRequest = saveRequest = queuedSave = null;
+  draftConfirmed = false;
   activeDetailHandle?.maskAllSecrets();
   activeDetailHandle = null;
   activeEditorHandle?.maskAllSecrets();
   activeEditorHandle = null;
-  activeBackupHandle = null;
+  if (activeBackupHandle) {
+    backupPanelRevision++;
+    activeDeviceAuthAbort?.abort();
+    activeDeviceAuthAbort = null;
+    activeBackupHandle = null;
+  }
   showingBankManager = false;
   showingSettings = false;
   showingDeviceAuthPanel = false;
   pendingDeviceAuthExportArgs = null;
   workspaceSlot.replaceChildren();
+}
+
+function resetLockedView(): void {
+  vaultShell.hidden = true;
+  privacyCurtain.hidden = true;
+  signOutDialog.close();
+  signOutBtn.disabled = false;
+  signOutBody.replaceChildren();
+  picker.close();
+  pwGenDialog.closeAndDiscard();
+  cameraGuard.stopAll();
+  pendingNewEntryType = null;
+  loaded = false;
+  savedScroll = 0;
+  latestBanks = latestDraftStatuses = items = recent = [];
+  page = "vault";
+  currentTab = "all";
+  searchInput.value = typeSelect.value = "";
+  username.replaceChildren();
+  draftsCard.replaceChildren();
+  profilePage.replaceChildren();
+  clearWorkspace();
+  renderHome();
+  renderNavigation();
+  window.scrollTo(0, 0);
 }
 
 function maskVisibleSecretsOnly(): void {
@@ -520,31 +702,29 @@ for (const evName of ["pointerdown", "keydown", "input"] as const) {
 
 window.addEventListener("online", () => {
   isOnline = true;
-  offlineToggle.textContent = i18n.t("online");
   syncControlVisibility();
   if (workerInitialized) send({ type: "set_online", online: true });
 });
 window.addEventListener("offline", () => {
   isOnline = false;
-  offlineToggle.textContent = i18n.t("offline");
   syncControlVisibility();
   if (workerInitialized) send({ type: "set_online", online: false });
 });
 
 searchInput.addEventListener("input", sendSearch);
 typeSelect.addEventListener("change", sendSearch);
-favOnlyCheck.addEventListener("change", sendSearch);
 
 newEntryBtn.addEventListener("click", () => {
   if (currentMode !== "Unlocked") {
     bannerEl.textContent = i18n.t("err_edits_blocked");
     return;
   }
-  pendingNewEntryType = newTypeSelect.value as vault_domain_EntryType;
-  send({ type: "list_selectable_banks", currentCardBankId: null });
+  picker.showModal();
 });
 
+bootstrapBtn.dataset.action = "test-bootstrap";
 bootstrapBtn.addEventListener("click", async () => {
+  if (!allowTestBootstrap || bootstrapBtn.hidden || authInFlight || profileGuard.getActiveProfile()) return;
   bannerEl.textContent = "";
   const resp = await fetch(`${apiBaseUrl}/api/test/bootstrap`, {
     method: "POST",
@@ -583,7 +763,6 @@ unlockBtn.addEventListener("click", async () => {
   bannerEl.textContent = "";
   if (!passInput.value) return;
   if (!(await acquireTabLockForAction())) return;
-  authInFlight = true;
   send({ type: "unlock", password: passInput.value, memoryKib: 32768 });
 });
 
@@ -595,7 +774,6 @@ unlockDeviceAuthBtn.addEventListener("click", async () => {
     return;
   }
   if (!(await acquireTabLockForAction())) return;
-  authInFlight = true;
   send({ type: "device_auth_unlock_begin", environmentVerified: deviceAuthProbe.verified });
 });
 
@@ -603,18 +781,16 @@ lockBtn.addEventListener("click", () => {
   authInFlight = false;
   maskVisibleSecretsOnly();
   clearWorkspace();
+  vaultShell.hidden = true;
+  privacyCurtain.hidden = false;
   send({ type: "lock" });
-  releaseTabLock();
 });
 
-offlineToggle.addEventListener("click", () => {
-  isOnline = !isOnline;
-  offlineToggle.textContent = isOnline ? i18n.t("online") : i18n.t("offline");
-  syncControlVisibility();
-  if (workerInitialized) send({ type: "set_online", online: isOnline });
+syncBtn.addEventListener("click", () => {
+  if (syncBtn.disabled || !isUnlocked) return;
+  syncBtn.disabled = true;
+  send({ type: "sync_now" });
 });
-
-syncBtn.addEventListener("click", () => send({ type: "sync_now" }));
 
 banksBtn.addEventListener("click", () => {
   if (!isUnlocked) return;
@@ -652,6 +828,7 @@ signOutBtn.addEventListener("click", () => {
 
 function openBackupPanel(): void {
   clearWorkspace();
+  const panelId = ++backupPanelRevision;
   activeBackupHandle = renderBackupRestorePanel({
     i18n,
     backupMeta: latestBackupMeta,
@@ -659,15 +836,15 @@ function openBackupPanel(): void {
     canRestoreOnline: isOnline && currentMode === "Unlocked",
     canExportWithDeviceAuth: deviceAuthEnrolled && deviceAuthProbe.verified,
     onCheckBackupPassword: (password, confirmPassword) =>
-      send({ type: "check_backup_password", password, confirmPassword }),
+      send({ type: "check_backup_password", panelId, password, confirmPassword }),
     onExportEncrypted: (masterPassword, filePassword, confirmFilePassword) =>
-      send({ type: "export_backup_encrypted", masterPassword, filePassword, confirmFilePassword }),
+      send({ type: "export_backup_encrypted", panelId, masterPassword, filePassword, confirmFilePassword }),
     onExportPlaintext: (masterPassword, plaintextWarningAccepted) =>
-      send({ type: "export_backup_plaintext", masterPassword, plaintextWarningAccepted }),
+      send({ type: "export_backup_plaintext", panelId, masterPassword, plaintextWarningAccepted }),
     onExportEncryptedWithDeviceAuth: (filePassword, confirmFilePassword) => {
       pendingDeviceAuthExportArgs = { mode: "encrypted", filePassword, confirmFilePassword };
       send({
-        type: "device_auth_export_begin",
+        type: "device_auth_export_begin", panelId,
         environmentVerified: deviceAuthProbe.verified,
         mode: "encrypted",
       });
@@ -675,19 +852,19 @@ function openBackupPanel(): void {
     onExportPlaintextWithDeviceAuth: (plaintextWarningAccepted) => {
       pendingDeviceAuthExportArgs = { mode: "plaintext", plaintextWarningAccepted };
       send({
-        type: "device_auth_export_begin",
+        type: "device_auth_export_begin", panelId,
         environmentVerified: deviceAuthProbe.verified,
         mode: "plaintext",
       });
     },
     onConfirmSaved: () => send({ type: "confirm_backup_saved" }),
-    onInspectBackup: (fileJson) => send({ type: "inspect_backup", fileJson }),
+    onInspectBackup: (fileJson) => send({ type: "inspect_backup", panelId, fileJson }),
     onValidateBackup: (fileJson, filePassword) =>
-      send({ type: "validate_backup", fileJson, filePassword }),
+      send({ type: "validate_backup", panelId, fileJson, filePassword }),
     onRestoreOnline: (backup, lossWarningAccepted, masterPassword) =>
-      send({ type: "restore_backup", backup, lossWarningAccepted, masterPassword }),
+      send({ type: "restore_backup", panelId, backup, lossWarningAccepted, masterPassword }),
     onReconfirmRestore: (currentContentRevision, masterPassword) =>
-      send({ type: "reconfirm_restore", currentContentRevision, masterPassword }),
+      send({ type: "reconfirm_restore", panelId, currentContentRevision, masterPassword }),
     onCancelRestore: () => send({ type: "cancel_restore" }),
     onClose: clearWorkspace,
   });
@@ -695,68 +872,17 @@ function openBackupPanel(): void {
 }
 
 function syncControlVisibility(): void {
-  const hasAccount = workerInitialized && currentMode !== "SignedOut" && currentMode !== "Wiping";
-  const isWiping = workerInitialized && currentMode === "Wiping";
-  const canUnlock = hasAccount && currentMode === "Locked";
-  const canOnlineReSignIn = hasAccount && currentMode === "RequiresOnlineSignIn";
-  const canSync = hasAccount && isOnline && currentMode !== "RequiresOnlineSignIn";
-  const canEdit = isUnlocked && currentMode === "Unlocked";
-  const showDisconnected = !hasAccount && !isWiping && !initializingProfile;
-
-  const hasPass = passInput.value.length > 0;
-  const hasUser = authUserInput.value.trim().length > 0;
-  const hasInvite = authInviteInput.value.trim().length > 0;
-
-  passInput.hidden = !(showDisconnected || canUnlock || canOnlineReSignIn);
-
-  bootstrapBtn.hidden = !(showDisconnected && allowTestBootstrap);
-  unlockBtn.hidden = !(canUnlock && hasPass);
-  unlockDeviceAuthBtn.hidden = !(
-    canUnlock &&
-    deviceAuthEnrolled &&
-    deviceAuthProbe.verified
-  );
-  lockBtn.hidden = !isUnlocked;
-  offlineToggle.hidden = !hasAccount;
-  syncBtn.hidden = !canSync;
-  banksBtn.hidden = !isUnlocked;
-  backupBtn.hidden = !isUnlocked;
-  deviceAuthBtn.hidden = !(isUnlocked && (currentMode === "Unlocked" || deviceAuthEnrolled));
-  settingsBtn.hidden = !isUnlocked;
-  diagBtn.hidden = !isUnlocked;
-  signOutBtn.hidden = !hasAccount;
-
-  const showOnlineAuth = showDisconnected || canOnlineReSignIn;
-  onlineAuthDetails.hidden = !showOnlineAuth;
-  authInviteInput.hidden = !showDisconnected;
-  onlineSignInBtn.hidden = !(showOnlineAuth && hasUser && hasPass);
-  registerInviteBtn.hidden = !(showDisconnected && hasUser && hasInvite && hasPass);
-  if (canOnlineReSignIn) {
-    onlineAuthDetails.open = true;
-  }
-
-  newTypeSelect.hidden = !canEdit;
-  newEntryBtn.hidden = !canEdit;
+  const mode = isUnlocked || initializingProfile ? "hidden" : currentMode === "Locked" ? "unlock"
+    : currentMode === "RequiresOnlineSignIn" ? "reauth" : currentMode === "SignedOut" ? "start" : "hidden";
+  auth.update({ mode, busy: authInFlight, online: isOnline, allowTestBootstrap,
+    deviceAuth: deviceAuthEnrolled && deviceAuthProbe.verified });
+  statusLine.textContent = initializingProfile || authInFlight ? i18n.t("vaultLoading")
+    : currentMode === "Wiping" ? i18n.t("signingOut")
+    : currentMode === "DisabledLocked" ? i18n.t("accessPaused")
+    : currentMode === "PasswordChangeUnknown" ? i18n.t("checkingPasswordChange") : "";
   activeBackupHandle?.setCanRestoreOnline(isOnline && currentMode === "Unlocked");
+  renderNavigation();
 }
-
-passInput.addEventListener("input", () => {
-  passInputTouchedByUser = true;
-  syncControlVisibility();
-});
-for (const inp of [authUserInput, authInviteInput] as const) {
-  inp.addEventListener("input", () => {
-    onlineAuthTouchedByUser = true;
-    syncControlVisibility();
-  });
-}
-onlineAuthDetails.addEventListener("toggle", () => {
-  if (allowTestBootstrap) {
-    onlineAuthTouchedByUser = true;
-  }
-});
-
-syncControlVisibility();
 
 function renderDeviceAuthPanel(): void {
   const card = el("section", { className: "card" });
@@ -815,12 +941,28 @@ function renderDeviceAuthPanel(): void {
   workspaceSlot.replaceChildren(card);
 }
 
+type MutationCommand = Extract<WorkerCommand, { type: "delete_bank" | "save_bank" | "delete_entry" }>;
+let mutation: MutationCommand | null = null;
+function submitMutation(cmd: MutationCommand): void {
+  if (mutation || !isUnlocked || currentMode !== "Unlocked") return;
+  bannerEl.replaceChildren();
+  mutation = cmd;
+  if (cmd.type === "delete_entry") {
+    activeDetailHandle?.maskAllSecrets();
+    activeDetailHandle?.setDeleting(true);
+  }
+  workspaceSlot.inert = true;
+  send(cmd);
+}
+
 function renderBankPanel(): void {
   workspaceSlot.replaceChildren(
     renderBankManagerPanel({
+      i18n,
       banks: latestBanks,
       readOnly: currentMode !== "Unlocked",
-      onSaveBank: (bankId, name, archived) => send({ type: "save_bank", bankId, name, archived }),
+      onSaveBank: (bankId, name, archived) => submitMutation({ type: "save_bank", requestId: ++nextRequest, bankId, name, archived }),
+      onDeleteBank: (bankId, expectedChangeSeq) => submitMutation({ type: "delete_bank", requestId: ++nextRequest, bankId, expectedChangeSeq }),
       onClose: clearWorkspace,
     }),
   );
@@ -890,26 +1032,19 @@ function renderEntryListRows(
 ): void {
   container.replaceChildren();
   for (const item of items) {
-    const li = el("li", { className: "row space-between entry-row" });
-    const left = el("div");
-    const badge =
-      item.draftConflict === "Outdated"
-        ? " [Draft outdated]"
-        : item.draftConflict === "Deleted"
-          ? " [Deleted remotely]"
-          : item.hasDraft
-            ? " [Draft]"
-            : "";
-    left.append(
-      el("strong", { text: `${item.favorite ? "★ " : ""}${item.title}${badge}` }),
-      el("div", {
-        className: "muted",
-        text: `${i18n.entryTypeLabel(item.entryType)}${item.subtitle ? ` · ${item.subtitle}` : ""}`,
-      }),
-    );
-    const openBtn = el("button", { text: i18n.t("openBtn") });
+    const li = el("li", { className: "entry-row" });
+    const openBtn = el("button", { className: "vault-item" });
+    const type = i18n.entryTypeLabel(item.entryType);
+    const label = el("span");
+    const subtitle = item.entryType === "SimpleNote" ? "" : item.subtitle;
+    label.append(el("strong", { text: `${item.favorite ? "★ " : ""}${item.title}` }),
+      el("span", { className: "muted", text: subtitle ? `${type} · ${subtitle}` : type }));
+    if (item.hasDraft) label.append(el("span", { className: "muted", text: i18n.t("resumeDraftBtn") }));
+    const icon = el("span", { className: "item-icon", text: (item.title.trim() || type).slice(0, 1).toUpperCase() });
+    icon.setAttribute("aria-hidden", "true");
+    openBtn.append(icon, label);
     openBtn.addEventListener("click", () => send({ type: "open_entry", entryId: item.entryId }));
-    li.append(left, openBtn);
+    li.append(openBtn);
     container.append(li);
   }
 }
@@ -924,32 +1059,15 @@ function openEditor(
     initialDraft: draft,
     conflict,
     selectableBanks,
-    onDraftChanged: (updated) => send({ type: "save_draft", draft: updated }),
-    onSaveNormal: (d) =>
-      send({
-        type: "save_draft_entry",
-        draft: d,
-        intent: "NormalSave",
-        acknowledgedServerVersion: null,
-      }),
-    onSaveAnywayOutdated: (d, currentServerVersion) =>
-      send({
-        type: "save_draft_entry",
-        draft: d,
-        intent: "ForceOverwriteOutdated",
-        acknowledgedServerVersion: currentServerVersion,
-      }),
+    i18n,
+    onDraftChanged: persistDraft,
+    onSaveNormal: (d) => commitDraft(d, "NormalSave"),
+    onSaveAnywayOutdated: (d, version) => commitDraft(d, "ForceOverwriteOutdated", version),
     onReloadDiscardOutdated: (draftId, targetEntryId) => {
       send({ type: "discard_draft", draftId });
       send({ type: "open_entry", entryId: targetEntryId });
     },
-    onSaveAsNewDeleted: (d) =>
-      send({
-        type: "save_draft_entry",
-        draft: d,
-        intent: "SaveAsNewAfterDelete",
-        acknowledgedServerVersion: null,
-      }),
+    onSaveAsNewDeleted: (d) => commitDraft(d, "SaveAsNewAfterDelete"),
     onDiscardCancel: (draftId) => {
       send({ type: "card_ocr_cancel" });
       send({ type: "discard_draft", draftId });
@@ -1039,8 +1157,27 @@ function openEditor(
 
 worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   const msg = event.data;
+  if ("panelId" in msg && (!activeBackupHandle || msg.panelId !== backupPanelRevision || !isUnlocked)) return;
+  if (msg.type === "mutation_result") {
+    if (!isUnlocked || !mutation || msg.requestId !== mutation.requestId) return;
+    const kind = mutation.type;
+    mutation = null;
+    workspaceSlot.inert = false;
+    activeDetailHandle?.setDeleting(false);
+    if (msg.ok) {
+      if (kind === "delete_entry") clearWorkspace();
+      return;
+    }
+    const code = msg.code === "local_storage_error" || !msg.code
+      ? kind === "save_bank" ? "bank_save_failed" : "deletion_failed" : msg.code;
+    bannerEl.dataset.error = "true";
+    bannerEl.textContent = i18n.translateError(code);
+    return;
+  }
   if (msg.type === "error") {
     initializingProfile = false;
+    signOutBtn.disabled = false;
+    pendingNewEntryType = null;
     authInFlight = false;
     if (!isUnlocked) {
       releaseTabLock();
@@ -1051,24 +1188,43 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   }
 
   if (msg.type === "auth_completed") {
-    const admit = profileGuard.admitAccount({
-      accountId: msg.accountId,
-      username: msg.username,
-      deviceAuthId: msg.deviceAuthId,
-      apiBaseUrl: msg.apiBaseUrl,
-      bearerToken: msg.bearerToken,
-      kdfSalt: msg.kdfSalt,
-      kdfMemoryKib: msg.kdfMemoryKib,
-      kdfIterations: msg.kdfIterations,
-      kdfParallelism: msg.kdfParallelism,
-      passwordVersion: msg.passwordVersion,
-      wrappedVaultKey: msg.wrappedVaultKey,
-    });
-    if (!admit.ok) {
-      bannerEl.textContent = i18n.t("singleAccountBlocked");
+    let admissionError: string | null = null;
+    try {
+      const admit = profileGuard.admitAccount({
+        accountId: msg.accountId,
+        username: msg.username,
+        deviceAuthId: msg.deviceAuthId,
+        apiBaseUrl: msg.apiBaseUrl,
+        bearerToken: msg.bearerToken,
+        kdfSalt: msg.kdfSalt,
+        kdfMemoryKib: msg.kdfMemoryKib,
+        kdfIterations: msg.kdfIterations,
+        kdfParallelism: msg.kdfParallelism,
+        passwordVersion: msg.passwordVersion,
+        wrappedVaultKey: msg.wrappedVaultKey,
+      });
+      if (!admit.ok) admissionError = i18n.t("singleAccountBlocked");
+    } catch {
+      admissionError = i18n.t("err_profile_write_failed");
+    }
+    if (admissionError) {
+      // Do not process an already queued full view, or let a subsequent unlock use a refused profile.
+      const handle = worker.onmessage;
+      worker.onmessage = null;
+      worker.terminate();
+      worker = createVaultWorker();
+      worker.onmessage = handle;
+      workerInitialized = false;
+      initializingProfile = false;
+      isUnlocked = false;
+      currentMode = "SignedOut";
+      resetLockedView();
+      bannerEl.textContent = admissionError;
+      authInFlight = false;
+      releaseTabLock();
+      syncControlVisibility();
     } else {
-      authInviteInput.value = "";
-      onlineAuthDetails.open = false;
+      auth.clearSecrets();
     }
     return;
   }
@@ -1077,8 +1233,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     isUnlocked = msg.unlocked;
     if (!msg.unlocked) {
       authInFlight = false;
-      privacyCurtain.hidden = true;
-      clearWorkspace();
+      resetLockedView();
       releaseTabLock();
     } else {
       privacyCurtain.hidden = msg.privacyHidden;
@@ -1175,6 +1330,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   if (msg.type === "device_auth_unlock_challenge") {
     if (!msg.ok || !msg.credentialIdB64 || !msg.prfSaltB64) {
       authInFlight = false;
+      syncControlVisibility();
       releaseTabLock();
       bannerEl.textContent = i18n.translateError(msg.code ?? "device_auth_not_enrolled");
       return;
@@ -1192,6 +1348,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         if (activeDeviceAuthAbort === ac) activeDeviceAuthAbort = null;
         if (!res.ok) {
           authInFlight = false;
+          syncControlVisibility();
           releaseTabLock();
           bannerEl.textContent = i18n.translateError(res.code);
           return;
@@ -1206,6 +1363,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   }
 
   if (msg.type === "device_auth_export_challenge") {
+    const { panelId } = msg;
     const args = pendingDeviceAuthExportArgs;
     pendingDeviceAuthExportArgs = null;
     if (!msg.ok || !msg.credentialIdB64 || !msg.prfSaltB64 || !args) {
@@ -1222,6 +1380,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         signal: ac.signal,
       })
       .then((res) => {
+        if (panelId !== backupPanelRevision || !activeBackupHandle || !isUnlocked || ac.signal.aborted) return;
         if (activeDeviceAuthAbort === ac) activeDeviceAuthAbort = null;
         if (!res.ok) {
           bannerEl.textContent = i18n.translateError(res.code);
@@ -1229,7 +1388,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         }
         if (args.mode === "encrypted") {
           send({
-            type: "export_backup_encrypted",
+            type: "export_backup_encrypted", panelId,
             deviceAuthPrfOutputB64: res.prfOutputB64,
             environmentVerified: deviceAuthProbe.verified,
             filePassword: args.filePassword,
@@ -1237,7 +1396,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
           });
         } else {
           send({
-            type: "export_backup_plaintext",
+            type: "export_backup_plaintext", panelId,
             deviceAuthPrfOutputB64: res.prfOutputB64,
             environmentVerified: deviceAuthProbe.verified,
             plaintextWarningAccepted: args.plaintextWarningAccepted,
@@ -1253,10 +1412,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       renderDiagnosticsPanel({
         i18n,
         snapshot: msg.snapshot,
-        onCopy: (text) => {
-          navigator.clipboard?.writeText(text).catch(() => undefined);
-          bannerEl.textContent = i18n.t("copiedNotice", { label: i18n.t("diagnosticsBtn") });
-        },
+        onCopy: (text) => void copy.run(text, i18n.t("errorCode")),
         onClose: clearWorkspace,
       }),
     );
@@ -1264,20 +1420,16 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   }
 
   if (msg.type === "sign_out_check") {
-    if (!msg.check.requiresConfirmation) {
-      authInFlight = false;
-      send({ type: "sign_out", confirmDiscard: true });
-      profileGuard.clearProfile();
-      releaseTabLock();
-    } else {
-      signOutBody.textContent = i18n.t("signOutCounts", {
-        outbox: msg.check.outboxCount,
-        drafts: msg.check.draftCount,
-      });
-      signOutDialog.showModal();
-    }
+    if (!isUnlocked || page !== "account" || signOutDialog.open) return;
+    signOutBody.textContent = msg.check.requiresConfirmation ? i18n.t("signOutCounts", {
+      outbox: msg.check.outboxCount, drafts: msg.check.draftCount,
+    }) : i18n.t("signOutClean");
+    signOutDiscardBtn.textContent = i18n.t(msg.check.requiresConfirmation ? "signOutDiscardBtn" : "signOutBtn");
+    signOutDialog.showModal();
     return;
   }
+
+  if (!isUnlocked && msg.type !== "state") return;
 
   if (msg.type === "selectable_banks" && pendingNewEntryType) {
     const et = pendingNewEntryType;
@@ -1313,13 +1465,14 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         openEditor(draft, msg.conflict, msg.selectableBanks);
       },
       onDelete: () => {
-        send({ type: "delete_entry", entryId: msg.entry.entryId });
-        clearWorkspace();
+        submitMutation({ type: "delete_entry", requestId: ++nextRequest, entryId: msg.entry.entryId,
+          expectedChangeSeq: msg.entry.changeSeq, hasDraft: msg.draft !== null });
       },
       onClose: clearWorkspace,
-      onCopy: (text, label) => {
-        navigator.clipboard?.writeText(text).catch(() => undefined);
-        bannerEl.textContent = i18n.t("copiedNotice", { label });
+      i18n,
+      onCopy: (text, label, password, source) => {
+        copySource = source;
+        void copy.run(text, label, password);
       },
     });
     workspaceSlot.replaceChildren(activeDetailHandle.element);
@@ -1331,10 +1484,32 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     return;
   }
 
+  if (msg.type === "draft_saved") {
+    if (!activeEditorHandle || draftRequest !== msg.requestId) return;
+    draftRequest = null;
+    draftConfirmed = !msg.error;
+    const waiting = queuedSave;
+    queuedSave = null;
+    if (msg.error) {
+      saveRequest = null;
+      activeEditorHandle.setSaving(false);
+      bannerEl.dataset.error = "true";
+      bannerEl.textContent = i18n.t("err_draft_storage_error");
+      const retry = el("button", { text: i18n.t("retryDraft") });
+      retry.onclick = () => { if (activeEditorHandle) persistDraft(activeEditorHandle.getCurrentDraft()); };
+      bannerEl.append(retry);
+    } else if (waiting) send(waiting);
+    return;
+  }
+
   if (msg.type === "save_result") {
+    if (!activeEditorHandle || saveRequest !== msg.requestId) return;
+    saveRequest = null;
+    activeEditorHandle.setSaving(false);
     if (msg.ok) {
       bannerEl.textContent = "";
       clearWorkspace();
+      if (page === "drafts") navigate("vault");
       return;
     }
     if (msg.decision?.kind === "RequireOutdatedConfirm" && activeEditorHandle) {
@@ -1346,15 +1521,25 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       bannerEl.textContent = i18n.t("draftDeletedWarn");
       send({ type: "open_draft", draftId: d.draftId });
     } else if (msg.decision?.kind === "Rejected") {
+      bannerEl.dataset.error = "true";
       bannerEl.textContent = i18n.translateError(msg.decision.code);
+      if (msg.decision.code === "local_storage_error" && draftConfirmed) {
+        activeEditorHandle.setSaving(false, true);
+        bannerEl.append(" ", i18n.t("draftSafe"));
+      }
     } else if (msg.txConflict) {
-      bannerEl.textContent = `Concurrent change (${msg.txConflict})`;
+      bannerEl.textContent = i18n.t(msg.txConflict === "Deleted" ? "draftDeletedWarn" : "draftOutdatedWarn");
     }
     return;
   }
 
   if (msg.type === "state") {
     initializingProfile = false;
+    pendingCount = msg.state.outboxCount;
+    syncBusy = msg.state.activeSyncOpId != null;
+    updateRequired = msg.state.syncPausedUpdate;
+    syncFailed = msg.sync.failed;
+    lastSync = msg.sync.lastSyncAt;
     isUnlocked = msg.unlocked;
     if (msg.unlocked) {
       authInFlight = false;
@@ -1368,12 +1553,11 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     hasPendingExportConfirm = msg.hasPendingExportConfirm;
     vaultShell.hidden = !msg.unlocked;
     syncControlVisibility();
-    if (showingDeviceAuthPanel && msg.unlocked) {
+    if (showingDeviceAuthPanel && msg.unlocked && msg.items) {
       renderDeviceAuthPanel();
     }
     if (!msg.unlocked) {
-      privacyCurtain.hidden = true;
-      clearWorkspace();
+      resetLockedView();
       if (!authInFlight) {
         releaseTabLock();
       }
@@ -1407,21 +1591,14 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       reminderBanner.append(actRow);
     }
 
-    const kdfInfo =
-      msg.kdfMs !== undefined ? ` | Argon2id: ${msg.kdfMs}ms (${msg.kdfPeakMiB} MiB)` : "";
-    statusLine.textContent =
-      `Mode: ${msg.state.mode} | Gen: ${msg.state.generation} | Seq: ${msg.state.lastSeq} | ` +
-      `Outbox: ${msg.state.outboxCount} | Poll: ${Math.round(msg.nextPollDelayMs / 1000)}s | ` +
-      `Backup: ${msg.backupCovered ? "✓" : "!"}` +
-      kdfInfo;
-
+    if (!msg.unlocked) return;
     if (msg.banks) {
       latestBanks = msg.banks;
-      if (showingBankManager) renderBankPanel();
+      if (showingBankManager && !mutation) renderBankPanel();
     }
     if (msg.draftStatuses) {
       latestDraftStatuses = msg.draftStatuses;
-      draftsCard.hidden = latestDraftStatuses.length === 0;
+      draftsCard.replaceChildren();
       if (latestDraftStatuses.length > 0) {
         draftsCard.replaceChildren(
           el("h2", { text: i18n.t("draftsHeading", { count: latestDraftStatuses.length }) }),
@@ -1437,7 +1614,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
                 : ds.targetEntryId
                   ? i18n.t("resumeDraftBtn")
                   : i18n.t("newEntry");
-          li.append(el("span", { text: note }));
+          li.append(el("span", { text: ds.title ? `${ds.title} · ${note}` : note }));
           const resumeBtn = el("button", { text: i18n.t("openDraftBtn") });
           resumeBtn.addEventListener("click", () => send({ type: "open_draft", draftId: ds.draftId }));
           li.append(resumeBtn);
@@ -1446,16 +1623,12 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         draftsCard.append(ul);
       }
     }
-    if (msg.recents) {
-      recentsCard.hidden = msg.recents.length === 0;
-      if (msg.recents.length > 0) {
-        const ul = el("ul", { className: "list" });
-        renderEntryListRows(ul, msg.recents);
-        recentsCard.replaceChildren(el("h2", { text: i18n.t("recentHeading") }), ul);
-      }
-    }
+    if (msg.recents) recent = msg.recents;
     if (msg.items) {
-      renderEntryListRows(entryList, msg.items);
+      items = msg.items;
+      loaded = true;
+      if (page === "drafts" && !latestDraftStatuses.length && !activeEditorHandle) navigate("vault");
+      renderHome();
     }
   }
 };
@@ -1477,17 +1650,6 @@ fetch(`${apiBaseUrl}/api/health`)
   .then((r) => (r.ok ? (r.json() as Promise<{ allowTestBootstrap?: unknown }>) : null))
   .then((data) => {
     allowTestBootstrap = data?.allowTestBootstrap === true;
-    if (allowTestBootstrap) {
-      if (!existingLocalProfile && !workerInitialized && !passInputTouchedByUser && passInput.value === "") {
-        passInput.value = "SyntheticЁMaster#2026!";
-      }
-      if (!onlineAuthTouchedByUser && currentMode !== "RequiresOnlineSignIn") {
-        onlineAuthDetails.open = false;
-      }
-    }
-    if (!workerInitialized) {
-      statusLine.textContent = i18n.t(allowTestBootstrap ? "notConnectedStaging" : "notConnected");
-    }
     syncControlVisibility();
   })
   .catch(() => {

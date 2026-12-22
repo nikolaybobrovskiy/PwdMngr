@@ -68,6 +68,7 @@ def check_profile_in_use(
         ps_filter += f" -and $_.CommandLine -like '*--remote-debugging-port={filter_port}*'"
 
     ps_cmd = (
+        "$ErrorActionPreference='Stop'; "
         f"Get-CimInstance Win32_Process -Filter \"name='{proc_name}'\" | "
         f"Where-Object {{ {ps_filter} }} | "
         "Select-Object -ExpandProperty ProcessId"
@@ -76,7 +77,7 @@ def check_profile_in_use(
         ["powershell", "-NoProfile", "-Command", ps_cmd],
         capture_output=True,
         text=True,
-        check=False,
+        check=True,
     )
     pids = [line.strip() for line in proc.stdout.splitlines() if line.strip().isdigit()]
     return lock_exists, pids
@@ -192,6 +193,7 @@ def start_backend(backend: str, explicit_url: str | None) -> tuple[str, subproce
     proc = subprocess.Popen(
         ["node", str(REPO_ROOT / "tests" / "pwa_e2e_server.ts")],
         cwd=str(REPO_ROOT),
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -346,6 +348,70 @@ async def run_e2e(
                 )
             report["verifiedProfilePath"] = profile_path
 
+            # Real app, fake clipboard and no filesystem downloads. Only observe nonsecret worker counters.
+            await cdp.send("Browser.setDownloadBehavior", {"behavior": "deny"})
+            await cdp.send("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 820, "deviceScaleFactor": 1, "mobile": True})
+            await cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": """
+                window.testErrors = 0;
+                window.addEventListener('error', () => testErrors++);
+                window.addEventListener('unhandledrejection', () => testErrors++);
+                window.Worker = class extends Worker {
+                    // UI fault injection only. The runtime tests exercise actual store rejection separately.
+                    postMessage(cmd, ...rest) {
+                        if (window.holdExport && cmd.type === 'export_backup_plaintext') {
+                            window.holdExport = false;
+                            const panelId = cmd.panelId;
+                            window.releaseExport = () => this.dispatchEvent(new MessageEvent('message', {
+                                data:{type:'backup_exported', panelId, ok:false, code:'fresh_auth_failed'}
+                            }));
+                            return;
+                        }
+                        if (window.failOnce && cmd.type === window.failOnce) {
+                            window.failOnce = null;
+                            const data = cmd.type === 'delete_entry'
+                                ? {type:'mutation_result', requestId:cmd.requestId, ok:false, code:'local_storage_error'}
+                                : cmd.type === 'save_draft'
+                                ? {type:'draft_saved', requestId:cmd.requestId, error:'draft_storage_error'}
+                                : {type:'save_result', requestId:cmd.requestId, ok:false,
+                                    decision:{kind:'Rejected',code:'local_storage_error'}};
+                            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message',{data})));
+                            return;
+                        }
+                        super.postMessage(cmd, ...rest);
+                    }
+                    constructor(...args) {
+                        super(...args);
+                        this.addEventListener('message', ({data}) => {
+                            if (data.type === 'draft_saved' && !data.error) window.savedDraft = true;
+                            if (window.observeFirstLoad && data.type === 'state' && data.unlocked) {
+                                if (data.items?.length !== 2) window.earlyVault = true;
+                                window.observeFirstLoad = false;
+                            }
+                            if (data.type !== 'state') return;
+                            window.testState = {mode:data.state.mode, seq:data.state.lastSeq,
+                                drafts:data.draftStatuses?.length ?? window.testState?.drafts,
+                                pending:data.state.outboxCount, timed:data.kdfMs !== undefined || window.testState?.timed};
+                        });
+                    }
+                };
+                window.testWrites = 0;
+                Object.defineProperty(navigator, 'clipboard', {configurable:true, value:{writeText: () => {
+                    testWrites++;
+                    return new Promise((ok,fail) => { window.completeWrite = ok; window.refuseWrite = fail; });
+                }}});
+                window.visible = el => !!el?.getClientRects().length;
+                window.press = (caption) => {
+                    const b = [...document.querySelectorAll('button')].find(x => visible(x) && !x.disabled && (x.ariaLabel || x.textContent.trim()).startsWith(caption));
+                    if (!b) throw new Error('Action not available: ' + caption);
+                    b.click();
+                };
+                window.fillField = (selector, value) => {
+                    const el = document.querySelector(selector);
+                    if (!visible(el) || el.disabled) throw new Error('Field not available');
+                    el.value = value;
+                    el.dispatchEvent(new Event('input',{bubbles:true}));
+                };
+            """})
             # 4. Navigate to the target PWA origin
             await cdp.send("Page.navigate", {"url": app_url})
             await wait_until(
@@ -360,36 +426,39 @@ async def run_e2e(
                 }})()""",
             )
 
-            # Clear any leftover localStorage state before running test
-            await cdp.eval_js("try { localStorage.clear(); } catch {}")
+            # Never reset an existing profile. This test needs a fresh test origin.
+            assert await cdp.eval_js("!localStorage.getItem('pwdmngr:v1:active-profile')"), "Use a fresh test origin"
+            start = await cdp.eval_js("""(() => {
+                const visible = el => el.getClientRects().length > 0;
+                return {
+                    actions: [...document.querySelectorAll('button')].filter(visible).map(b => b.textContent.trim()),
+                    passwordShown: [...document.querySelectorAll('input[type=password]')].some(visible),
+                    inviteShown: [...document.querySelectorAll('input[name=invite]')].some(visible),
+                };
+            })()""")
+            assert not start['passwordShown'] and not start['inviteShown'], start
+            assert any(t in ('Войти', 'Sign in') for t in start['actions']), start
+            assert any('приглашение' in t.lower() or 'invit' in t.lower() for t in start['actions']), start
 
-            # Wait for /api/health capability probe to recognize staging allowTestBootstrap=true (locale-independent)
-            await wait_until(
-                cdp,
-                "Staging /api/health capability applied (Bootstrap button visible & synthetic pass filled)",
-                """(() => {
-                    const connectCard = document.querySelectorAll('section.card')[1];
-                    const bootBtn = connectCard?.querySelector(':scope > .row > button.primary');
-                    const pw = connectCard?.querySelector('input[type="password"]');
-                    return !!bootBtn && getComputedStyle(bootBtn).display !== 'none' && !!pw && pw.value.length > 0;
-                })()""",
-            )
+            await wait_until(cdp, "test capability enabled", "visible(document.querySelector('[data-action=test-bootstrap]'))")
+            assert await cdp.eval_js("!document.querySelector('input[name=master]').value")
 
             # 5. Pre-unlock offline EN/RU i18n & Light/Dark theme switching (ends in English for deterministic assertions)
             i18n_theme = await cdp.eval_js(
                 """(() => {
-                    const selects = [...document.querySelectorAll('section.card select')];
+                    const selects = [...document.querySelectorAll('.pref-bar select')];
                     const langSel = selects[0];
                     const themeSel = selects[1];
                     langSel.value = 'ru';
                     langSel.dispatchEvent(new Event('change'));
                     const ruLang = document.documentElement.lang;
                     const ruTitle = document.querySelector('h1').textContent;
-                    const ruSummary = document.querySelector('section.card details summary').textContent;
-                    const ruStatus = document.querySelector('p.muted').textContent;
+                    const ruSummary = document.querySelector('.auth-choices button').textContent;
+                    const ruStatus = document.querySelector('.auth-choices button:last-child').textContent;
 
                     themeSel.value = 'dark';
                     themeSel.dispatchEvent(new Event('change'));
+                    const darkBackground = getComputedStyle(document.body).backgroundColor;
                     const darkTheme = document.documentElement.dataset.theme;
 
                     langSel.value = 'en';
@@ -401,100 +470,42 @@ async def run_e2e(
                         ruTitle,
                         ruSummary,
                         ruStatus,
-                        darkTheme,
+                        darkTheme, darkBackground,
                         enLang: document.documentElement.lang,
                         lightTheme: document.documentElement.dataset.theme,
                     };
                 })()"""
             )
             assert i18n_theme["ruLang"] == "ru", i18n_theme
-            assert "Онлайн-вход" in i18n_theme["ruSummary"], i18n_theme
-            assert "Нет подключения" in i18n_theme["ruStatus"], i18n_theme
+            assert i18n_theme["ruSummary"] == "Войти", i18n_theme
+            assert i18n_theme["ruStatus"] == "У меня есть приглашение", i18n_theme
+            assert i18n_theme["darkBackground"] == "rgb(24, 26, 29)", i18n_theme
             assert i18n_theme["enLang"] == "en", i18n_theme
             assert i18n_theme["darkTheme"] == "dark", i18n_theme
             assert i18n_theme["lightTheme"] == "light", i18n_theme
             report["i18nAndTheme"] = i18n_theme
 
-            # 5a. Verify [hidden] elements and non-workable buttons are actually display:none before connect
-            pre_unlock_hidden = await cdp.eval_js(
-                """(() => {
-                    const shell = document.querySelector('.vault-shell');
-                    const hiddenNodes = [...document.querySelectorAll('[hidden]')];
-                    const leaked = hiddenNodes
-                        .filter(el => getComputedStyle(el).display !== 'none')
-                        .map(el => el.className || el.tagName);
-                    const connectCard = document.querySelectorAll('section.card')[1];
-                    const visibleConnectBtns = [...connectCard.querySelectorAll(':scope > .row > button')]
-                        .filter(b => getComputedStyle(b).display !== 'none')
-                        .map(b => b.textContent.trim());
-                    const detailsEl = connectCard.querySelector('details');
-                    const detailsCollapsedOnStaging = !detailsEl.open;
-                    detailsEl.open = true;
-                    const visibleAuthBtnsWhenEmpty = [...detailsEl.querySelectorAll('button')]
-                        .filter(b => getComputedStyle(b).display !== 'none')
-                        .map(b => b.textContent.trim());
-                    detailsEl.open = false;
-                    return {
-                        shellHidden: !!shell?.hidden,
-                        shellDisplay: shell ? getComputedStyle(shell).display : null,
-                        leaked,
-                        visibleConnectBtns,
-                        detailsCollapsedOnStaging,
-                        visibleAuthBtnsWhenEmpty,
-                    };
-                })()"""
-            )
-            assert pre_unlock_hidden["shellHidden"] is True, pre_unlock_hidden
-            assert pre_unlock_hidden["shellDisplay"] == "none", pre_unlock_hidden
-            assert pre_unlock_hidden["leaked"] == [], pre_unlock_hidden
-            assert pre_unlock_hidden["visibleConnectBtns"] == ["Bootstrap Synthetic Account"], pre_unlock_hidden
-            assert pre_unlock_hidden["detailsCollapsedOnStaging"] is True, pre_unlock_hidden
-            assert pre_unlock_hidden["visibleAuthBtnsWhenEmpty"] == [], pre_unlock_hidden
-
-            # 5b. Verify failed online sign-in releases exclusive tab lock (no false tabLockBlocked on retry!)
-            auth_retry_btns = await cdp.eval_js(
-                """(() => {
-                    const detailsEl = document.querySelector('section.card details');
-                    detailsEl.open = true;
-                    const [userInp, invInp] = detailsEl.querySelectorAll('input');
-                    userInp.value = 'nonexistent-e2e-user';
-                    userInp.dispatchEvent(new Event('input'));
-                    const visibleAfterUser = [...detailsEl.querySelectorAll('button')]
-                        .filter(b => getComputedStyle(b).display !== 'none')
-                        .map(b => b.textContent.trim());
-                    detailsEl.querySelectorAll('button')[0].click();
-                    return { visibleAfterUser, inviteEmpty: invInp.value === '' };
-                })()"""
-            )
-            assert auth_retry_btns == {"visibleAfterUser": ["Online sign in"], "inviteEmpty": True}, auth_retry_btns
-            first_err = await wait_until(
-                cdp,
-                "First failed sign-in returns Account not found.",
-                "(() => { const t = document.querySelector('.banner-warn')?.textContent?.trim() || ''; return t ? t : ''; })()",
-            )
-            assert first_err == "Account not found.", first_err
-            await cdp.eval_js(
-                """(() => {
-                    document.querySelector('.banner-warn').textContent = '';
-                    document.querySelector('section.card details button').click();
-                })()"""
-            )
-            second_err = await wait_until(
-                cdp,
-                "Second failed sign-in also returns Account not found. (tab lock cleanly released!)",
-                "(() => { const t = document.querySelector('.banner-warn')?.textContent?.trim() || ''; return t ? t : ''; })()",
-            )
-            assert second_err == "Account not found.", second_err
-            await cdp.eval_js(
-                """(() => {
-                    const detailsEl = document.querySelector('section.card details');
-                    const userInp = detailsEl.querySelector('input');
-                    userInp.value = '';
-                    userInp.dispatchEvent(new Event('input'));
-                    detailsEl.open = false;
-                    document.querySelector('.banner-warn').textContent = '';
-                })()"""
-            )
+            # A11: A failed sign-in must not hold the tab lock or expose any local entries.
+            assert await cdp.eval_js("""(() => {
+                if (visible(document.querySelector('.vault-shell')) || document.documentElement.scrollWidth > 390) return false;
+                if ([...document.querySelectorAll('[hidden]')].some(x => getComputedStyle(x).display !== 'none')) return false;
+                press('I have an invitation');
+                if (!visible(document.querySelector('[name=invite]')) || document.querySelectorAll('input[autocomplete=new-password]').length !== 2) return false;
+                press('Back'); press('Sign in');
+                const submit = document.querySelector('.auth-actions button');
+                if (visible(document.querySelector('[name=invite]')) || !submit.disabled) return false;
+                fillField('[name=username]', 'nonexistent-e2e-user');
+                if (!submit.disabled) return false;
+                fillField('[name=master]', crypto.randomUUID());
+                return !submit.disabled && visible(submit);
+            })()""")
+            for attempt in range(2):
+                await cdp.eval_js("press('Sign in')")
+                err = await wait_until(cdp, f"failed sign-in {attempt + 1}", "document.querySelector('.operation-feedback').textContent")
+                assert err == "Account not found.", "unexpected failed sign-in result"
+            await cdp.eval_js("press('Back')")
+            assert await cdp.eval_js("!document.querySelector('[name=master]').value")
+            report["failedLoginRetry"] = True
 
             # 6. Service Worker registration & full offline precache verification (WASM + workers + icons)
             sw_info = await wait_until(
@@ -519,93 +530,80 @@ async def run_e2e(
             report["serviceWorker"] = sw_info
 
             # 7. Bootstrap synthetic account & verify Worker + ClientCore.wasm initialize to Mode: Locked
-            await cdp.eval_js(
-                """(() => {
-                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Bootstrap Synthetic Account');
-                    btn.click();
-                })()"""
-            )
-            boot_status = await wait_until(
-                cdp,
-                "Mode: Locked after Bootstrap",
-                "(() => { const t = document.querySelector('p.muted')?.textContent || ''; return t.includes('Mode: Locked') ? t : ''; })()",
-            )
-            report["bootstrapStatus"] = boot_status
-            locked_btns = await cdp.eval_js(
-                """(() => {
-                    const connectCard = document.querySelectorAll('section.card')[1];
-                    return [...connectCard.querySelectorAll(':scope > .row > button')]
-                        .filter(b => getComputedStyle(b).display !== 'none')
-                        .map(b => b.textContent.trim());
-                })()"""
-            )
-            assert locked_btns == ["Unlock", "Online", "Sync now", "Sign out"], locked_btns
+            await cdp.eval_js("press('Bootstrap Synthetic Account')")
+            await wait_until(cdp, "Locked after bootstrap", "window.testState?.mode === 'Locked' && visible(document.querySelector('[name=master]'))")
+            assert await cdp.eval_js("""!visible(document.querySelector('.vault-shell')) &&
+                !visible(document.querySelector('.profile-menu')) &&
+                !document.querySelector('[name=master]').value &&
+                [...document.querySelectorAll('.auth-actions button')].filter(visible).every(b => b.textContent === 'Unlock' && b.disabled)""")
+            report["bootstrapStatus"] = "Locked"
             created_account_id = await cdp.eval_js(
                 "(() => { try { return JSON.parse(localStorage.getItem('pwdmngr:v1:active-profile') || '{}').accountId || null; } catch { return null; } })()"
             )
 
             # 8. Unlock via real Web Worker + disposable ak0_wasm_kdf.wasm + navigator.locks + IndexedDB
-            await cdp.eval_js(
-                """(() => {
-                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unlock');
-                    btn.click();
-                })()"""
-            )
-            unlock_status = await wait_until(
-                cdp,
-                "Mode: Unlocked with Argon2id timing",
-                """(() => {
-                    const t = document.querySelector('p.muted')?.textContent || '';
-                    const shell = document.querySelector('.vault-shell');
-                    return (t.includes('Mode: Unlocked') && t.includes('Argon2id:') && shell && !shell.hidden) ? t : '';
-                })()""",
-                timeout_sec=20.0,
-            )
-            report["unlockStatus"] = unlock_status
-
-            # 8b. Verify conditional empty banners/cards inside .vault-shell and non-workable buttons stay hidden
-            post_unlock_hidden = await cdp.eval_js(
-                """(() => {
-                    const hiddenNodes = [...document.querySelectorAll('.vault-shell [hidden]')];
-                    const leaked = hiddenNodes
-                        .filter(el => getComputedStyle(el).display !== 'none')
-                        .map(el => el.className || el.tagName);
-                    const connectCard = document.querySelectorAll('section.card')[1];
-                    const visibleConnectBtns = [...connectCard.querySelectorAll(':scope > .row > button')]
-                        .filter(b => getComputedStyle(b).display !== 'none')
-                        .map(b => b.textContent.trim());
-                    return { hiddenCount: hiddenNodes.length, leaked, visibleConnectBtns };
-                })()"""
-            )
-            assert post_unlock_hidden["hiddenCount"] >= 4, post_unlock_hidden
-            assert post_unlock_hidden["leaked"] == [], post_unlock_hidden
-            assert post_unlock_hidden["visibleConnectBtns"] == [
-                "Lock",
-                "Online",
-                "Sync now",
-                "Banks",
-                "Backup & Restore",
-                "Device auth",
-                "Timers",
-                "Diagnostics",
-                "Sign out",
-            ], post_unlock_hidden
-
-            # 9. Create WebsiteLogin entry with Cyrillic title + Offline CSPRNG Password Generator <dialog>
-            await cdp.eval_js(
-                """(() => {
-                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'New entry');
-                    btn.click();
-                })()"""
-            )
+            await cdp.eval_js("fillField('[name=master]', 'SyntheticЁMaster#2026!'); press('Unlock')")
+            await wait_until(cdp, "Unlocked and hydrated with KDF timing", """window.testState?.mode === 'Unlocked' && testState.timed &&
+                visible(document.querySelector('.sticky-actions button.primary'))""")
+            assert await cdp.eval_js("""!document.querySelector('input[name=master]').value &&
+                !visible(document.querySelector('.sync-notice')) && !visible(document.querySelector('.vault-tabs')) &&
+                ![...document.querySelectorAll('[hidden]')].some(el => getComputedStyle(el).display !== 'none') &&
+                document.documentElement.scrollWidth <= 390 &&
+                ![...document.querySelectorAll('button')].some(b => visible(b) && b.textContent.startsWith('Sign out'))""")
+            report["unlockStatus"] = "Unlocked"
+            # A Russian word can wrap in the middle even when the document fits the viewport.
+            await cdp.eval_js("""press('Profile'); press('Language and theme');
+                window.setTestLocale = locale => {
+                    const selector = document.querySelector('.pref-bar select');
+                    selector.value = locale;
+                    selector.dispatchEvent(new Event('change'));
+                };
+                setTestLocale('ru'); press('Назад'); press('Назад');
+            """)
+            for width in (390, 320):
+                await cdp.send('Emulation.setDeviceMetricsOverride', {
+                    'width': width, 'height': 820, 'deviceScaleFactor': 1, 'mobile': True,
+                })
+                layout = await cdp.eval_js("""(async () => {
+                    await document.fonts.ready;
+                    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                    const h = document.querySelector('.shell-bar h1');
+                    const rect = h.getBoundingClientRect();
+                    const controls = [...document.querySelectorAll('.shell-bar button')].filter(visible);
+                    return {
+                        title: h.textContent,
+                        rows: Math.round(rect.height / parseFloat(getComputedStyle(h).lineHeight)),
+                        fits: h.scrollWidth <= h.clientWidth && document.documentElement.scrollWidth <= innerWidth,
+                        names: controls.map(b => b.ariaLabel || b.textContent.trim()),
+                        targets: controls.every(b => b.offsetHeight >= 44 && b.offsetWidth >= 44),
+                        centered: Math.abs(rect.left + rect.width / 2 - innerWidth / 2) <= 1,
+                    };
+                })()""")
+                assert layout == {'title': 'Хранилище', 'rows': 1, 'fits': True,
+                                  'names': ['Профиль', 'Заблокировать'], 'targets': True, 'centered': True}, (width, layout)
+            await cdp.send('Emulation.setDeviceMetricsOverride', {
+                'width': 390, 'height': 820, 'deviceScaleFactor': 1, 'mobile': True,
+            })
+            await cdp.eval_js("press('Профиль'); press('Язык и тема'); setTestLocale('en'); press('Back'); press('Back')")
+            report['mobileHeader'] = True
+            await cdp.eval_js("press('Profile'); press('Account'); press('Sign out on this device')")
+            await wait_until(cdp, "Even clean sign-out asks once", "document.querySelectorAll('dialog[open]').length === 1")
+            await cdp.eval_js("document.querySelector('dialog[open] button:not(.danger)').click(); press('Back'); press('Back')")
+            # 9. New login via the type picker and offline password generator
+            await cdp.eval_js("press('Add entry'); press('Website login')")
             await wait_until(
                 cdp,
                 "Entry editor rendered",
-                "(() => !!document.querySelector('input[placeholder=\"Title *\"]'))()",
+                "(() => !!document.querySelector('.form-grid > input[required]'))()",
             )
+            await cdp.eval_js("window.failOnce='save_draft'; fillField('.form-grid > input[required]', 'Draft test')")
+            await wait_until(cdp, "latest edits only in form", "document.querySelector('.operation-feedback').textContent.includes('Draft not updated')")
+            assert await cdp.eval_js("document.querySelector('.form-grid > input[required]').value === 'Draft test' && !window.savedDraft")
+            await cdp.eval_js("press('Retry saving draft')")
+            await wait_until(cdp, "draft retry reached storage", "window.savedDraft === true")
             await cdp.eval_js(
                 """(() => {
-                    const titleInp = document.querySelector('input[placeholder="Title *"]');
+                    const titleInp = document.querySelector('.form-grid > input[required]');
                     titleInp.value = 'Альфа Почта — Synthetic';
                     titleInp.dispatchEvent(new Event('input'));
                     const editorInputs = [...document.querySelectorAll('.form-grid input[type="text"]')];
@@ -643,19 +641,19 @@ async def run_e2e(
                     return !document.querySelector('dialog[open]') && pwInp && pwInp.value === {json.dumps(canary_pw)};
                 }})()""",
             )
-            await cdp.eval_js(
-                """(() => {
-                    const saveBtn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Save');
-                    saveBtn.click();
-                })()"""
-            )
+            await cdp.eval_js("window.failOnce='save_draft_entry'; press('Save')")
+            await wait_until(cdp, "entry rejected, draft confirmed", "document.querySelector('.operation-feedback').textContent.includes('Your draft is saved')")
+            assert await cdp.eval_js(f"""document.querySelector('.form-grid input[type=password]').value === {json.dumps(canary_pw)} &&
+                !document.querySelector('.entry-row') && testState.pending === 0 && testState.seq === 0 &&
+                [...document.querySelectorAll('button')].some(b => visible(b) && b.textContent === 'Retry saving' && !b.disabled)""")
+            await cdp.eval_js("press('Retry saving')")
+            report["editorFailureRecovery"] = True
             synced_status = await wait_until(
                 cdp,
                 "Entry saved and synced to Worker (Seq: 1, Outbox: 0)",
                 """(() => {
-                    const t = document.querySelector('p.muted')?.textContent || '';
                     const rows = document.querySelectorAll('ul.list li.entry-row').length;
-                    return (rows >= 1 && t.includes('Outbox: 0') && !t.includes('Seq: 0')) ? t : '';
+                    return rows === 1 && testState.pending === 0 && testState.seq >= 1 && !visible(document.querySelector('.sync-notice'));
                 })()""",
             )
             report["syncedStatus"] = synced_status
@@ -704,19 +702,54 @@ async def run_e2e(
             assert mask_check == {"maskedBefore": True, "revealedAfter": True, "maskedAgain": True}, mask_check
             report["detailMaskCheck"] = mask_check
 
-            # 12. Local Diagnostics panel (R5: zero canary secrets!)
-            await cdp.eval_js(
-                """(() => {
-                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Diagnostics');
-                    btn.click();
-                })()"""
-            )
+            # B27: hold a synthetic clipboard write, reject, retry, and leave the card.
+            assert await cdp.eval_js("""(() => {
+                const row = [...document.querySelectorAll('.detail-row')].find(r => r.querySelector('.detail-label').textContent === 'Password');
+                window.copyTest = [...row.querySelectorAll('button')].find(b => b.textContent === 'Copy');
+                copyTest.click();
+                return testWrites === 1 && document.querySelector('.operation-feedback').textContent === 'Copying…';
+            })()""")
+            await cdp.eval_js("refuseWrite()")
+            await wait_until(cdp, "clipboard rejection", "document.querySelector('.operation-feedback').textContent.includes('Could not copy')")
+            await cdp.eval_js("press('Retry'); completeWrite()")
+            await wait_until(cdp, "confirmed copy hint", "document.querySelector('.operation-feedback').textContent.includes('Password copied')")
+            assert await cdp.eval_js("testWrites === 2 && document.querySelector('.detail-row .detail-val') !== null && copyTest.closest('.detail-row').querySelector('.detail-val').textContent === '••••••••••••'")
+            # History appears only after a different saved password, never after typing alone.
+            assert await cdp.eval_js("!document.querySelector('.password-history-open')")
+            await cdp.eval_js("press('Edit')")
+            await wait_until(cdp, "edit login", "visible(document.querySelector('.form-grid input[type=password]'))")
+            await cdp.eval_js("fillField('.form-grid input[type=password]', crypto.randomUUID()); press('Save')")
+            await wait_until(cdp, "replacement committed", "!document.querySelector('.form-grid') && testState.seq >= 2 && !testState.pending")
+            await cdp.eval_js("document.querySelector('li.entry-row button').click()")
+            await wait_until(cdp, "password history button", "visible(document.querySelector('.password-history-open'))")
+            await cdp.eval_js("press('Password history')")
+            assert await cdp.eval_js(f"""(() => {{
+                const panel = document.querySelector('.password-history-panel');
+                const old = {json.dumps(canary_pw)};
+                if (!visible(panel) || !panel.querySelector('time').textContent || panel.textContent.includes(old)) return false;
+                panel.querySelector('button').click();
+                if (!panel.textContent.includes(old)) return false;
+                press('Password history');
+                return !visible(panel) && !panel.textContent.includes(old) && testWrites === 2;
+            }})()""")
+            report["passwordHistory"] = True
+            await cdp.eval_js("press('Close')")
+            assert await cdp.eval_js("testWrites === 2 && document.querySelector('.operation-feedback').textContent === ''")
+            report["confirmedCopy"] = True
+            await cdp.eval_js("press('Recent'); fillField('input[type=search]', 'not-present')")
+            await wait_until(cdp, "recent tab filters the query", "!document.querySelector('li.entry-row') && visible(document.querySelector('[data-tab=recent][aria-pressed=true]'))")
+            await cdp.eval_js("press('Search all entries')")
+            assert await cdp.eval_js("document.querySelector('input[type=search]').value === 'not-present' && document.querySelector('[data-tab=all]').ariaPressed === 'true'")
+            await cdp.eval_js("fillField('input[type=search]', '')")
+            await wait_until(cdp, "query reset", "document.querySelectorAll('li.entry-row').length === 1")
+            # 12. Local diagnostics, without the canary
+            await cdp.eval_js("press('Profile'); press('Synchronization'); press('Diagnostics')")
             diag_text = await wait_until(
                 cdp,
                 "Diagnostics panel rendered",
                 """(() => {
                     const pre = document.querySelector('.vault-shell pre');
-                    return pre && pre.textContent.includes('"mode"') ? pre.textContent : '';
+                    return pre && pre.textContent.includes('Mode: Unlocked') ? pre.textContent : '';
                 })()""",
             )
             assert canary_pw not in diag_text, "R5 VIOLATION: canary password leaked into Diagnostics UI!"
@@ -724,20 +757,28 @@ async def run_e2e(
             report["diagnosticsClean"] = True
 
             # 12b. Gate 2 Real Browser Offline Card OCR (HTML <canvas> font rendering -> PNG File -> AK0 suggestions)
-            await cdp.eval_js(
-                """(() => {
-                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Banks');
-                    btn.click();
-                })()"""
-            )
+            await cdp.eval_js("press('Close')")
+            await cdp.eval_js("press('Back'); press('Backup & Restore')")
+            await cdp.eval_js("""(() => {
+                window.holdExport = true;
+                const format = document.querySelector('.workspace select');
+                format.value = 'plaintext';
+                format.dispatchEvent(new Event('change'));
+                press('Create backup file');
+                press('Close');
+            })()""")
+            await cdp.eval_js("press('Backup & Restore'); releaseExport()")
+            assert await cdp.eval_js("!document.querySelector('.workspace').innerText.includes('Master password verification failed')"), "late export result reached a new panel"
+            await cdp.eval_js("press('Close')")
+            await cdp.eval_js("press('Banks')")
             await wait_until(
                 cdp,
                 "Bank manager rendered",
-                """(() => !!document.querySelector('input[placeholder="New bank name (EN/RU)"]'))()""",
+                """(() => !!document.querySelector('input[placeholder="Bank name"]'))()""",
             )
             await cdp.eval_js(
                 """(() => {
-                    const inp = document.querySelector('input[placeholder="New bank name (EN/RU)"]');
+                    const inp = document.querySelector('input[placeholder="Bank name"]');
                     inp.value = 'Nordic Bank';
                     const addBtn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Add bank');
                     addBtn.click();
@@ -746,17 +787,17 @@ async def run_e2e(
             await wait_until(
                 cdp,
                 "Active bank Nordic Bank saved",
-                """(() => [...document.querySelectorAll('.vault-shell input')].some(i => i.value === 'Nordic Bank'))()""",
+                """!document.querySelector('.workspace').inert &&
+                    [...document.querySelectorAll('.workspace li input')].some(i => i.value === 'Nordic Bank')""",
             )
-            await cdp.eval_js(
-                """(() => {
-                    const sels = [...document.querySelectorAll('.vault-shell select')];
-                    const newTypeSel = sels.find(s => [...s.options].some(o => o.value === 'PaymentCard' && o.textContent.startsWith('+')));
-                    newTypeSel.value = 'PaymentCard';
-                    const newBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'New entry');
-                    newBtn.click();
-                })()"""
-            )
+            await cdp.eval_js("fillField('input[placeholder=\"Bank name\"]', 'Unused'); press('Add bank')")
+            await wait_until(cdp, "two personal banks", "document.querySelectorAll('.bank-delete').length === 2 && testState.pending === 0")
+            await cdp.eval_js("""window.unusedBank = () => [...document.querySelectorAll('.workspace li')].find(x => x.querySelector('input')?.value === 'Unused');
+                unusedBank().querySelector('.bank-delete').click(); unusedBank().querySelector('.bank-delete-confirm').click()""")
+            await wait_until(cdp, "unused bank deleted", "!unusedBank() && document.querySelectorAll('.bank-delete').length === 1")
+            report["bankDeletion"] = True
+            await cdp.eval_js("press('Close')")
+            await cdp.eval_js("press('Back'); press('Add entry'); press('Payment card')")
             await wait_until(
                 cdp,
                 "Payment card editor with offline OCR input rendered",
@@ -820,9 +861,9 @@ async def run_e2e(
                         cardNumber: valAfter('Card number'),
                         expiration: valAfter('Expiration (MM/YY)'),
                         cardholder: valAfter('Cardholder'),
-                        bankSelected: valAfter('Bank (A16)') !== '',
-                        cvv: valAfter('CVV (manual)'),
-                        pin: valAfter('PIN (manual)'),
+                        bankSelected: valAfter('Bank') !== '',
+                        cvv: valAfter('CVV'),
+                        pin: valAfter('PIN'),
                     };
                 })()"""
             )
@@ -836,12 +877,7 @@ async def run_e2e(
             }
 
             # 12c. Gate 2 Real Browser WebAuthn PRF Device Auth Enrollment (A14/A15)!
-            await cdp.eval_js(
-                """(() => {
-                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Device auth');
-                    btn.click();
-                })()"""
-            )
+            await cdp.eval_js("press('Profile'); press('Device auth')")
             await wait_until(
                 cdp,
                 "Device auth enrollment form rendered on verified platform",
@@ -868,14 +904,13 @@ async def run_e2e(
             #     -> Offline Unlock with WebAuthn PRF -> Decrypt IndexedDB -> Offline Export with Device Auth!
             await cdp.eval_js(
                 """(() => {
-                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Lock');
-                    btn.click();
+                    press('Lock');
                 })()"""
             )
             await wait_until(
                 cdp,
                 "Mode: Locked after Lock click",
-                "(() => (document.querySelector('p.muted')?.textContent || '').includes('Mode: Locked') && document.querySelector('.vault-shell').hidden)()",
+                "testState.mode === 'Locked' && document.querySelector('.vault-shell').hidden && !document.querySelector('.entry-row') && !document.querySelector('[name=master]').value && testWrites === 2 && testErrors === 0",
             )
 
             # Enable TRUE browser-level Airplane Mode (offline=True) BEFORE cold reload!
@@ -894,9 +929,8 @@ async def run_e2e(
                 "Cold reload served 100% from Service Worker Cache in Airplane Mode",
                 """(() => {
                     try {
-                        const t = document.querySelector('p.muted')?.textContent || '';
-                        const daBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unlock with device auth');
-                        return document.readyState === 'complete' && t.includes('Mode: Locked') && daBtn && !daBtn.hidden;
+                        return document.readyState === 'complete' && window.testState?.mode === 'Locked' &&
+                            [...document.querySelectorAll('button')].some(b => visible(b) && b.textContent.startsWith('Unlock with device'));
                     } catch { return false; }
                 })()""",
                 timeout_sec=15.0,
@@ -904,7 +938,7 @@ async def run_e2e(
 
             await cdp.eval_js(
                 """(() => {
-                    const daBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unlock with device auth');
+                    const daBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Unlock with device authentication');
                     daBtn.click();
                 })()"""
             )
@@ -922,12 +956,7 @@ async def run_e2e(
             report["airplaneModeSwLaunchAndPrfUnlock"] = True
 
             # Verify offline Backup Export with Device Auth in Airplane Mode (A13/A14)
-            await cdp.eval_js(
-                """(() => {
-                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Backup & Restore');
-                    btn.click();
-                })()"""
-            )
+            await cdp.eval_js("press('Profile'); press('Backup & Restore')")
             await wait_until(
                 cdp,
                 "Export with device auth button visible in Backup panel",
@@ -938,8 +967,7 @@ async def run_e2e(
                     const modeSel = document.querySelector('.vault-shell .subcard select');
                     modeSel.value = 'plaintext';
                     modeSel.dispatchEvent(new Event('change'));
-                    const ackChk = document.querySelector('.vault-shell .subcard input[type="checkbox"]');
-                    ackChk.checked = true;
+                    if (modeSel.closest('.subcard').querySelector('input[type=checkbox]')) throw Error('Unexpected plaintext acknowledgement');
                     const expBtn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Export with device auth');
                     expBtn.click();
                 })()"""
@@ -956,12 +984,8 @@ async def run_e2e(
             report["offlineDeviceAuthBackupExport"] = True
 
             # Disable Device Auth while unlocked in Airplane Mode (A15: zero extra prompt!)
-            await cdp.eval_js(
-                """(() => {
-                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Device auth');
-                    btn.click();
-                })()"""
-            )
+            await cdp.eval_js("press('Close')")
+            await cdp.eval_js("press('Device auth')")
             await wait_until(
                 cdp,
                 "Disable device auth button visible",
@@ -995,25 +1019,94 @@ async def run_e2e(
                 await cdp.send("WebAuthn.removeVirtualAuthenticator", {"authenticatorId": virtual_auth_id})
 
             # 14. Sign Out cleanly so browser profile has zero leftover account profile or IDB data
-            await cdp.eval_js(
-                """(() => {
-                    const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Sign out');
-                    btn.click();
-                })()"""
-            )
-            signed_out = await wait_until(
-                cdp,
-                "Mode: SignedOut & profile cleared",
-                """(() => {
-                    const t = document.querySelector('p.muted')?.textContent || '';
-                    const prof = localStorage.getItem('pwdmngr:v1:active-profile');
-                    return (t.includes('Mode: SignedOut') && prof === null) ? t : '';
-                })()""",
-            )
-            report["signOutStatus"] = signed_out
+            await cdp.eval_js("press('Close')")
+            await cdp.eval_js("press('Account'); press('Sign out on this device')")
+            await wait_until(cdp, "one confirmation", "document.querySelectorAll('dialog[open]').length === 1")
+            await cdp.eval_js("document.querySelector('dialog[open] button.danger').click()")
+            await wait_until(cdp, "Signed out after wipe", """testState.mode === 'SignedOut' &&
+                !localStorage.getItem('pwdmngr:v1:active-profile') && visible(document.querySelector('.auth-choices'))""")
+            assert await cdp.eval_js("testErrors === 0")
+            report["signOutStatus"] = "SignedOut"
 
             # 15. Verify Worker privacy-safe logs have ZERO canary secrets (R5) when using Node E2E server
             if has_node_logs:
+                # A new account with two server records and no local profile. Fail page two once.
+                assert await cdp.eval_js("""(async () => {
+                    const r = await fetch('/__e2e/first-load', {method:'POST'});
+                    if (!r.ok) return false;
+                    const f = await r.json();
+                    window.unlockFixture = () => { fillField('[name=master]', f.password); press('Unlock'); };
+                    window.loginFixture = () => {
+                        fillField('[name=username]', f.username); fillField('[name=master]', f.password); press('Sign in');
+                    };
+                    window.earlyVault = false; window.observeFirstLoad = true;
+                    press('Sign in'); loginFixture(); return true;
+                })()"""), "local first-load fixture failed"
+                await wait_until(cdp, "interrupted pull", "document.querySelector('.operation-feedback').textContent.includes('whole vault')")
+                assert await cdp.eval_js("""!earlyVault && !localStorage.getItem('pwdmngr:v1:active-profile') &&
+                    !visible(document.querySelector('.vault-shell')) && !document.querySelector('.entry-row')""")
+                # If local profile persistence fails, even a complete download may not open.
+                await cdp.eval_js("""window.profileWriteRejected = false;
+                    const write = Storage.prototype.setItem;
+                    Storage.prototype.setItem = function(k, v) {
+                        if (k === 'pwdmngr:v1:active-profile') {
+                            Storage.prototype.setItem = write;
+                            window.profileWriteRejected = true;
+                            throw new DOMException('full', 'QuotaExceededError');
+                        }
+                        return write.call(this, k, v);
+                    };
+                    loginFixture()""")
+                await wait_until(cdp, "profile write attempted", "window.profileWriteRejected")
+                await wait_until(cdp, "profile write refused", "document.querySelector('.operation-feedback').textContent.includes('local sign-in')")
+                assert await cdp.eval_js("!visible(document.querySelector('.vault-shell')) && !localStorage.getItem('pwdmngr:v1:active-profile') && testErrors === 0")
+                report["profileWriteRefused"] = True
+                await cdp.eval_js("loginFixture()")
+                await wait_until(cdp, "first load retry", "testState.mode === 'Unlocked' && document.querySelectorAll('.entry-row').length === 2")
+                assert await cdp.eval_js("!earlyVault && testErrors === 0 && !!localStorage.getItem('pwdmngr:v1:active-profile')")
+                # Lock without discarding the editor. Own deletion must consume its durable draft.
+                await cdp.eval_js("document.querySelector('.entry-row button').click()")
+                await wait_until(cdp, "fixture detail", "!!document.querySelector('.entry-delete-confirm')")
+                await cdp.eval_js("press('Edit'); window.savedDraft = false; fillField('.form-grid > input[required]', 'Unfinished')")
+                await wait_until(cdp, "draft stored before lock", "window.savedDraft === true")
+                await cdp.eval_js("press('Lock')")
+                await wait_until(cdp, "fixture locked", "testState.mode === 'Locked' && visible(document.querySelector('[name=master]'))")
+                await cdp.eval_js("unlockFixture()")
+                await wait_until(cdp, "reopened fixture", "testState.mode === 'Unlocked' && document.querySelectorAll('.entry-row').length === 2")
+                await cdp.eval_js("document.querySelector('.entry-row button').click()")
+                await wait_until(cdp, "draft warning", "document.querySelector('.entry-delete-confirm')?.textContent === 'Delete entry and draft'")
+                await cdp.eval_js("press('Delete'); window.failOnce='delete_entry'; press('Delete entry and draft')")
+                await wait_until(cdp, "delete refused", "document.querySelector('.operation-feedback').textContent.includes('not deleted')")
+                assert await cdp.eval_js("visible(document.querySelector('.entry-delete-confirm')) && testState.drafts === 1")
+                await cdp.eval_js("press('Delete entry and draft')")
+                await wait_until(cdp, "entry and local draft removed", "document.querySelectorAll('.entry-row').length === 1 && testState.drafts === 0 && !document.querySelector('.entry-delete-confirm')")
+                report["entryAndDraftDeletion"] = True
+                await cdp.eval_js("press('Profile'); press('Banks'); fillField('input[placeholder=\"Bank name\"]','Linked'); press('Add bank')")
+                await wait_until(cdp, "linked bank created", "visible(document.querySelector('.bank-delete')) && !testState.pending")
+                await cdp.eval_js("press('Close')")
+                await cdp.eval_js("press('Back'); press('Add entry'); press('Payment card')")
+                await wait_until(cdp, "select bank in draft", "document.querySelector('.form-grid > select')?.options[1]?.textContent === 'Linked'")
+                await cdp.eval_js("""window.savedDraft = false;
+                    const bank = document.querySelector('.form-grid > select'); bank.selectedIndex = 1;
+                    bank.dispatchEvent(new Event('change', {bubbles:true}))""")
+                await wait_until(cdp, "linked untitled draft stored", "savedDraft && testState.drafts === 1")
+                await cdp.eval_js("press('Lock')")
+                await wait_until(cdp, "draft locked", "testState.mode === 'Locked' && visible(document.querySelector('[name=master]'))")
+                await cdp.eval_js("unlockFixture()")
+                await wait_until(cdp, "draft unlocked", "testState.mode === 'Unlocked' && testState.drafts === 1 && !testState.pending")
+                await cdp.eval_js("press('Profile'); press('Banks')")
+                await wait_until(cdp, "linked bank loaded", "visible(document.querySelector('.bank-delete'))")
+                await cdp.eval_js("document.querySelector('.bank-delete').click(); press('Delete bank')")
+                await wait_until(cdp, "draft prevents bank deletion", "document.querySelector('.operation-feedback').textContent.includes('draft on this device')")
+                assert await cdp.eval_js("testState.drafts === 1 && visible(document.querySelector('.bank-delete')) && testErrors === 0")
+                await cdp.eval_js("press('Close')")
+                await cdp.eval_js("press('Back')")
+                report["linkedDraftBlocksBankDeletion"] = True
+                await cdp.eval_js("delete window.loginFixture; delete window.unlockFixture; press('Profile'); press('Account'); press('Sign out on this device')")
+                await wait_until(cdp, "fixture sign out", "visible(document.querySelector('dialog[open] button.danger'))")
+                await cdp.eval_js("document.querySelector('dialog[open] button.danger').click()")
+                await wait_until(cdp, "fixture closed", "testState.mode === 'SignedOut' && !localStorage.getItem('pwdmngr:v1:active-profile')")
+                report["firstLoadInterruptedAndRetried"] = True
                 logs_resp = fetch_json(f"{app_url}/__e2e/logs")
                 logs_json = json.dumps(logs_resp)
                 assert len(logs_resp["logs"]) >= 3, f"Expected >= 3 Worker logs, got {len(logs_resp['logs'])}"

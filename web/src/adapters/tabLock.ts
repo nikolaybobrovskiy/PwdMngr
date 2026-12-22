@@ -6,6 +6,7 @@
 
 export interface ExclusiveLockHandle {
   readonly acquired: boolean;
+  readonly unavailable?: boolean;
   release(): void;
 }
 
@@ -16,8 +17,8 @@ export interface ExclusiveLockProvider {
 const DEFAULT_LOCK_NAME = "pwdmngr:active-unlocked-session";
 
 export function tryAcquireExclusiveUnlockLock(lockName = DEFAULT_LOCK_NAME): Promise<ExclusiveLockHandle> {
-  if (typeof navigator === "undefined" || !("locks" in navigator)) {
-    return Promise.resolve({ acquired: true, release() {} });
+  if (typeof navigator === "undefined" || !navigator.locks?.request) {
+    return Promise.resolve({ acquired: false, unavailable: true, release() {} });
   }
   return new Promise((resolve) => {
     let releaseFn: (() => void) | null = null;
@@ -42,7 +43,7 @@ export function tryAcquireExclusiveUnlockLock(lockName = DEFAULT_LOCK_NAME): Pro
         });
       })
       .catch(() => {
-        resolve({ acquired: false, release() {} });
+        resolve({ acquired: false, unavailable: true, release() {} });
       });
   });
 }

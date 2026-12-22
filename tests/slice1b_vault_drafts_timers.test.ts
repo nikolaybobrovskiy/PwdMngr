@@ -157,6 +157,148 @@ function makeDraft(
   };
 }
 
+for (const kind of ["WebsiteLogin", "Password"] as const) {
+  test(`B8 history: ${kind} keeps the two replaced values atomically, through sync and backups`, async () => {
+    const h = await createTestHarness();
+    try {
+      const a = await h.bootstrapDevice("history A");
+      const b = await h.bootstrapDevice("history B", a.vaultKeyB64, a.accountId);
+      a.rt.setOnline(false);
+      const field = kind === "Password" ? "password" : "website";
+      const values = Array.from({ length: 4 }, () => crypto.randomUUID());
+      const payload = (value: string): vault_domain_VaultEntryPayload => ({
+        schemaVersion: 1, entryType: kind, title: "Offline login", favorite: false,
+        ...(kind === "Password" ? { password: { username: "", notes: "", password: value } }
+          : { website: { url: "", username: "", email: "", notes: "", password: value } }),
+      });
+      const initial = makeDraft(h.clientCore, payload(values[0]));
+      assert.equal((await a.rt.saveLocalDraft(initial)).ok, true);
+      const create = await a.rt.saveDraftEntry({ draft: initial });
+      if (!create.ok) throw new Error("creation failed");
+      const id = create.entryId;
+      const read = async (dev = a) => {
+        const detail = await dev.rt.openEntryDetail(id);
+        if (!detail) throw new Error("missing saved entry");
+        return detail.entry;
+      };
+      const history = (p: vault_domain_VaultEntryPayload) => p[field]?.passwordHistory ?? [];
+      assert.equal(history((await read()).payload).length, 0);
+      const changes: string[] = [];
+      for (let index = 1; index <= 3; index++) {
+        const saved = await read();
+        // A form or an old client can omit history. The saved version, not the draft, owns it.
+        const draft = makeDraft(h.clientCore, payload(values[index]), {
+          targetEntryId: id, baseServerVersion: saved.changeSeq,
+        });
+        assert.equal((await a.rt.saveLocalDraft(draft)).ok, true);
+        assert.equal(history((await read()).payload).length, Math.min(2, index - 1));
+        if (index === 2) {
+          const original = a.store.commitGuardedLocalSave;
+          a.store.commitGuardedLocalSave = async () => { throw new DOMException("full", "QuotaExceededError"); };
+          try {
+            assert.equal((await a.rt.saveDraftEntry({ draft })).ok, false);
+          } finally {
+            a.store.commitGuardedLocalSave = original;
+          }
+          assert.equal(history((await read()).payload).length, 1);
+          assert.equal((await read()).payload[field]?.password === values[1], true);
+        }
+        h.advanceMs(60_000);
+        const at = new Date(h.getNowMs()).toISOString().replace(".000Z", "Z");
+        changes.push(at);
+        assert.ok((await a.rt.saveDraftEntry({ draft, nowUtc: at })).ok);
+        const next = history((await read()).payload);
+        assert.equal(next.length, Math.min(2, index), "retain changed values only after a committed save");
+        assert.equal(next[0].value === values[index - 1], true);
+        assert.equal(Date.parse(next[0].replacedAt), Date.parse(at));
+      }
+      const latest = await read();
+      const unchanged = makeDraft(h.clientCore, { ...payload(values[3]), title: "Renamed" }, {
+        targetEntryId: id, baseServerVersion: latest.changeSeq,
+      });
+      h.advanceMs(60_000);
+      assert.ok((await a.rt.saveLocalDraft(unchanged)).ok);
+      assert.ok((await a.rt.saveDraftEntry({ draft: unchanged })).ok);
+      function check(p: vault_domain_VaultEntryPayload) {
+        const prev = history(p);
+        assert.equal(prev.length, 2);
+        assert.ok(prev[0].value === values[2] && prev[1].value === values[1]);
+        assert.deepEqual(prev.map(x => Date.parse(x.replacedAt)), [Date.parse(changes[2]), Date.parse(changes[1])]);
+      }
+      check((await read()).payload);
+      assert.equal(a.rt.searchVault({ searchText: values[2] }).items.length, 0);
+      assert.ok(!JSON.stringify(await a.store.readOutbox(30)).includes(values[2]));
+      assert.ok(!JSON.stringify(await a.rt.getDiagnosticsSnapshot()).includes(values[2]));
+      const plain = a.rt.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true });
+      if (!plain.ok) throw new Error("plaintext export failed");
+      const restored = await a.rt.validateBackupOffline({ fileJson: plain.exported.fileJson });
+      if (!restored.ok) throw new Error("plaintext validation failed");
+      check(restored.backup.entries[0].payload);
+      const reencoded = h.clientCore.validateAndEncodeVaultEntry(restored.backup.entries[0].payload, {}, restored.backup.entries[0].payload);
+      if (!reencoded.ok) throw new Error("restore staging rejected a valid entry");
+      check(JSON.parse(reencoded.value));
+      const invalid = JSON.parse(plain.exported.fileJson);
+      const prev = invalid.entries[0].payload[field].passwordHistory;
+      prev.push(prev[0]);
+      assert.equal(h.clientCore.validateVaultBackupPlaintext(JSON.stringify(invalid)).ok, false);
+      const key = h.clientCore.generateNewVaultKey(), salt = h.clientCore.generateNewKdfSalt();
+      if (!key.ok || !salt.ok) throw new Error("fixture initialization failed");
+      const enc = h.clientCore.exportVaultBackupEncrypted([await read()], [], 1, 0, 0, changes[2], key.value, salt.value, 32768, 3, 1);
+      if (!enc.ok) throw new Error("encrypted export failed");
+      assert.ok(!enc.value.fileJson.includes(values[2]));
+      const opened = h.clientCore.validateVaultBackupEncrypted(enc.value.fileJson, key.value);
+      if (!opened.ok) throw new Error("encrypted validation failed");
+      check(opened.value.entries[0].payload);
+      a.rt.setOnline(true);
+      a.rt.triggerSyncNow();
+      await a.rt.whenIdle();
+      b.rt.triggerSyncNow();
+      await b.rt.whenIdle();
+      check((await read(b)).payload);
+      b.rt.lock();
+      assert.equal(await b.rt.openEntryDetail(id), null);
+      b.rt.unlockWithVaultKey(b.vaultKeyB64);
+      await b.rt.hydrateUnlockedCache();
+      check((await read(b)).payload);
+      assert.ok(!JSON.stringify(h.logs).includes(values[2]));
+    } finally { h.close(); }
+  });
+}
+
+test("B8 history: website without a password, clearing and restoring a value, imported v1 and stale draft fields", async () => {
+  const h = await createTestHarness();
+  try {
+    const dev = await h.bootstrapDevice("history C");
+    dev.rt.setOnline(false);
+    const first = crypto.randomUUID();
+    const other = crypto.randomUUID();
+    let target: string | null = null;
+    for (const [value, expected] of [["", 0], [first, 0], ["", 1], [other, 1]] as const) {
+      const draft = makeDraft(h.clientCore, {
+        schemaVersion: 1, entryType: "WebsiteLogin", title: "Optional field", favorite: false,
+        website: { url: "", username: "", email: "", notes: "", password: value,
+          passwordHistory: [{ value: crypto.randomUUID(), replacedAt: "2025-01-01T00:00:00Z" }] },
+      }, { targetEntryId: target });
+      assert.ok((await dev.rt.saveLocalDraft(draft)).ok);
+      const result = await dev.rt.saveDraftEntry({ draft });
+      if (!result.ok) throw new Error("save failed");
+      target = result.entryId;
+      const entry = await dev.rt.openEntryDetail(target);
+      if (!entry) throw new Error("entry missing");
+      const records = entry.entry.payload.website?.passwordHistory ?? [];
+      assert.equal(records.length, expected);
+      if (expected) assert.ok(records[0].value === first);
+      if (!expected) {
+        const snapshot = dev.rt.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true });
+        if (!snapshot.ok) throw new Error("export failed");
+        assert.ok(!snapshot.exported.fileJson.includes("passwordHistory"));
+        assert.ok((await dev.rt.validateBackupOffline({ fileJson: snapshot.exported.fileJson })).ok);
+      }
+      h.advanceMs(1000);
+    }
+  } finally { h.close(); }
+});
+
 test("Slice 1B: All 7 entry types + A16 bank rename/archive/restore & offline card-link race + safe URL", async () => {
   const h = await createTestHarness();
   try {
@@ -795,6 +937,10 @@ test("Slice 1B: Encrypted drafts + A25 outdated draft + mid-confirm race + A26 d
       acknowledgedServerVersion: 3,
     });
     assert.equal(confirmedOverwrite.ok, true);
+    const versions = (await devA.rt.openEntryDetail(entryId))?.entry.payload.password?.passwordHistory;
+    assert.equal(versions?.length, 2);
+    assert.ok(versions?.[0].value === editB2.entry.password?.password);
+    assert.ok(versions?.[1].value === editB1.entry.password?.password);
     assert.equal((await devA.store.listDrafts()).length, 0);
     devA.rt.triggerSyncNow();
     await devA.rt.whenIdle();

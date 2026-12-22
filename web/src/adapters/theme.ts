@@ -53,6 +53,12 @@ export class ThemeController {
       ((resolved) => {
         if (typeof document !== "undefined") {
           document.documentElement.dataset.theme = resolved;
+          const surface = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+          if (surface) {
+            for (const meta of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) {
+              meta.content = surface;
+            }
+          }
         }
       });
 

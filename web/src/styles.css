@@ -1,36 +1,9 @@
 @import "./themes/light.css";
 @import "./themes/dark.css";
+@import "./ui/shell.css";
 
 :root {
-  color-scheme: light dark;
-  --bg: #f8fafc;
-  --surface: #ffffff;
-  --border: #cbd5e1;
-  --text: #0f172a;
-  --muted: #475569;
-  --accent: #1d4ed8;
-  --accent-text: #ffffff;
-  --danger: #b91c1c;
-  --ok: #15803d;
-  --warn-bg: #fef3c7;
-  --warn-border: #d97706;
   accent-color: var(--accent);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: #0f172a;
-    --surface: #1e293b;
-    --border: #334155;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --accent: #60a5fa;
-    --accent-text: #0f172a;
-    --danger: #f87171;
-    --ok: #4ade80;
-    --warn-bg: #451a03;
-    --warn-border: #f59e0b;
-  }
 }
 
 * {
@@ -43,7 +16,7 @@
 
 body {
   margin: 0;
-  font-family: system-ui, -apple-system, sans-serif;
+  font-family: Onest, system-ui, -apple-system, sans-serif;
   background: var(--bg);
   color: var(--text);
   line-height: 1.5;
@@ -55,22 +28,26 @@ h1, h2, h3, p {
 
 .shell,
 .vault-shell {
-  max-width: 56rem;
+  max-width: 42rem;
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr);
   margin: 0 auto;
   display: grid;
   gap: 1rem;
 }
 
 .shell {
-  padding: 1.25rem;
+  padding: max(1rem, env(safe-area-inset-top)) clamp(1rem, 6.15vw, 2rem) max(1.5rem, env(safe-area-inset-bottom));
+  overflow-wrap: anywhere;
 }
 
 .card {
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 0.75rem;
-  padding: 1rem 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  padding: 1rem;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.75rem;
 }
 
@@ -117,10 +94,13 @@ h1, h2, h3, p {
 input:not([type="checkbox"]):not([type="range"]),
 select,
 textarea {
-  padding: 0.5rem 0.75rem;
+  padding: 0.75rem 0.9rem;
+  min-height: 48px;
+  min-width: 0;
+  max-width: 100%;
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
-  background: var(--bg);
+  border-radius: 0.85rem;
+  background: var(--surface);
   color: var(--text);
   font: inherit;
   flex: 1 1 12rem;
@@ -132,8 +112,11 @@ textarea {
 }
 
 button {
-  padding: 0.45rem 0.85rem;
-  border-radius: 0.5rem;
+  padding: 0.65rem 0.9rem;
+  min-height: 44px;
+  min-width: 0;
+  font: inherit;
+  border-radius: 0.85rem;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
@@ -147,6 +130,7 @@ button:disabled {
 }
 
 button.primary {
+  min-height: 52px;
   background: var(--accent);
   color: var(--accent-text);
   border-color: transparent;
@@ -213,7 +197,7 @@ button.danger {
 
 .detail-row {
   display: grid;
-  grid-template-columns: 9rem 1fr auto;
+  grid-template-columns: minmax(6rem, 9rem) minmax(0, 1fr) auto;
   gap: 0.5rem;
   align-items: center;
   border-bottom: 1px solid var(--border);
@@ -250,6 +234,8 @@ button.danger {
 }
 
 .modal-dialog {
+  max-height: 90dvh;
+  overflow-y: auto;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);

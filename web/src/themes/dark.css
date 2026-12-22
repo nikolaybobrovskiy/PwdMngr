@@ -1,15 +1,18 @@
 /* PwdMngr Dark Theme — single-file CSS variable theme (zero component changes required) */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0f172a;
-  --surface: #1e293b;
-  --border: #334155;
-  --text: #f1f5f9;
-  --muted: #94a3b8;
-  --accent: #60a5fa;
-  --accent-text: #0f172a;
-  --danger: #f87171;
-  --ok: #4ade80;
-  --warn-bg: #451a03;
-  --warn-border: #f59e0b;
+  --bg: #181a1d;
+  --surface: #24282c;
+  --border: #626d70;
+  --line: #3a4145;
+  --text: #f2f4f4;
+  --muted: #bfc6c8;
+  --accent: #8edbb9;
+  --accent-text: #0c3026;
+  --tint: #293d37;
+  --track: #2b3034;
+  --danger: #ffaba2;
+  --ok: var(--accent);
+  --warn-bg: #3e3022;
+  --warn-border: #ffcc91;
 }

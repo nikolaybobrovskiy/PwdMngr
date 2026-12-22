@@ -91,18 +91,24 @@ export function renderBackupRestorePanel(opts: {
   );
 
   const modeSelect = document.createElement("select");
+  modeSelect.setAttribute("aria-label", i18n.getLocale() === "ru" ? "Формат резервной копии" : "Backup format");
+  const optChoose = document.createElement("option");
+  optChoose.value = "";
+  optChoose.textContent = i18n.getLocale() === "ru" ? "Выберите формат" : "Choose a format";
   const optEnc = document.createElement("option");
   optEnc.value = "encrypted";
-  optEnc.textContent = i18n.t("exportEncryptedMode");
+  optEnc.textContent = i18n.getLocale() === "ru" ? "С паролем" : "With password";
   const optPlain = document.createElement("option");
   optPlain.value = "plaintext";
-  optPlain.textContent = i18n.t("exportPlaintextMode");
-  modeSelect.append(optEnc, optPlain);
+  optPlain.textContent = i18n.getLocale() === "ru" ? "Без пароля" : "Without password";
+  modeSelect.append(optChoose, optEnc, optPlain);
+  modeSelect.value = "";
 
   const masterPwInput = el("input", {
     type: "password",
     placeholder: i18n.t("freshMasterPasswordLabel"),
   });
+  masterPwInput.setAttribute("aria-label", i18n.t("freshMasterPasswordLabel"));
 
   // Encrypted A41 double-entry password fields + 5-segment strength bar
   const encFields = el("div", { className: "form-grid" });
@@ -114,6 +120,8 @@ export function renderBackupRestorePanel(opts: {
     type: "password",
     placeholder: i18n.t("backupFilePasswordConfirmLabel"),
   });
+  filePw1.setAttribute("aria-label", i18n.t("backupFilePasswordLabel"));
+  filePw2.setAttribute("aria-label", i18n.t("backupFilePasswordConfirmLabel"));
   const meterWrap = el("div", { className: "strength-meter" });
   const segments: HTMLElement[] = [];
   for (let i = 0; i < 5; i++) {
@@ -127,15 +135,13 @@ export function renderBackupRestorePanel(opts: {
   filePw2.addEventListener("input", checkPw);
   encFields.append(filePw1, filePw2, meterWrap, policyMsg);
 
-  // Plaintext explicit warning checkbox
-  const plainFields = el("label", { className: "checkbox-row" });
-  const plainAck = el("input", { type: "checkbox" });
-  plainFields.append(plainAck, el("span", { text: i18n.t("plaintextWarningText") }));
+  const plainFields = el("p", { className: "banner-warn", text: i18n.t("plaintextWarningText") });
   plainFields.hidden = true;
+  encFields.hidden = true;
 
   modeSelect.addEventListener("change", () => {
     const isPlain = modeSelect.value === "plaintext";
-    encFields.hidden = isPlain;
+    encFields.hidden = modeSelect.value !== "encrypted";
     plainFields.hidden = !isPlain;
   });
 
@@ -146,8 +152,9 @@ export function renderBackupRestorePanel(opts: {
     const daExportBtn = el("button", { text: i18n.t("exportWithDeviceAuthBtn") });
     daExportBtn.addEventListener("click", () => {
       exportStatus.textContent = "";
+      if (!modeSelect.value) return;
       if (modeSelect.value === "plaintext") {
-        opts.onExportPlaintextWithDeviceAuth?.(plainAck.checked);
+        opts.onExportPlaintextWithDeviceAuth?.(true);
       } else {
         opts.onExportEncryptedWithDeviceAuth?.(filePw1.value, filePw2.value);
       }
@@ -166,11 +173,15 @@ export function renderBackupRestorePanel(opts: {
     opts.onConfirmSaved();
   });
   confirmBox.append(confirmBtn);
+  const notSavedBtn = el("button", { text: i18n.getLocale() === "ru" ? "Нет или не уверен" : "No or not sure" });
+  notSavedBtn.addEventListener("click", () => { confirmBox.hidden = true; });
+  confirmBox.append(notSavedBtn);
 
   exportBtn.addEventListener("click", () => {
     exportStatus.textContent = "";
+    if (!modeSelect.value) return;
     if (modeSelect.value === "plaintext") {
-      opts.onExportPlaintext(masterPwInput.value, plainAck.checked);
+      opts.onExportPlaintext(masterPwInput.value, true);
     } else {
       opts.onExportEncrypted(masterPwInput.value, filePw1.value, filePw2.value);
     }
@@ -192,14 +203,28 @@ export function renderBackupRestorePanel(opts: {
   valBox.append(el("h3", { text: i18n.t("validateSectionTitle") }));
 
   const fileInput = el("input", { type: "file" });
+  fileInput.setAttribute("aria-label", i18n.t("chooseBackupFile"));
   fileInput.accept = ".json,application/json";
   let loadedFileJson = "";
   let validatedBackup: backup_format_ValidatedBackup | null = null;
+  let fileGeneration = 0;
+  let headerPending: number | null = null;
+  let validationPending: number | null = null;
+  let restoreGeneration: number | null = null;
+  let queuedHeader = false;
+  let canRestoreOnline = opts.canRestoreOnline;
+  const requestHeader = () => {
+    if (!loadedFileJson) return;
+    if (headerPending !== null) { queuedHeader = true; return; }
+    headerPending = fileGeneration;
+    opts.onInspectBackup(loadedFileJson);
+  };
 
   const decryptPwInput = el("input", {
     type: "password",
     placeholder: i18n.t("backupDecryptPasswordLabel"),
   });
+  decryptPwInput.setAttribute("aria-label", i18n.t("backupDecryptPasswordLabel"));
   decryptPwInput.hidden = true;
 
   const validateBtn = el("button", { text: i18n.t("validateOfflineBtn") });
@@ -208,6 +233,8 @@ export function renderBackupRestorePanel(opts: {
   const valError = el("p", { className: "banner-warn", text: "" });
 
   fileInput.addEventListener("change", async () => {
+    const generation = ++fileGeneration;
+    queuedHeader = false;
     valStatus.textContent = "";
     valError.textContent = "";
     validatedBackup = null;
@@ -216,15 +243,25 @@ export function renderBackupRestorePanel(opts: {
     decryptPwInput.hidden = true;
     restoreBox.hidden = true;
     a18Box.hidden = true;
+    lossAck.checked = false;
+    restoreMasterPw.value = "";
+    decryptPwInput.value = "";
     const f = fileInput.files?.[0];
     if (!f) return;
-    loadedFileJson = await f.text();
-    opts.onInspectBackup(loadedFileJson);
+    try {
+      const text = await f.text();
+      if (generation !== fileGeneration) return;
+      loadedFileJson = text;
+      requestHeader();
+    } catch {
+      if (generation === fileGeneration) valError.textContent = i18n.translateError("invalid_json");
+    }
   });
 
   validateBtn.addEventListener("click", () => {
     valError.textContent = "";
-    if (!loadedFileJson) return;
+    if (!loadedFileJson || validationPending !== null || validateBtn.hidden) return;
+    validationPending = fileGeneration;
     opts.onValidateBackup(
       loadedFileJson,
       decryptPwInput.hidden ? undefined : decryptPwInput.value,
@@ -234,6 +271,7 @@ export function renderBackupRestorePanel(opts: {
   // Restore confirmation block (shown ONLY after offline validation succeeds)
   const restoreBox = el("div", { className: "conflict-banner" });
   restoreBox.hidden = true;
+  restoreBox.append(el("h3", { text: i18n.getLocale() === "ru" ? "Восстановление" : "Restore" }));
   restoreBox.append(el("p", { className: "banner-warn", text: i18n.t("restoreLossWarning") }));
   const lossLabel = el("label", { className: "checkbox-row" });
   const lossAck = el("input", { type: "checkbox" });
@@ -242,12 +280,14 @@ export function renderBackupRestorePanel(opts: {
     type: "password",
     placeholder: i18n.t("freshMasterPasswordLabel"),
   });
+  restoreMasterPw.setAttribute("aria-label", i18n.t("freshMasterPasswordLabel"));
   const restoreBtn = el("button", { className: "danger", text: i18n.t("restoreOnlineBtn") });
   const restoreOfflineNote = el("p", {
     className: "muted",
     text: i18n.t("err_offline_restore_not_allowed"),
   });
   const applyCanRestoreOnline = (canRestore: boolean) => {
+    canRestoreOnline = canRestore;
     lossLabel.hidden = !canRestore;
     restoreMasterPw.hidden = !canRestore;
     restoreBtn.hidden = !canRestore;
@@ -255,7 +295,8 @@ export function renderBackupRestorePanel(opts: {
   };
   applyCanRestoreOnline(opts.canRestoreOnline);
   restoreBtn.addEventListener("click", () => {
-    if (!validatedBackup) return;
+    if (!validatedBackup || !canRestoreOnline || !lossAck.checked || !restoreMasterPw.value) return;
+    restoreGeneration = fileGeneration;
     opts.onRestoreOnline(validatedBackup, lossAck.checked, restoreMasterPw.value);
   });
   restoreBox.append(lossLabel, restoreMasterPw, restoreBtn, restoreOfflineNote);
@@ -275,6 +316,7 @@ export function renderBackupRestorePanel(opts: {
     opts.onCancelRestore();
   });
   a18ForceBtn.addEventListener("click", () => {
+    if (!canRestoreOnline || !validatedBackup || !lossAck.checked || !restoreMasterPw.value) return;
     opts.onReconfirmRestore(pendingRevision, restoreMasterPw.value);
   });
   a18Row.append(a18CancelBtn, a18ForceBtn);
@@ -324,9 +366,16 @@ export function renderBackupRestorePanel(opts: {
       filePw1.value = "";
       filePw2.value = "";
       masterPwInput.value = "";
+      modeSelect.value = "";
+      encFields.hidden = true;
+      plainFields.hidden = true;
       confirmBox.hidden = false;
     },
     showHeaderInfo(header) {
+      const generation = headerPending;
+      headerPending = null;
+      if (queuedHeader) { queuedHeader = false; requestHeader(); }
+      if (generation === null || generation !== fileGeneration) return;
       if (header.kind === "Invalid") {
         valError.textContent = i18n.translateError(header.code);
         decryptPwInput.hidden = true;
@@ -342,6 +391,9 @@ export function renderBackupRestorePanel(opts: {
       }
     },
     showValidationResult(res) {
+      const generation = validationPending;
+      validationPending = null;
+      if (generation === null || generation !== fileGeneration) return;
       if (!res.ok || !res.backup) {
         validatedBackup = null;
         restoreBox.hidden = true;
@@ -351,6 +403,8 @@ export function renderBackupRestorePanel(opts: {
       }
       valError.textContent = "";
       validatedBackup = res.backup;
+      lossAck.checked = false;
+      restoreMasterPw.value = "";
       valStatus.textContent = i18n.t("validatedSummary", {
         ver: res.backup.formatVersion,
         kind: i18n.t(res.backup.encrypted ? "backupKindEncrypted" : "backupKindPlaintext"),
@@ -362,23 +416,40 @@ export function renderBackupRestorePanel(opts: {
       restoreBox.hidden = false;
     },
     showRestoreResult(result) {
+      const ru = i18n.getLocale() === "ru";
+      valStatus.textContent = "";
+      valError.textContent = "";
       if (result.outcome === "Committed") {
         a18Box.hidden = true;
         restoreBox.hidden = true;
         valError.textContent = "";
-        valStatus.textContent = i18n.t("restoreSucceeded", { gen: result.newGeneration });
+        valStatus.textContent = ru
+          ? `Восстановление подтверждено сервером (поколение ${result.newGeneration}). Загрузка данных на это устройство ещё не подтверждена.`
+          : `Restore committed on the server (generation ${result.newGeneration}). Loading on this device is not yet confirmed.`;
       } else if (result.outcome === "RevisionChanged") {
+        if (restoreGeneration !== fileGeneration || !validatedBackup) {
+          a18Box.hidden = true;
+          valError.textContent = ru ? "Предыдущее восстановление требует внимания. Файл изменён; проверьте состояние операции перед продолжением." : "The previous restore needs attention. The file changed; check the operation state before continuing.";
+          return;
+        }
         pendingRevision = result.currentContentRevision;
         a18Box.hidden = false;
       } else if (result.outcome === "StillUnknown") {
         a18Box.hidden = true;
+        restoreBox.hidden = true;
+        validatedBackup = null;
         valError.textContent = i18n.t("restoreReadOnlyNotice");
       } else if (result.outcome === "AuthFailed") {
         valError.textContent = i18n.t("err_fresh_auth_failed");
       } else if (result.outcome === "DefinitivelyNotCommitted") {
         a18Box.hidden = true;
-        valStatus.textContent = i18n.t("restoreCancelled");
+        valStatus.textContent = ru ? "Эта операция восстановления не была применена." : "This restore operation was not committed.";
+      } else if (result.outcome === "Superseded") {
+        a18Box.hidden = true;
+        restoreBox.hidden = true;
+        valError.textContent = ru ? "Восстановление вытеснено другим изменением. Проверьте текущее состояние хранилища." : "This restore was superseded by another change. Check the current vault state.";
       } else if (result.outcome === "Rejected") {
+        a18Box.hidden = true;
         valError.textContent = i18n.translateError(result.code);
       }
     },
@@ -406,12 +477,21 @@ export function renderDiagnosticsPanel(opts: {
 
   wrap.append(el("p", { className: "muted", text: i18n.t("diagnosticsPrivacyNote") }));
 
-  const pre = el("pre", {
-    className: "detail-val",
-    text: JSON.stringify(snapshot, null, 2),
-  });
-  const copyBtn = el("button", { className: "primary", text: i18n.t("copyDiagnosticsBtn") });
-  copyBtn.addEventListener("click", () => opts.onCopy(JSON.stringify(snapshot, null, 2)));
-  wrap.append(pre, copyBtn);
+  const ru = i18n.getLocale() === "ru";
+  const rows = [
+    `${ru ? "Версия" : "Version"}: ${snapshot.appVersion}`,
+    `${ru ? "Режим" : "Mode"}: ${snapshot.mode}`,
+    `${ru ? "Ожидающие изменения" : "Pending changes"}: ${snapshot.outboxCount}`,
+    `${ru ? "Черновики" : "Drafts"}: ${snapshot.draftCount}`,
+    `${ru ? "Последняя активность синхронизации (не подтверждает завершение)" : "Last sync activity (does not confirm completion)"}: ${i18n.formatDate(snapshot.lastSyncAt)}`,
+  ];
+  if (snapshot.lastErrorCode) rows.push(`${ru ? "Код ошибки" : "Error code"}: ${snapshot.lastErrorCode}`);
+  wrap.append(el("pre", { className: "detail-val", text: rows.join("\n") }));
+  if (snapshot.lastErrorCode) {
+    const code = snapshot.lastErrorCode;
+    const copyBtn = el("button", { className: "primary", text: ru ? "Скопировать код ошибки" : "Copy error code" });
+    copyBtn.addEventListener("click", () => opts.onCopy(code));
+    wrap.append(copyBtn);
+  }
   return wrap;
 }

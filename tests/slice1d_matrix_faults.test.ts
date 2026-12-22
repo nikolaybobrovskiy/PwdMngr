@@ -1,3 +1,4 @@
+import { InitialLoadGate, runInitialLoad } from "../web/src/worker/initialLoad.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -59,6 +60,7 @@ const FAST_KDF: KdfParams = { memoryKib: 256, iterations: 2, parallelism: 1 };
 class FaultyAccountStore implements AccountStore {
   public readonly inner: InMemoryAccountStore;
   public failNextGuardedSave = false;
+  public failNextSaveDraft = false;
   public failPullPageOnCall = 0; // 1-based pull commit failure
   public pullCommitCalls = 0;
   public failNextWipe = false;
@@ -124,6 +126,10 @@ class FaultyAccountStore implements AccountStore {
   }
 
   saveDraft(draft: StoredDraftRecord) {
+    if (this.failNextSaveDraft) {
+      this.failNextSaveDraft = false;
+      return Promise.reject(new DOMException("Quota exceeded", "QuotaExceededError"));
+    }
     return this.inner.saveDraft(draft);
   }
 
@@ -388,6 +394,293 @@ function makeDraft(
   };
 }
 
+const deletionNote: vault_domain_VaultEntryPayload = {
+  schemaVersion: 1, entryType: "SimpleNote", title: "Local note", favorite: false, simpleNote: { body: "" },
+};
+
+test("B1: real runtime must not admit a fully transferred but unreadable entry", async () => {
+  const h = await createMatrixHarness();
+  try {
+    const sender = await h.bootstrapDevice();
+    const saved = await sender.rt.saveDraftEntry({ draft: makeDraft(h.clientCore, deletionNote, h.isoNow()) });
+    if (!saved.ok) throw new Error("fixture save failed");
+    const gate = new InitialLoadGate();
+    const receiver = await h.bootstrapDevice({ accountId: sender.accountId });
+    gate.begin(receiver.rt);
+    const result = await runInitialLoad(receiver.rt, gate);
+    assert.equal((await receiver.store.listEntries()).length, 1);
+    assert.equal(result.ok, false, "sync completed but the entry could not be opened");
+    assert.equal(receiver.rt.isUnlockedInMemory(), false);
+    const retry = await h.bootstrapDevice({ accountId: sender.accountId, vaultKeyB64: sender.vaultKeyB64 });
+    gate.begin(retry.rt);
+    assert.ok((await runInitialLoad(retry.rt, gate)).ok);
+    assert.ok(await retry.rt.openEntryDetail(saved.entryId));
+  } finally { h.close(); }
+});
+
+test("B7: local deletion consumes all and only drafts targeting the deleted entry", async () => {
+  const h = await createMatrixHarness();
+  try {
+    const { rt, store } = await h.bootstrapDevice();
+    const saved = await rt.saveDraftEntry({ draft: makeDraft(h.clientCore, deletionNote, h.isoNow()) });
+    if (!saved.ok) throw new Error("seed save failed");
+    const { entryId } = saved;
+    rt.setOnline(false);
+    const unrelated = makeDraft(h.clientCore, deletionNote, h.isoNow(), { draftId: entryId });
+    for (const draft of [unrelated, ...[1, 2].map(() => makeDraft(h.clientCore, deletionNote, h.isoNow(), { targetEntryId: entryId }))]) {
+      assert.ok((await rt.saveLocalDraft(draft)).ok);
+    }
+    rt.deleteEntry(entryId);
+    await rt.whenIdle();
+    assert.equal((await store.getEntry(entryId))?.isDeleted, true);
+    assert.deepEqual((await store.readOutbox(10)).map(r => r.syncOp.opKind), ["DeleteEntry"]);
+    assert.deepEqual((await store.listDrafts()).map(d => d.draftId), [unrelated.draftId]);
+    assert.equal((await rt.listDraftStatuses()).length, 1);
+  } finally { h.close(); }
+});
+
+test("B7: stale confirmation, lock and quota failure preserve the entry, drafts and outbox", async () => {
+  const h = await createMatrixHarness();
+  try {
+    const { rt, store, vaultKeyB64 } = await h.bootstrapDevice();
+    const saved = await rt.saveDraftEntry({ draft: makeDraft(h.clientCore, deletionNote, h.isoNow()) });
+    if (!saved.ok) throw new Error("seed save failed");
+    const { entryId } = saved;
+    const original = await store.getEntry(entryId);
+    if (!original) throw new Error("missing seed");
+    rt.setOnline(false);
+    const draft = makeDraft(h.clientCore, deletionNote, h.isoNow(), { targetEntryId: entryId });
+    assert.ok((await rt.saveLocalDraft(draft)).ok);
+    const remove = (version: number, hasDraft: boolean) => rt.deleteSavedEntry(entryId, version, hasDraft);
+    const seq = original.changeSeq;
+    assert.equal((await remove(seq, false)).ok, false);
+    assert.equal((await remove(seq + 1, true)).ok, false);
+    store.failNextGuardedSave = true;
+    assert.deepEqual(await remove(seq, true), { ok: false, code: "local_storage_error" });
+    store.beforeGuardedSaveHook = async () => { rt.lock(); };
+    assert.deepEqual(await remove(seq, true), { ok: false, code: "vault_locked" });
+    rt.unlockWithVaultKey(vaultKeyB64);
+    await rt.hydrateUnlockedCache();
+    store.beforeGuardedSaveHook = async () => {
+      const [row] = await store.listDrafts();
+      await store.inner.saveDraft({ ...row, updatedAt: "2026-09-01T10:01:00Z" });
+    };
+    assert.equal((await remove(seq, true)).ok, false);
+    assert.deepEqual(await store.getEntry(entryId), original);
+    assert.deepEqual(await store.countLocalWork(), { outboxCount: 0, draftCount: 1 });
+    assert.deepEqual(await remove(seq, true), { ok: true });
+    assert.equal((await store.getEntry(entryId))?.isDeleted, true);
+    assert.deepEqual(await store.countLocalWork(), { outboxCount: 1, draftCount: 0 });
+    assert.equal((await remove(seq, false)).ok, false);
+  } finally { h.close(); }
+});
+
+test("B7/B11: bank write failures are per operation, and wrong-kind writes cannot replace a live row", async () => {
+  const h = await createMatrixHarness();
+  try {
+    const { rt, store } = await h.bootstrapDevice();
+    rt.setOnline(false);
+    const failOnce = store.inner.commitGuardedLocalSave.bind(store.inner);
+    let remainingFailures = 1;
+    store.inner.commitGuardedLocalSave = async (op, guard) => {
+      if (remainingFailures-- > 0) throw new DOMException("Quota exceeded", "QuotaExceededError");
+      return failOnce(op, guard);
+    };
+    const [failed, saved] = await Promise.all(["Failed", "Saved"].map(name => rt.saveBank({ name, archived: false })));
+    assert.deepEqual(failed, { ok: false, code: "local_storage_error" });
+    if (!saved.ok) throw new Error("bank save failed");
+    const note = await rt.saveDraftEntry({ draft: makeDraft(h.clientCore, deletionNote, h.isoNow()) });
+    if (!note.ok) throw new Error("note save failed");
+    const before = await store.listEntries();
+    const work = await store.readOutbox(10);
+    assert.equal((await rt.saveBank({ bankId: note.entryId, name: "Invalid", archived: false })).ok, false);
+    rt.deleteEntry(saved.bankId);
+    await rt.whenIdle();
+    assert.deepEqual(await store.listEntries(), before);
+    assert.deepEqual(await store.readOutbox(10), work);
+  } finally { h.close(); }
+});
+
+function linkedCard(bankId: string): vault_domain_VaultEntryPayload {
+  return {
+    schemaVersion: 1, entryType: "PaymentCard", title: "Synthetic card", favorite: false,
+    card: { bankId, cardholder: "", cardNumber: "", expiration: "", cvv: "", pin: "", notes: "" },
+  };
+}
+
+test("B11: require a fresh successful sync; delete by tombstone, not archive", async () => {
+  const h = await createMatrixHarness();
+  try {
+    let fail = false, checks = 0;
+    const { rt, store, accountId, vaultKeyB64 } = await h.bootstrapDevice({ customFetch: async (input, init) => {
+      if (String(input).endsWith("/api/status")) {
+        checks++;
+        if (fail) throw new Error("offline");
+      }
+      return h.fetchFn(input, init);
+    } });
+    const saved = await rt.saveBank({ name: "Unused bank", archived: false });
+    if (!saved.ok) throw new Error("seed bank failed");
+    const { bankId } = saved;
+    const row = await store.getEntry(bankId);
+    if (!row) throw new Error("missing seed bank");
+    const remove = (seq = row.changeSeq) => rt.deleteBank(bankId, seq);
+    rt.setOnline(false);
+    assert.deepEqual(await remove(), { ok: false, code: "bank_sync_required" });
+    rt.setOnline(true);
+    fail = true;
+    const priorChecks = checks;
+    assert.deepEqual(await remove(), { ok: false, code: "bank_sync_required" });
+    assert.equal(checks, priorChecks + 1);
+    fail = false;
+    assert.deepEqual(await remove(row.changeSeq + 1), { ok: false, code: "bank_changed" });
+    store.failNextGuardedSave = true;
+    assert.deepEqual(await remove(), { ok: false, code: "local_storage_error" });
+    assert.deepEqual(await store.getEntry(bankId), row);
+    assert.equal((await store.readOutbox(1)).length, 0);
+    h.setThrottlePush429(true);
+    assert.deepEqual(await remove(), { ok: true });
+    const [del] = await store.readOutbox(2);
+    assert.equal(del.syncOp.opKind, "DeleteEntry");
+    assert.equal(del.syncOp.entryId, bankId);
+    assert.equal(del.syncOp.envelope ?? null, null);
+    assert.equal((await store.getEntry(bankId))?.isDeleted, true);
+    assert.equal(rt.listManagedBanks().length, 0);
+    assert.equal((await rt.saveBank({ bankId, name: "Stale edit", archived: false })).ok, false);
+    h.setThrottlePush429(false);
+    rt.triggerSyncNow();
+    await rt.whenIdle();
+    const remote = await h.bootstrapDevice({ accountId, vaultKeyB64 });
+    remote.rt.triggerSyncNow();
+    await remote.rt.whenIdle();
+    assert.equal((await remote.store.getEntry(bankId))?.isDeleted, true);
+  } finally { h.close(); }
+});
+
+test("B11: local unfinished drafts and a freshly pulled card block deletion, including legacy archived links", async () => {
+  const h = await createMatrixHarness();
+  try {
+    const a = await h.bootstrapDevice();
+    const saved = await a.rt.saveBank({ name: "Linked bank", archived: false });
+    if (!saved.ok) throw new Error("seed bank failed");
+    const { bankId } = saved;
+    const seq = (await a.store.getEntry(bankId))!.changeSeq;
+    const remove = () => a.rt.deleteBank(bankId, seq);
+    const d = makeDraft(h.clientCore, { ...linkedCard(bankId), title: "" }, h.isoNow());
+    assert.ok((await a.rt.saveLocalDraft(d)).ok);
+    const [draft] = await a.store.listDrafts();
+    await a.rt.discardDraft(d.draftId);
+    await a.store.saveDraft(draft); // Another writer: deliberately absent from the decrypted cache.
+    assert.deepEqual(await remove(), { ok: false, code: "bank_in_use_drafts" });
+    await a.store.deleteDraft(draft.draftId);
+    const b = await h.bootstrapDevice({ accountId: a.accountId, vaultKeyB64: a.vaultKeyB64 });
+    b.rt.triggerSyncNow();
+    await b.rt.whenIdle();
+    const card = await b.rt.saveDraftEntry({ draft: makeDraft(h.clientCore, linkedCard(bankId), h.isoNow()) });
+    if (!card.ok) throw new Error("remote card failed");
+    assert.equal(await a.store.getEntry(card.entryId), null);
+    assert.deepEqual(await remove(), { ok: false, code: "bank_in_use_cards" });
+    h.advanceMs(2000);
+    assert.ok((await a.rt.saveBank({ bankId, name: "Linked bank", archived: true })).ok);
+    const archived = (await a.store.getEntry(bankId))!;
+    assert.deepEqual(await a.rt.deleteBank(bankId, archived.changeSeq), { ok: false, code: "bank_in_use_cards" });
+    assert.equal((await a.rt.openEntryDetail(card.entryId))?.bankArchived, true);
+    assert.deepEqual(await a.store.getEntry(bankId), archived);
+    assert.deepEqual(await a.store.readOutbox(1), []);
+  } finally { h.close(); }
+});
+
+test("B11: unreadable data, a late draft or lock at commit all preserve the bank", async () => {
+  const h = await createMatrixHarness();
+  try {
+    const { rt, store } = await h.bootstrapDevice();
+    const result = await rt.saveBank({ name: "Under review", archived: false });
+    if (!result.ok) throw new Error("bank failed");
+    const { bankId } = result;
+    const original = (await store.getEntry(bankId))!;
+    const remove = () => rt.deleteBank(bankId, original.changeSeq);
+    const draft = makeDraft(h.clientCore, linkedCard(bankId), h.isoNow());
+    assert.ok((await rt.saveLocalDraft(draft)).ok);
+    const [linked] = await store.listDrafts();
+    await store.saveDraft({ ...linked, envelope: { ...linked.envelope, ciphertext: "" } });
+    assert.deepEqual(await remove(), { ok: false, code: "bank_usage_unknown" });
+    await rt.discardDraft(draft.draftId);
+    store.beforeGuardedSaveHook = () => store.saveDraft(linked);
+    assert.deepEqual(await remove(), { ok: false, code: "bank_usage_unknown" });
+    assert.deepEqual(await store.listDrafts(), [linked]);
+    await rt.discardDraft(draft.draftId);
+    store.beforeGuardedSaveHook = async () => { rt.lock(); };
+    assert.deepEqual(await remove(), { ok: false, code: "vault_locked" });
+    assert.deepEqual(await store.getEntry(bankId), original);
+    assert.deepEqual(await store.readOutbox(1), []);
+  } finally { h.close(); }
+});
+
+test("B11: an already planned card cannot commit against a bank tombstoned before the write", async () => {
+  const h = await createMatrixHarness();
+  try {
+    const { rt, store } = await h.bootstrapDevice();
+    const saved = await rt.saveBank({ name: "Soon removed", archived: false });
+    if (!saved.ok) throw new Error("bank failed");
+    const { bankId } = saved;
+    const draft = makeDraft(h.clientCore, linkedCard(bankId), h.isoNow());
+    assert.ok((await rt.saveLocalDraft(draft)).ok);
+    rt.setOnline(false);
+    store.beforeGuardedSaveHook = () => store.commitPullPage([{
+      entryId: bankId, opKind: "DeleteEntry", isDeleted: true, editedAt: h.isoNow(), changeSeq: 2, envelope: null,
+    }], 2);
+    assert.deepEqual(await rt.saveDraftEntry({ draft }), { ok: false, decision: { kind: "Rejected", code: "unknown_bank" } });
+    assert.deepEqual(await store.countLocalWork(), { outboxCount: 0, draftCount: 1 });
+    assert.equal((await store.listEntries()).length, 1);
+  } finally { h.close(); }
+});
+
+test("B11: a late offline card stays readable and can be unlinked without resurrecting its bank", async () => {
+  const h = await createMatrixHarness();
+  try {
+    const a = await h.bootstrapDevice();
+    const saved = await a.rt.saveBank({ name: "Bank", archived: false });
+    if (!saved.ok) throw new Error("bank failed");
+    const { bankId } = saved;
+    const b = await h.bootstrapDevice({ accountId: a.accountId, vaultKeyB64: a.vaultKeyB64 });
+    b.rt.triggerSyncNow();
+    await b.rt.whenIdle();
+    b.rt.setOnline(false);
+    const card = await b.rt.saveDraftEntry({ draft: makeDraft(h.clientCore, linkedCard(bankId), h.isoNow()) });
+    if (!card.ok) throw new Error("offline save failed");
+    assert.deepEqual(await a.rt.deleteBank(bankId, (await a.store.getEntry(bankId))!.changeSeq), { ok: true });
+    b.rt.setOnline(true);
+    for (const dev of [b, a]) {
+      dev.rt.triggerSyncNow();
+      await dev.rt.whenIdle();
+      assert.equal((await dev.store.getEntry(bankId))?.isDeleted, true);
+      const detail = await dev.rt.openEntryDetail(card.entryId);
+      assert.equal(detail?.entry.payload.card?.bankId, bankId);
+      assert.equal(detail?.bankName, null);
+    }
+    // Never hand the user a backup containing a link that our own reader rejects.
+    const backup = a.rt.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true });
+    assert.equal(backup.ok, false, "backup must not silently contain an invalid bank link");
+    if (!backup.ok) assert.equal(backup.code, "backup_missing_bank");
+    assert.equal(a.rt.getPendingExportConfirmation(), null);
+    const fixturePass = "Aa1!" + crypto.randomUUID();
+    const enc = await a.rt.exportEncryptedBackup({ freshAuthVerified: true, filePassword: fixturePass,
+      confirmFilePassword: fixturePass, kdfWasmSource: kdfWasmBytes, kdfParams: { memoryKib: 256, iterations: 2, parallelism: 1 } });
+    assert.ok(!enc.ok && enc.code === "backup_missing_bank");
+    const entry = (await a.rt.openEntryDetail(card.entryId))!.entry;
+    h.advanceMs(2000);
+    const repair = makeDraft(h.clientCore, { ...entry.payload, card: { ...entry.payload.card!, bankId: null } },
+      h.isoNow(), { targetEntryId: entry.entryId, baseServerVersion: entry.changeSeq });
+    assert.ok((await a.rt.saveDraftEntry({ draft: repair })).ok);
+    const repaired = await a.rt.openEntryDetail(entry.entryId);
+    assert.ok(repaired?.entry.payload.card);
+    assert.equal(repaired?.entry.payload.card?.bankId ?? null, null);
+    const after = a.rt.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true });
+    assert.ok(after.ok && (await a.rt.validateBackupOffline({ fileJson: after.exported.fileJson })).ok);
+    assert.equal((await a.store.getEntry(bankId))?.isDeleted, true);
+  } finally { h.close(); }
+});
+
 test("Slice 1D [A1-A3]: Non-reentrant dispatch queue, CancelOp abort racing late reply, and post-wipe fencing", async () => {
   const h = await createMatrixHarness();
   try {
@@ -555,10 +848,21 @@ test("Slice 1D [A4/A5/A7/A24]: Single-entry delta upload, delete-before-create, 
       },
       h.isoNow(),
     );
-    await devA.rt.saveLocalDraft(quotaDraft);
+    // B27: failed local draft persistence returns a typed error, stays retryable.
+    devA.store.failNextSaveDraft = true;
+    const draftFail = await devA.rt.saveLocalDraft(quotaDraft);
+    assert.deepEqual(draftFail, { ok: false, code: "draft_storage_error" });
+    assert.equal((await devA.store.listDrafts()).length, 0, "failed draft write persists nothing");
+    assert.equal(devA.rt.getDecryptedDraft(quotaDraft.draftId), null, "failed draft not cached");
+    assert.deepEqual(await devA.rt.saveLocalDraft(quotaDraft), { ok: true });
     devA.store.failNextGuardedSave = true;
     devA.rt.setOnline(false);
-    await devA.rt.saveDraftEntry({ draft: quotaDraft });
+    const failedSave = await devA.rt.saveDraftEntry({ draft: quotaDraft });
+    // B5: a failed guarded commit MUST NOT report success.
+    assert.deepEqual(failedSave, {
+      ok: false,
+      decision: { kind: "Rejected", code: "local_storage_error" },
+    });
     assert.ok(devA.rt.notifications.includes("local_storage_error"));
     assert.equal((await devA.store.listDrafts()).length, 1, "draft preserved when IDB tx aborts before oncomplete");
     assert.equal((await devA.store.readOutbox(50)).length, 0, "outbox untouched on failed tx");
@@ -570,12 +874,16 @@ test("Slice 1D [A4/A5/A7/A24]: Single-entry delta upload, delete-before-create, 
 
     // 4. HTTP 429 throttling leaves outbox intact & backs off; subsequent retry succeeds cleanly!
     devA.rt.setOnline(true);
+    const previousSuccess = (await devA.rt.getDiagnosticsSnapshot()).lastSyncAt;
+    assert.ok(previousSuccess, "a completed exchange must record a time");
+    h.advanceMs(2000);
     h.setThrottlePush429(true);
     devA.rt.triggerSyncNow();
     await devA.rt.whenIdle();
     assert.equal((await devA.store.readOutbox(50)).length, 1, "HTTP 429 MUST leave outbox completely intact");
     assert.equal(devA.rt.getNextPollDelayMs(), 120_000, "HTTP 429 triggers polling backoff");
 
+    assert.equal((await devA.rt.getDiagnosticsSnapshot()).lastSyncAt, previousSuccess, "429 is not a successful sync");
     h.setThrottlePush429(false);
     devA.rt.triggerSyncNow();
     await devA.rt.whenIdle();
@@ -607,9 +915,12 @@ test("Slice 1D [A4/A5/A7/A24]: Single-entry delta upload, delete-before-create, 
     assert.equal((await devA.store.readOutbox(50)).length, 0);
 
     // Device B crashes while committing pull page 2 (page 1 = 100 rows commits atomically!)
+    const previousPull = (await devB.rt.getDiagnosticsSnapshot()).lastSyncAt;
+    h.advanceMs(2000);
     devB.store.failPullPageOnCall = 2;
     devB.rt.triggerSyncNow();
     await devB.rt.whenIdle();
+    assert.equal((await devB.rt.getDiagnosticsSnapshot()).lastSyncAt, previousPull, "partial pull is not a successful sync");
     const metaAfterCrash = await devB.store.getMeta();
     // Page 1 returns 100 rows ordered by change_seq ASC (entryIds[5] was updated at seq 21, skipping seq 6 -> 100th row is seq 101)
     assert.equal(metaAfterCrash.lastSeq, 101, "page 1 (100 rows) committed atomically at lastSeq=101");
@@ -620,6 +931,7 @@ test("Slice 1D [A4/A5/A7/A24]: Single-entry delta upload, delete-before-create, 
     // Resume after crash -> pulls ONLY remaining page from afterSeq=100 -> all 126 live entries present!
     devB.rt.triggerSyncNow();
     await devB.rt.whenIdle();
+    assert.notEqual((await devB.rt.getDiagnosticsSnapshot()).lastSyncAt, previousPull);
     assert.equal(devB.rt.searchVault({}).items.length, 126);
     assert.ok(devB.rt.getState().lastSeq >= 126);
   } finally {

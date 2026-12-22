@@ -1,0 +1,63 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+class Element {
+  tagName: string; children: Element[] = []; parentElement: Element | null = null;
+  hidden = false; disabled = false; value = ''; textContent = ''; className = '';
+  type = ''; placeholder = ''; autocomplete = ''; id = ''; htmlFor = '';
+  attributes: Record<string, string> = {}; listeners: Record<string, (() => void)[]> = {};
+  constructor(tag: string) { this.tagName = tag.toUpperCase(); }
+  append(...nodes: Element[]) { for (const n of nodes) { n.parentElement?.removeChild(n); n.parentElement = this; this.children.push(n); } }
+  removeChild(n: Element) { this.children = this.children.filter(x => x !== n); n.parentElement = null; }
+  setAttribute(k: string, v: string) { this.attributes[k] = v; }
+  addEventListener(k: string, fn: () => void) { (this.listeners[k] ??= []).push(fn); }
+  click() { if (!this.disabled) for (const fn of this.listeners.click ?? []) fn(); }
+  dispatch(k: string) { for (const fn of this.listeners[k] ?? []) fn(); }
+}
+(globalThis as any).document = { createElement: (tag: string) => new Element(tag) };
+const controls = () => ({ passInput: new Element('input'), authUserInput: new Element('input'), authInviteInput: new Element('input'), bootstrapBtn: new Element('button'), unlockBtn: new Element('button'), unlockDeviceAuthBtn: new Element('button'), onlineSignInBtn: new Element('button'), registerInviteBtn: new Element('button') });
+const base = { mode: 'start' as const, busy: false, online: true, allowTestBootstrap: false, deviceAuth: false };
+const all = (root: Element): Element[] => [root, ...root.children.flatMap(all)];
+const visible = (el: Element) => !el.hidden && (!el.parentElement || visible(el.parentElement));
+const find = (root: Element, text: string) => { const el = all(root).find(x => x.textContent === text && visible(x)); assert.ok(el, `visible ${text}`); return el; };
+
+test('start offers two paths without exposing inputs', async () => {
+  const { createAuthScreens } = await import('../web/src/ui/authScreens.ts');
+  const c = controls(); const ui = createAuthScreens({ ...c, i18n: { getLocale: () => 'en' } } as any);
+  ui.update(base); const root = ui.element as unknown as Element;
+  find(root, 'Sign in'); find(root, 'I have an invitation');
+  assert.equal(visible(c.passInput), false); assert.equal(visible(c.authUserInput), false);
+  assert.equal(visible(c.bootstrapBtn), false);
+});
+
+test('invite validates Unicode password and clears credentials on back', async () => {
+  const { createAuthScreens } = await import('../web/src/ui/authScreens.ts');
+  const c = controls(); const ui = createAuthScreens({ ...c, i18n: { getLocale: () => 'en' } } as any);
+  ui.update(base); const root = ui.element as unknown as Element;
+  find(root, 'I have an invitation').click();
+  c.authUserInput.value = 'person'; c.authInviteInput.value = 'invite'; c.passInput.value = 'Ёжикёжикёжик1!a';
+  const repeat = all(root).find(x => x.autocomplete === 'new-password' && x !== c.passInput)!;
+  repeat.value = c.passInput.value; repeat.dispatch('input');
+  assert.equal(ui.canRegister(), true); assert.equal(c.registerInviteBtn.disabled, false);
+  for (const [password, valid] of [['A1!' + 'x'.repeat(11), false], ['A1!' + 'x'.repeat(12), true], ['A1!' + 'x'.repeat(125), true], ['A1!' + 'x'.repeat(126), false], ['Ёжикёжикёжик1 а', false]]) {
+    c.passInput.value = String(password); repeat.value = String(password); repeat.dispatch('input'); assert.equal(ui.canRegister(), valid, `password policy: ${String(password).length}`);
+  }
+  repeat.value = 'different'; repeat.dispatch('input'); assert.equal(ui.canRegister(), false);
+  find(root, 'Back').click(); assert.equal(c.passInput.value, ''); assert.equal(c.authInviteInput.value, ''); assert.equal(repeat.value, '');
+});
+
+test('mode, busy, offline, locale and device gates update', async () => {
+  const { createAuthScreens } = await import('../web/src/ui/authScreens.ts');
+  let locale = 'en'; const c = controls(); const ui = createAuthScreens({ ...c, i18n: { getLocale: () => locale } } as any);
+  const root = ui.element as unknown as Element;
+  ui.update(base); find(root, 'Sign in').click(); find(root, 'Is this someone else’s device?');
+  c.passInput.value = 'secret'; c.authUserInput.value = 'person';
+  ui.update({ ...base, online: false }); assert.equal(c.onlineSignInBtn.disabled, true);
+  locale = 'ru'; ui.update(base); find(root, 'Это чужое устройство?');
+  ui.update({ ...base, mode: 'unlock', deviceAuth: true }); assert.equal(c.passInput.value, ''); assert.equal(visible(c.unlockDeviceAuthBtn), true);
+  ui.update({ ...base, mode: 'unlock', deviceAuth: false, busy: true }); assert.equal(visible(c.unlockDeviceAuthBtn), false); assert.equal(c.passInput.disabled, true);
+  ui.update({ ...base, mode: 'hidden' }); assert.equal(root.hidden, true);
+  ui.update({ ...base, allowTestBootstrap: true }); assert.equal(visible(c.bootstrapBtn), true);
+  assert.equal(visible(c.passInput), false);
+  c.passInput.value = 'synthetic'; ui.update({ ...base, mode: 'unlock', allowTestBootstrap: true }); assert.equal(c.passInput.value, '');
+});

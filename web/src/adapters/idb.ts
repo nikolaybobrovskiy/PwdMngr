@@ -69,11 +69,65 @@ export interface PersistedMeta {
   readonly deviceAuthEnrollment?: StoredDeviceAuthEnrollment | null;
 }
 
+export class MutationRefused extends Error {}
+
 export interface LocalSaveGuardOptions {
+  readonly checkCurrent?: () => void;
+  readonly createBank?: boolean;
+  readonly requiredBankId?: string | null;
+  readonly deleteProof?: {
+    readonly entry: StoredEntryRecord;
+    readonly drafts: readonly StoredDraftRecord[];
+  };
+  readonly bankDeleteProof?: {
+    readonly entries: readonly StoredEntryRecord[];
+    readonly drafts: readonly StoredDraftRecord[];
+    readonly lastSeq: number;
+  };
   readonly deleteDraftId?: string;
   readonly expectedServerVersion?: number | null;
   readonly requireNotDeleted?: boolean;
   readonly requireDraftExists?: boolean;
+}
+
+function requireLiveBank(bank: StoredEntryRecord | undefined): void {
+  if (!bank || bank.isDeleted || bank.opKind !== "UpsertBank") throw new MutationRefused("unknown_bank");
+}
+
+// Compare the encrypted snapshots too: two unsynced edits may share a changeSeq or timestamp.
+function sameSnapshot<T extends StoredEntryRecord | StoredDraftRecord>(a: readonly T[], b: readonly T[]): boolean {
+  // Both reads use the same store order (IDB primary key / in-memory Map insertion order).
+  return a.length === b.length && a.every((row, i) => JSON.stringify(row) === JSON.stringify(b[i]));
+}
+
+// IDs share a single key space. A stale UI action must not change a row's kind or revive a tombstone.
+function checkLocalTarget(
+  op: protocol_SyncPushOp, guard: LocalSaveGuardOptions, existing: StoredEntryRecord | undefined, meta: PersistedMeta,
+  drafts: readonly StoredDraftRecord[],
+  bankSnapshot?: { entries: readonly StoredEntryRecord[]; outboxCount: number },
+): void {
+  if (meta.generation !== op.generation || meta.pendingOp || meta.mode === "Wiping") {
+    throw new MutationRefused("edits_blocked");
+  }
+  if (op.opKind === "DeleteEntry" && guard.bankDeleteProof) {
+    const proof = guard.bankDeleteProof;
+    if (!existing || existing.isDeleted || existing.opKind !== "UpsertBank") throw new MutationRefused("bank_changed");
+    if (!bankSnapshot || bankSnapshot.outboxCount || meta.lastSeq !== proof.lastSeq ||
+        !sameSnapshot(proof.entries, bankSnapshot.entries) || !sameSnapshot(proof.drafts, drafts)) {
+      throw new MutationRefused("bank_usage_unknown");
+    }
+  } else if (op.opKind === "DeleteEntry") {
+    if (!existing || existing.isDeleted || existing.opKind !== "UpsertEntry") throw new MutationRefused("entry_changed");
+    const proof = guard.deleteProof;
+    if (proof && (!sameSnapshot([proof.entry], [existing]) ||
+        !sameSnapshot(proof.drafts, drafts.filter(d => d.targetEntryId === op.entryId)))) {
+      throw new MutationRefused("entry_changed");
+    }
+  } else if (existing && (existing.isDeleted || existing.opKind !== op.opKind)) {
+    throw new MutationRefused(op.opKind === "UpsertBank" ? "bank_changed" : "entry_changed");
+  }
+  if (guard.createBank !== undefined && guard.createBank === !!existing) throw new MutationRefused("bank_changed");
+  guard.checkCurrent?.();
 }
 
 export type LocalSaveCommitResult =
@@ -266,6 +320,13 @@ export class IdbAccountStore implements AccountStore {
       }
 
       const meta = await this.readMetaInTx(tx);
+      if (guard.requiredBankId) requireLiveBank(await reqPromise(entriesStore.get(guard.requiredBankId)));
+      const drafts = syncOp.opKind === "DeleteEntry" ? await reqPromise(draftsStore.getAll()) as StoredDraftRecord[] : [];
+      const bankSnapshot = guard.bankDeleteProof ? {
+        entries: await reqPromise(entriesStore.getAll()) as StoredEntryRecord[],
+        outboxCount: await reqPromise(tx.objectStore("outbox").count()),
+      } : undefined;
+      checkLocalTarget(syncOp, guard, existing, meta, drafts, bankSnapshot);
       const nextOutboxSeq = meta.outboxSeqCounter + 1;
       const entryRec: StoredEntryRecord = {
         entryId: syncOp.entryId,
@@ -278,6 +339,12 @@ export class IdbAccountStore implements AccountStore {
       await reqPromise(entriesStore.put(entryRec));
       const outRec: OutboxRecord = { seq: nextOutboxSeq, opId: syncOp.opId, syncOp };
       await reqPromise(tx.objectStore("outbox").put(outRec));
+      // Only a local delete consumes drafts. Pull tombstones preserve them (A26).
+      if (!guard.bankDeleteProof) {
+        for (const draft of drafts) {
+          if (draft.targetEntryId === syncOp.entryId) await reqPromise(draftsStore.delete(draft.draftId));
+        }
+      }
       if (guard.deleteDraftId) {
         await reqPromise(draftsStore.delete(guard.deleteDraftId));
       }
@@ -288,6 +355,7 @@ export class IdbAccountStore implements AccountStore {
           : prevBm;
       await this.writeMetaInTx(tx, { ...meta, outboxSeqCounter: nextOutboxSeq, backupMeta: nextBm });
       const allOut = (await reqPromise(tx.objectStore("outbox").getAll())) as OutboxRecord[];
+      guard.checkCurrent?.(); // Throw while still in the transaction so a lock rolls back every write.
       const maxSeq = allOut.reduce((m, r) => (r.seq > m ? r.seq : m), 0);
       return { ok: true, outboxCount: allOut.length, outboxMaxSeq: maxSeq };
     });
@@ -522,6 +590,9 @@ export class InMemoryAccountStore implements AccountStore {
       return { ok: false, conflict: "Outdated", currentServerVersion: existing?.changeSeq ?? 0 };
     }
 
+    if (guard.requiredBankId) requireLiveBank(this.entries.get(guard.requiredBankId));
+    const bankSnapshot = guard.bankDeleteProof ? { entries: [...this.entries.values()], outboxCount: this.outbox.size } : undefined;
+    checkLocalTarget(syncOp, guard, existing, this.meta, syncOp.opKind === "DeleteEntry" ? [...this.drafts.values()] : [], bankSnapshot);
     const nextSeq = this.meta.outboxSeqCounter + 1;
     this.entries.set(syncOp.entryId, {
       entryId: syncOp.entryId,
@@ -532,6 +603,11 @@ export class InMemoryAccountStore implements AccountStore {
       envelope: syncOp.envelope ?? null,
     });
     this.outbox.set(syncOp.opId, { seq: nextSeq, opId: syncOp.opId, syncOp });
+    if (syncOp.opKind === "DeleteEntry" && !guard.bankDeleteProof) {
+      for (const draft of this.drafts.values()) {
+        if (draft.targetEntryId === syncOp.entryId) this.drafts.delete(draft.draftId);
+      }
+    }
     if (guard.deleteDraftId) {
       this.drafts.delete(guard.deleteDraftId);
     }

@@ -1,15 +1,18 @@
 /* PwdMngr Light Theme — single-file CSS variable theme (zero component changes required) */
-:root[data-theme="light"] {
+:root, :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f8fafc;
+  --bg: #f7f7ef;
   --surface: #ffffff;
-  --border: #cbd5e1;
-  --text: #0f172a;
-  --muted: #475569;
-  --accent: #1d4ed8;
+  --border: #a3bdaf;
+  --line: #d3ded4;
+  --text: #15372f;
+  --muted: #4c6158;
+  --accent: #115b49;
   --accent-text: #ffffff;
-  --danger: #b91c1c;
-  --ok: #15803d;
-  --warn-bg: #fef3c7;
-  --warn-border: #d97706;
+  --tint: #e1eddf;
+  --track: #e7ebe2;
+  --danger: #a43027;
+  --ok: var(--accent);
+  --warn-bg: #f6e9cf;
+  --warn-border: #85480e;
 }

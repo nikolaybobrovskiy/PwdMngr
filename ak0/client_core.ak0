@@ -1064,6 +1064,7 @@ export fn client_step(st: ClientState, ev: ClientEvent) -> StepOutput {
                 banks,
                 intent,
                 ack_ver,
+                now_utc,
             );
             match decision {
                 vault_domain.DraftSaveDecision::Rejected(code) =>
@@ -1496,6 +1497,7 @@ export fn plan_draft_save_action(
         banks,
         intent,
         acknowledged_server_version,
+        draft.updated_at,
     )
 }
 

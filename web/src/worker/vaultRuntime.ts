@@ -43,10 +43,13 @@ import {
 import {
   DEFAULT_BACKUP_META,
   DEFAULT_LOCK_POLICY,
+  MutationRefused,
+  type LocalSaveGuardOptions,
   type AccountStore,
   type BackupReminderMeta,
   type SignedPendingOp,
   type StoredDraftRecord,
+  type StoredEntryRecord,
 } from "../adapters/idb.ts";
 import {
   InProcessOfflineCardOcrEngine,
@@ -133,6 +136,26 @@ export interface PasswordChangeFaultOptions {
   readonly dropReplyAfterCommit?: boolean;
 }
 
+type GuardedSaveOutcome =
+  | { readonly kind: "Committed"; readonly entryId: string }
+  | {
+      readonly kind: "Conflict";
+      readonly conflict: "Outdated" | "Deleted" | "DraftAlreadyConsumed";
+      readonly currentServerVersion: number;
+    }
+  | { readonly kind: "Failed"; readonly code?: string };
+
+type MutationResult = { readonly ok: true } | { readonly ok: false; readonly code: string };
+
+interface LocalMutation {
+  readonly guard: LocalSaveGuardOptions;
+  result?: MutationResult;
+}
+
+interface GuardedSaveSlot {
+  outcome: GuardedSaveOutcome | null;
+}
+
 export class VaultRuntime {
   private readonly core: ClientCore;
   private readonly store: AccountStore;
@@ -158,6 +181,7 @@ export class VaultRuntime {
   public readonly notifications: string[] = [];
 
   private readonly eventQueue: ClientEvent[] = [];
+  private readonly localMutations = new WeakMap<ClientEvent, LocalMutation>();
   private draining = false;
   private readonly activeOps = new Map<number, () => void>();
   private readonly inflightTasks = new Set<Promise<void>>();
@@ -175,11 +199,8 @@ export class VaultRuntime {
   private hiddenSinceMs: number | null = null;
   private privacyHidden = false;
   private consecutiveSyncErrors = 0;
-  private lastGuardedSaveConflict: {
-    readonly conflict: "Outdated" | "Deleted" | "DraftAlreadyConsumed";
-    readonly currentServerVersion: number;
-  } | null = null;
-  private lastCommittedEntryId: string | null = null;
+  /** B5: per-operation guarded-save outcome slots, FIFO per draftId (no shared "last" state). */
+  private readonly guardedSaveSlots = new Map<string, GuardedSaveSlot[]>();
 
   // Slice 1C Backup/Reminder state & local-only diagnostics (B3/B5/R8/R11/A18)
   private backupMeta: BackupReminderMeta = { ...DEFAULT_BACKUP_META };
@@ -195,6 +216,7 @@ export class VaultRuntime {
   } | null = null;
   private readonly appVersion = "0.2.0-gate2";
   private lastSyncAt: string | null = null;
+  private completedSyncs = 0;
   private lastErrorCode: string | null = null;
   private serviceWasmSha256: string | null = null;
   private pendingWipeIncomplete = false;
@@ -224,13 +246,18 @@ export class VaultRuntime {
     this.lastUserActivityMs = this.now().getTime();
   }
 
-  private consumeGuardedSaveConflict(): {
-    readonly conflict: "Outdated" | "Deleted" | "DraftAlreadyConsumed";
-    readonly currentServerVersion: number;
-  } | null {
-    const c = this.lastGuardedSaveConflict;
-    this.lastGuardedSaveConflict = null;
-    return c;
+  private settleGuardedSave(draftId: string, outcome: GuardedSaveOutcome): void {
+    const queue = this.guardedSaveSlots.get(draftId);
+    const slot = queue?.find((s) => s.outcome === null);
+    if (slot) slot.outcome = outcome;
+  }
+
+  private releaseGuardedSaveSlot(draftId: string, slot: GuardedSaveSlot): void {
+    const queue = this.guardedSaveSlots.get(draftId);
+    if (!queue) return;
+    const i = queue.indexOf(slot);
+    if (i >= 0) queue.splice(i, 1);
+    if (queue.length === 0) this.guardedSaveSlots.delete(draftId);
   }
 
   private discardTransientOcrState(): void {
@@ -327,6 +354,45 @@ export class VaultRuntime {
   deleteEntry(entryId: string, nowUtc?: string): void {
     const ts = nowUtc ?? this.isoNow();
     this.dispatch({ kind: "DeleteEntryRequested", entryId, nowUtc: ts });
+  }
+
+  async deleteSavedEntry(entryId: string, expectedChangeSeq: number, hasDraft: boolean): Promise<MutationResult> {
+    const { sessionEpoch, generation } = this.state;
+    const checkCurrent = () => this.checkWritable(sessionEpoch, generation);
+    try {
+      checkCurrent();
+      const [entry, allDrafts] = await Promise.all([this.store.getEntry(entryId), this.store.listDrafts()]);
+      checkCurrent();
+      const drafts = allDrafts.filter(d => d.targetEntryId === entryId);
+      if (!entry || entry.isDeleted || entry.opKind !== "UpsertEntry" || entry.changeSeq !== expectedChangeSeq ||
+          (drafts.length > 0) !== hasDraft) return { ok: false, code: "entry_changed" };
+      return this.commitMutation({ kind: "DeleteEntryRequested", entryId, nowUtc: this.isoNow() }, {
+        checkCurrent, deleteProof: { entry, drafts },
+      });
+    } catch (error) {
+      return { ok: false, code: error instanceof MutationRefused ? error.message : "local_storage_error" };
+    }
+  }
+
+  private checkWritable(epoch: number, generation: number): void {
+    const s = this.state;
+    if (!this.vaultKeyB64 || s.sessionEpoch !== epoch) throw new MutationRefused("vault_locked");
+    if (s.mode !== "Unlocked" || s.pendingOp || s.generation !== generation) throw new MutationRefused("edits_blocked");
+  }
+
+  private async commitMutation(event: ClientEvent, guard: LocalSaveGuardOptions): Promise<MutationResult> {
+    // Bind to this dispatch, not to an entry ID or the last completed write.
+    const mutation: LocalMutation = { guard };
+    this.localMutations.set(event, mutation);
+    try {
+      this.dispatch(event);
+      await this.whenIdle();
+    } catch {
+      // Only a completed transaction can report success, even if a later sync fails.
+    } finally {
+      this.localMutations.delete(event);
+    }
+    return mutation.result ?? { ok: false, code: "local_storage_error" };
   }
 
   triggerSync(): void {
@@ -671,6 +737,26 @@ export class VaultRuntime {
 
   // --- Slice 1B: Unlocked In-WASM Cache, 7 Entry Types, A16 Banks, Search, Drafts, Generator & Timers ---
 
+  /** A completed transfer alone cannot admit a vault: hydration skips unreadable rows. */
+  async countUnreadableRecords(): Promise<number> {
+    const { sessionEpoch, generation, lastSeq } = this.state;
+    const [meta, rows] = await Promise.all([this.store.getMeta(), this.store.listEntries()]);
+    const s = this.state;
+    if (!this.vaultKeyB64 || s.mode !== "Unlocked" || s.sessionEpoch !== sessionEpoch ||
+        s.generation !== generation || meta.generation !== generation || s.lastSeq !== lastSeq ||
+        meta.lastSeq !== lastSeq || s.latestSavedServerSeq > lastSeq || s.activeSyncOpId != null ||
+        s.pendingOp || s.outboxCount || s.syncPausedUpdate) throw new Error("initial_load_failed");
+    let missing = 0;
+    for (const row of rows) {
+      if (row.isDeleted && row.opKind === "DeleteEntry") continue;
+      const cached = row.opKind === "UpsertBank" ? this.decryptedBanks.get(row.entryId)
+        : row.opKind === "UpsertEntry" ? this.decryptedEntries.get(row.entryId) : undefined;
+      if (row.isDeleted || !row.envelope || !cached || cached.changeSeq !== row.changeSeq ||
+          cached.payload.schemaVersion !== 1) missing++;
+    }
+    return missing;
+  }
+
   /** Decrypt live entries, banks, and local drafts into in-memory caches while unlocked. */
   async hydrateUnlockedCache(): Promise<void> {
     if (!this.vaultKeyB64) {
@@ -854,7 +940,7 @@ export class VaultRuntime {
     return this.core.listSelectableBanks([...this.decryptedBanks.values()], currentCardBankId);
   }
 
-  /** A16: Create, rename, archive, or restore a personal bank (ordinary A5 edit; never permanently deleted). */
+  /** A16: Keep ordinary edits and legacy archive/restore separate from deletion. */
   async saveBank(opts: {
     readonly bankId?: string | null;
     readonly name: string;
@@ -875,10 +961,83 @@ export class VaultRuntime {
       if (!idRes.ok) return { ok: false, code: "rng_failed" };
       bankId = idRes.value;
     }
-    this.saveEntry(bankId, "UpsertBank", encoded.value, opts.nowUtc);
-    await this.whenIdle();
-    await this.hydrateUnlockedCache();
-    return { ok: true, bankId };
+    const { sessionEpoch, generation } = this.state;
+    const result = await this.commitMutation({
+      kind: "SaveEntryRequested", entryId: bankId, opKind: "UpsertBank", plaintextJson: encoded.value,
+      vaultKey: this.vaultKeyB64, nowUtc: opts.nowUtc ?? this.isoNow(),
+    }, { createBank: opts.bankId == null, checkCurrent: () => this.checkWritable(sessionEpoch, generation) });
+    return result.ok ? { ok: true, bankId } : result;
+  }
+
+  /** B11: a successful local commit queues a normal A5 delete. Offline peers may still have unseen links. */
+  async deleteBank(bankId: string, expectedChangeSeq: number): Promise<MutationResult> {
+    const { sessionEpoch, generation } = this.state;
+    const checkReady = () => {
+      this.checkWritable(sessionEpoch, generation);
+      if (!this.online || this.state.activeSyncOpId != null || this.state.syncPausedUpdate) {
+        throw new MutationRefused("bank_sync_required");
+      }
+    };
+    try {
+      checkReady();
+      // Timestamps and a cleared backoff are not evidence that this attempt finished.
+      const before = this.completedSyncs;
+      this.triggerSync();
+      await this.whenIdle();
+      const lastSeq = this.state.lastSeq;
+      const checkCurrent = () => {
+        checkReady();
+        if (this.completedSyncs !== before + 1 || this.consecutiveSyncErrors || this.state.outboxCount ||
+            this.state.lastSeq !== lastSeq || this.state.latestSavedServerSeq > lastSeq) {
+          throw new MutationRefused("bank_sync_required");
+        }
+      };
+      checkCurrent();
+      const [entries, drafts] = await Promise.all([this.store.listEntries(), this.store.listDrafts()]);
+      checkCurrent();
+      const target = entries.find(e => e.entryId === bankId);
+      if (!target || target.isDeleted || target.opKind !== "UpsertBank" || target.changeSeq !== expectedChangeSeq) {
+        return { ok: false, code: "bank_changed" };
+      }
+      this.checkBankUnused(bankId, entries, drafts);
+      return this.commitMutation({ kind: "DeleteEntryRequested", entryId: bankId, nowUtc: this.isoNow() }, {
+        checkCurrent, bankDeleteProof: { entries, drafts, lastSeq },
+      });
+    } catch (error) {
+      return { ok: false, code: error instanceof MutationRefused ? error.message : "bank_usage_unknown" };
+    }
+  }
+
+  // Hydration silently skips unreadable rows. For deletion every row must be accounted for,
+  // including incomplete drafts with no title. Open before the write transaction, then compare ciphertext in it.
+  private checkBankUnused(bankId: string, entries: readonly StoredEntryRecord[], drafts: readonly StoredDraftRecord[]): void {
+    const key = this.vaultKeyB64;
+    if (!key) throw new MutationRefused("vault_locked");
+    const { accountId, generation } = this.state;
+    const unknown = new MutationRefused("bank_usage_unknown");
+    const checkCard = (json: string, code: string) => {
+      const decoded = this.core.decodeVaultEntry(json);
+      if (!decoded.ok || decoded.value.schemaVersion !== 1) throw unknown;
+      const { card, entryType } = decoded.value;
+      if ((entryType === "PaymentCard") !== !!card) throw unknown;
+      if (card?.bankId === bankId) throw new MutationRefused(code);
+    };
+    for (const row of entries) {
+      if (row.isDeleted && row.opKind === "DeleteEntry") continue;
+      if (row.isDeleted || !row.envelope) throw unknown;
+      const opened = this.core.openVaultEntry(key, accountId, generation, row.entryId, row.opKind, row.envelope);
+      if (!opened.ok) throw unknown;
+      if (row.opKind === "UpsertEntry") checkCard(opened.value, "bank_in_use_cards");
+      else if (row.opKind === "UpsertBank") {
+        const bank = this.core.decodeVaultBank(opened.value);
+        if (!bank.ok || bank.value.schemaVersion !== 1) throw unknown;
+      } else throw unknown;
+    }
+    for (const draft of drafts) {
+      const opened = this.core.openLocalDraft(key, accountId, generation, draft.draftId, draft.envelope);
+      if (!opened.ok || draft.targetEntryId === bankId) throw unknown;
+      checkCard(opened.value, "bank_in_use_drafts");
+    }
   }
 
   /** A7/A25/A26: Encrypt and persist a local-only draft (never synced, never exported). */
@@ -886,6 +1045,7 @@ export class VaultRuntime {
     draft: vault_domain_DraftPayload,
   ): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string }> {
     if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
+    const epoch = this.state.sessionEpoch;
     const entryJson = JSON.stringify(draft.entry);
     const sealed = this.core.sealLocalDraft(
       this.vaultKeyB64,
@@ -902,9 +1062,21 @@ export class VaultRuntime {
       updatedAt: draft.updatedAt,
       envelope: sealed.value,
     };
+    // Catch inside the queued task so the tracked chain does not rethrow at whenIdle().
+    let persisted = false;
     await this.enqueueStorage(async () => {
-      await this.store.saveDraft(rec);
+      try {
+        await this.store.saveDraft(rec);
+        persisted = true;
+      } catch {
+        persisted = false;
+      }
     });
+    if (!persisted) {
+      // B27: typed failure surfaced to caller; nothing cached so a retry starts clean.
+      return { ok: false, code: "draft_storage_error" };
+    }
+    if (!this.vaultKeyB64 || epoch !== this.state.sessionEpoch) return { ok: false, code: "vault_locked" };
     this.decryptedDrafts.set(draft.draftId, draft);
     return { ok: true };
   }
@@ -988,36 +1160,45 @@ export class VaultRuntime {
       return { ok: false, decision };
     }
 
-    this.lastGuardedSaveConflict = null;
-    this.lastCommittedEntryId = null;
-    const fallbackEntryId =
-      decision.kind === "CommitOverwrite" ? decision.entryId : decision.newEntryId;
-
-    // Route actual state transition & encryption through AK0 client_step -> CommitGuardedLocalSave
-    this.dispatch({
-      kind: "SaveDraftRequested",
-      draft: opts.draft,
-      saved: savedSummary,
-      existingEntry,
-      banks: banksMap,
-      intent,
-      acknowledgedServerVersion: opts.acknowledgedServerVersion ?? null,
-      vaultKey: this.vaultKeyB64,
-      nowUtc: opts.nowUtc ?? this.isoNow(),
-    });
-    await this.whenIdle();
-
-    const txConflict = this.consumeGuardedSaveConflict();
-    if (txConflict) {
-      return {
-        ok: false,
-        txConflict: txConflict.conflict,
-        currentServerVersion: txConflict.currentServerVersion,
-      };
+    // B5: register this operation's own outcome slot before dispatch.
+    const draftId = opts.draft.draftId;
+    const slot: GuardedSaveSlot = { outcome: null };
+    const queue = this.guardedSaveSlots.get(draftId) ?? [];
+    queue.push(slot);
+    this.guardedSaveSlots.set(draftId, queue);
+    try {
+      // Route actual state transition & encryption through AK0 client_step -> CommitGuardedLocalSave
+      this.dispatch({
+        kind: "SaveDraftRequested",
+        draft: opts.draft,
+        saved: savedSummary,
+        existingEntry,
+        banks: banksMap,
+        intent,
+        acknowledgedServerVersion: opts.acknowledgedServerVersion ?? null,
+        vaultKey: this.vaultKeyB64,
+        nowUtc: opts.nowUtc ?? this.isoNow(),
+      });
+      await this.whenIdle();
+    } finally {
+      this.releaseGuardedSaveSlot(draftId, slot);
     }
 
-    await this.hydrateUnlockedCache();
-    return { ok: true, entryId: this.lastCommittedEntryId ?? fallbackEntryId };
+    const outcome = slot.outcome as GuardedSaveOutcome | null;
+    if (outcome?.kind === "Conflict") {
+      return {
+        ok: false,
+        txConflict: outcome.conflict,
+        currentServerVersion: outcome.currentServerVersion,
+      };
+    }
+    if (outcome?.kind !== "Committed") {
+      // Failed or never-committed write: no fallback success.
+      return { ok: false, decision: { kind: "Rejected", code: outcome?.code ?? "local_storage_error" } };
+    }
+    // Commit is durable; a cache refresh failure must not turn it into a reported failure.
+    if (this.vaultKeyB64) await this.hydrateUnlockedCache().catch(() => undefined);
+    return { ok: true, entryId: outcome.entryId };
   }
 
   /** Offline CSPRNG password generator (discarded on lock/hide; zero history). */
@@ -1154,6 +1335,21 @@ export class VaultRuntime {
 
   // --- A24 Sync Polling & Backoff ---
 
+  getSyncProgress() {
+    return { lastSyncAt: this.lastSyncAt, failed: this.consecutiveSyncErrors > 0 };
+  }
+
+  private completeSync(epoch: number): void {
+    const s = this.state;
+    if (s.sessionEpoch !== epoch || s.mode !== "Unlocked" || s.syncPausedUpdate || s.pendingOp ||
+        s.activeSyncOpId != null || s.outboxCount !== 0 || !this.vaultKeyB64) return;
+    this.completedSyncs++;
+    this.lastSyncAt = this.isoNow();
+    this.lastErrorCode = null;
+    this.consecutiveSyncErrors = 0;
+    this.onStateChange?.(s);
+  }
+
   getConsecutiveSyncErrors(): number {
     return this.consecutiveSyncErrors;
   }
@@ -1217,6 +1413,14 @@ export class VaultRuntime {
     return kekRes.value === this.vaultKeyB64;
   }
 
+  private hasMissingCardBank(): boolean {
+    for (const { payload } of this.decryptedEntries.values()) {
+      const bankId = payload.card?.bankId;
+      if (bankId && !this.decryptedBanks.has(bankId)) return true;
+    }
+    return false;
+  }
+
   /**
    * A12/A13/§5: Export plaintext JSON backup offline (excludes drafts, outbox, credentials).
    * Freezes export watermark BEFORE user confirms file save; never confirms on export creation alone.
@@ -1231,6 +1435,7 @@ export class VaultRuntime {
     if (!this.vaultKeyB64) return { ok: false, code: "vault_locked" };
     if (!opts.freshAuthVerified) return { ok: false, code: "fresh_auth_required" };
     if (!opts.plaintextWarningAccepted) return { ok: false, code: "plaintext_warning_required" };
+    if (this.hasMissingCardBank()) return { ok: false, code: "backup_missing_bank" };
     const nowStr = opts.nowUtc ?? this.isoNow();
     const res = this.core.exportVaultBackupPlaintext(
       [...this.decryptedEntries.values()],
@@ -1267,6 +1472,7 @@ export class VaultRuntime {
     if (!opts.freshAuthVerified) return { ok: false, code: "fresh_auth_required" };
     const pwCheck = this.core.checkNewBackupPassword(opts.filePassword, opts.confirmFilePassword);
     if (!pwCheck.ok) return { ok: false, code: pwCheck.error };
+    if (this.hasMissingCardBank()) return { ok: false, code: "backup_missing_bank" };
 
     const saltRes = this.core.generateNewKdfSalt();
     if (!saltRes.ok) return { ok: false, code: "rng_failed" };
@@ -1281,6 +1487,8 @@ export class VaultRuntime {
     kdf.key.fill(0);
 
     const nowStr = opts.nowUtc ?? this.isoNow();
+    // A pull may have changed a bank while the asynchronous file key was derived.
+    if (this.hasMissingCardBank()) return { ok: false, code: "backup_missing_bank" };
     const res = this.core.exportVaultBackupEncrypted(
       [...this.decryptedEntries.values()],
       [...this.decryptedBanks.values()],
@@ -2089,11 +2297,18 @@ export class VaultRuntime {
     try {
       while (this.eventQueue.length > 0) {
         const ev = this.eventQueue.shift()!;
+        const currentStatus = ev.kind === "StatusCheckResult" && ev.opId === this.state.activeSyncOpId;
         const out = this.core.clientStep(this.state, ev);
         this.state = out.nextState;
         this.onStateChange?.(this.state);
         for (const eff of out.effects) {
-          this.handleEffect(eff);
+          this.handleEffect(eff, ev);
+        }
+        // A no-change status is final only if the core scheduled no more work.
+        if (currentStatus && ev.kind === "StatusCheckResult" && !ev.networkError &&
+            ev.snapshot?.status === "Active" && ev.snapshot.activeGeneration === this.state.generation &&
+            ev.snapshot.headSeq === this.state.lastSeq && out.effects.length === 0) {
+          this.completeSync(ev.epoch);
         }
       }
     } finally {
@@ -2115,7 +2330,11 @@ export class VaultRuntime {
     return next;
   }
 
-  private handleEffect(eff: HostEffect): void {
+  private handleEffect(eff: HostEffect, event: ClientEvent): void {
+    const mutation = this.localMutations.get(event);
+    const finalPull = event.kind === "PullPageResult" && !event.hasMore;
+    const requiredBankId = event.kind === "SaveDraftRequested" && event.draft.entry.entryType === "PaymentCard"
+      ? event.draft.entry.card?.bankId : null;
     switch (eff.kind) {
       case "ClearVaultMemory":
         this.clearInMemorySecrets();
@@ -2222,19 +2441,20 @@ export class VaultRuntime {
 
       case "CommitLocalSave":
         this.enqueueStorage(async () => {
+          let counts: { outboxCount: number; outboxMaxSeq: number };
           try {
-            const res = await this.store.commitLocalSave(eff.syncOp);
-            this.lastCommittedEntryId = eff.syncOp.entryId;
-            if (this.vaultKeyB64) await this.hydrateUnlockedCache();
-            this.dispatch({
-              kind: "IdbCommitFinished",
-              opId: eff.opId,
-              epoch: eff.epoch,
-              ok: true,
-              outboxCount: res.outboxCount,
-              outboxMaxSeq: res.outboxMaxSeq,
-            });
-          } catch {
+            if (mutation) {
+              mutation.guard.checkCurrent?.();
+              const res = await this.store.commitGuardedLocalSave(eff.syncOp, mutation.guard);
+              if (!res.ok) throw new MutationRefused("entry_changed");
+              counts = res;
+              mutation.result = { ok: true };
+            } else {
+              counts = await this.store.commitLocalSave(eff.syncOp);
+            }
+          } catch (error) {
+            if (mutation) mutation.result = { ok: false, code: error instanceof MutationRefused ? error.message : "local_storage_error" };
+            if (error instanceof MutationRefused) return;
             this.dispatch({
               kind: "IdbCommitFinished",
               opId: eff.opId,
@@ -2243,7 +2463,13 @@ export class VaultRuntime {
               outboxCount: this.state.outboxCount,
               outboxMaxSeq: this.state.outboxMaxSeq,
             });
+            return;
           }
+          if (this.vaultKeyB64) await this.hydrateUnlockedCache().catch(() => undefined);
+          this.dispatch({
+            kind: "IdbCommitFinished", opId: eff.opId, epoch: eff.epoch, ok: true,
+            outboxCount: counts.outboxCount, outboxMaxSeq: counts.outboxMaxSeq,
+          });
         });
         return;
 
@@ -2251,16 +2477,18 @@ export class VaultRuntime {
         this.enqueueStorage(async () => {
           try {
             const res = await this.store.commitGuardedLocalSave(eff.syncOp, {
+              requiredBankId,
               deleteDraftId: eff.deleteDraftId,
               expectedServerVersion: eff.expectedServerVersion ?? null,
               requireNotDeleted: eff.requireNotDeleted,
               requireDraftExists: eff.requireDraftExists,
             });
             if (!res.ok) {
-              this.lastGuardedSaveConflict = {
+              this.settleGuardedSave(eff.deleteDraftId, {
+                kind: "Conflict",
                 conflict: res.conflict,
                 currentServerVersion: res.currentServerVersion,
-              };
+              });
               const code = `draft_save_conflict_${res.conflict.toLowerCase()}`;
               this.notifications.push(code);
               this.onNotify?.(code);
@@ -2274,8 +2502,8 @@ export class VaultRuntime {
               });
               return;
             }
-            this.lastCommittedEntryId = eff.syncOp.entryId;
-            if (this.vaultKeyB64) await this.hydrateUnlockedCache();
+            this.settleGuardedSave(eff.deleteDraftId, { kind: "Committed", entryId: eff.syncOp.entryId });
+            if (this.vaultKeyB64) await this.hydrateUnlockedCache().catch(() => undefined);
             this.dispatch({
               kind: "IdbCommitFinished",
               opId: eff.opId,
@@ -2284,7 +2512,12 @@ export class VaultRuntime {
               outboxCount: res.outboxCount,
               outboxMaxSeq: res.outboxMaxSeq,
             });
-          } catch {
+          } catch (error) {
+            if (error instanceof MutationRefused) {
+              this.settleGuardedSave(eff.deleteDraftId, { kind: "Failed", code: error.message });
+              return;
+            }
+            this.settleGuardedSave(eff.deleteDraftId, { kind: "Failed" });
             this.dispatch({
               kind: "IdbCommitFinished",
               opId: eff.opId,
@@ -2308,8 +2541,10 @@ export class VaultRuntime {
           try {
             await this.store.commitPullPage(eff.rows, eff.nextSeq);
             if (this.vaultKeyB64) await this.hydrateUnlockedCache();
+            if (finalPull) this.completeSync(eff.epoch);
           } catch {
             // A7: Atomic pull page failed (e.g., storage full / crash) — cancel chained pull and roll back cursor
+            this.consecutiveSyncErrors += 1;
             this.lastErrorCode = "PULL_COMMIT_FAILED";
             if (this.state.activeSyncOpId !== null && this.state.activeSyncOpId !== undefined) {
               const cancel = this.activeOps.get(this.state.activeSyncOpId);
@@ -2394,9 +2629,6 @@ export class VaultRuntime {
                 });
                 return;
               }
-              this.consecutiveSyncErrors = 0;
-              this.lastSyncAt = this.isoNow();
-              this.lastErrorCode = null;
               this.dispatch({
                 kind: "StatusCheckResult",
                 opId: eff.opId,
@@ -2467,9 +2699,6 @@ export class VaultRuntime {
                 });
                 return;
               }
-              this.consecutiveSyncErrors = 0;
-              this.lastSyncAt = this.isoNow();
-              this.lastErrorCode = null;
               this.dispatch({
                 kind: "PushBatchResult",
                 opId: eff.opId,
@@ -2480,6 +2709,10 @@ export class VaultRuntime {
               });
             } catch {
               this.activeOps.delete(eff.opId);
+              if (!ac.signal.aborted && this.state.sessionEpoch === eff.epoch) {
+                this.consecutiveSyncErrors += 1;
+                this.lastErrorCode = "PUSH_NETWORK_ERROR";
+              }
               this.dispatch({
                 kind: "PushBatchResult",
                 opId: eff.opId,
@@ -2515,6 +2748,8 @@ export class VaultRuntime {
               );
               this.activeOps.delete(eff.opId);
               if (!res.ok || !res.data) {
+                this.consecutiveSyncErrors += 1;
+                this.lastErrorCode = `PULL_${res.status}`;
                 this.dispatch({
                   kind: "PullPageResult",
                   opId: eff.opId,
@@ -2539,6 +2774,10 @@ export class VaultRuntime {
               });
             } catch {
               this.activeOps.delete(eff.opId);
+              if (!ac.signal.aborted && this.state.sessionEpoch === eff.epoch) {
+                this.consecutiveSyncErrors += 1;
+                this.lastErrorCode = "PULL_NETWORK_ERROR";
+              }
               this.dispatch({
                 kind: "PullPageResult",
                 opId: eff.opId,

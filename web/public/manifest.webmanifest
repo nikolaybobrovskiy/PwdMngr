@@ -6,8 +6,8 @@
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#0f172a",
-  "theme_color": "#0f172a",
+  "background_color": "#f7f7ef",
+  "theme_color": "#115b49",
   "description": "Local-first encrypted family password vault powered by synchronous AK0 WebAssembly",
   "icons": [
     {

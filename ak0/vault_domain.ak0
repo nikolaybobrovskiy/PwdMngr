@@ -23,11 +23,18 @@ export enum EntryType {
 }
 
 @json(camel_case)
+export struct PasswordReplacement {
+    value: string,
+    replaced_at: Instant,
+}
+
+@json(camel_case, omit_null)
 export struct WebsiteLoginFields {
     url: string,
     username: string,
     email: string,
     password: string,
+    password_history: Option<List<PasswordReplacement>>,
     notes: string,
 }
 
@@ -42,10 +49,11 @@ export struct PaymentCardFields {
     notes: string,
 }
 
-@json(camel_case)
+@json(camel_case, omit_null)
 export struct PasswordFields {
     username: string,
     password: string,
+    password_history: Option<List<PasswordReplacement>>,
     notes: string,
 }
 
@@ -378,13 +386,100 @@ fn validate_card_bank(
     }
 }
 
+/// B8: history lives inside the sealed entry, never in the search corpus or list rows.
+/// Missing history is the representation used by existing entries and older backups.
+fn valid_history(history: Option<List<PasswordReplacement>>) -> bool {
+    match history {
+        Option::None => true,
+        Option::Some(items) => {
+            if list_len(items) > 2 {
+                false
+            } else {
+                for item in items fold ok = true {
+                    ok && str_len(item.value) > 0
+                }
+            }
+        },
+    }
+}
+
+fn history_after_save(
+    old_value: string,
+    new_value: string,
+    history: Option<List<PasswordReplacement>>,
+    now_utc: Instant,
+) -> Option<List<PasswordReplacement>> {
+    if old_value == new_value || str_len(old_value) == 0 {
+        history
+    } else {
+        let replaced = PasswordReplacement { value: old_value, replaced_at: now_utc };
+        match history {
+            Option::None => Option::Some([replaced]),
+            Option::Some(items) => match list_get(items, 0) {
+                Option::None => Option::Some([replaced]),
+                Option::Some(first) => Option::Some([replaced, first]),
+            },
+        }
+    }
+}
+
+/// The saved version is authoritative, including after an A25 confirmation.
+/// New entries do not inherit history from untrusted or previously deleted drafts.
+fn prepare_save(
+    payload: VaultEntryPayload,
+    existing_entry: Option<VaultEntryPayload>,
+    now_utc: Instant,
+) -> VaultEntryPayload {
+    match payload.entry_type {
+        EntryType::WebsiteLogin => match payload.website {
+            Option::None => payload,
+            Option::Some(next) => {
+                let history: Option<List<PasswordReplacement>> = match existing_entry {
+                    Option::None => Option::None,
+                    Option::Some(saved) => match saved.website {
+                        Option::None => Option::None,
+                        Option::Some(prev) => history_after_save(prev.password, next.password, prev.password_history, now_utc),
+                    },
+                };
+                let changed = next with { password_history: history };
+                payload with { website: Option::Some(changed) }
+            },
+        },
+        EntryType::Password => match payload.password {
+            Option::None => payload,
+            Option::Some(next) => {
+                let history: Option<List<PasswordReplacement>> = match existing_entry {
+                    Option::None => Option::None,
+                    Option::Some(saved) => match saved.password {
+                        Option::None => Option::None,
+                        Option::Some(prev) => history_after_save(prev.password, next.password, prev.password_history, now_utc),
+                    },
+                };
+                let changed = next with { password_history: history };
+                payload with { password: Option::Some(changed) }
+            },
+        },
+        _ => payload,
+    }
+}
+
 /// Validate a VaultEntryPayload across all 7 types + A16 bank rules and return canonical JSON.
 export fn validate_and_encode_entry(
     payload: VaultEntryPayload,
     banks: Map<string, BankPayload>,
     existing_entry: Option<VaultEntryPayload>,
 ) -> Result<string, string> {
-    if str_len(str_trim(payload.title)) == 0 {
+    let website_ok = match payload.website {
+        Option::None => true,
+        Option::Some(w) => valid_history(w.password_history),
+    };
+    let password_ok = match payload.password {
+        Option::None => true,
+        Option::Some(p) => valid_history(p.password_history),
+    };
+    if !website_ok || !password_ok {
+        Result::Err("invalid_password_history")
+    } else if str_len(str_trim(payload.title)) == 0 {
         Result::Err("title_required")
     } else {
         match payload.entry_type {
@@ -978,6 +1073,7 @@ export fn plan_draft_save(
     banks: Map<string, BankPayload>,
     intent: DraftSaveIntent,
     acknowledged_server_version: Option<i64>,
+    now_utc: Instant,
 ) -> DraftSaveDecision {
     if !can_mutate {
         DraftSaveDecision::Rejected("edits_blocked")
@@ -990,7 +1086,7 @@ export fn plan_draft_save(
         };
         let conflict = classify_draft_conflict(meta, saved);
         match draft.target_entry_id {
-            Option::None => match validate_and_encode_entry(draft.entry, banks, Option::None) {
+            Option::None => match validate_and_encode_entry(prepare_save(draft.entry, Option::None, now_utc), banks, Option::None) {
                 Result::Err(err) => DraftSaveDecision::Rejected(err),
                 Result::Ok(encoded) => match crypto_format.new_uuid_v4() {
                     Result::Err(_) => DraftSaveDecision::Rejected("rng_failed"),
@@ -1002,7 +1098,7 @@ export fn plan_draft_save(
                     DraftSaveIntent::SaveAsNewAfterDelete => {
                         // A26: Create independent entry with fresh ID; original deleted ID stays tombstoned!
                         // Existing entry is None because this is a brand-new entry (cannot pick an archived bank!).
-                        match validate_and_encode_entry(draft.entry, banks, Option::None) {
+                        match validate_and_encode_entry(prepare_save(draft.entry, Option::None, now_utc), banks, Option::None) {
                             Result::Err(err) => DraftSaveDecision::Rejected(err),
                             Result::Ok(encoded) => match crypto_format.new_uuid_v4() {
                                 Result::Err(_) => DraftSaveDecision::Rejected("rng_failed"),
@@ -1015,7 +1111,7 @@ export fn plan_draft_save(
                 DraftConflictStatus::Outdated(base_ver, cur_ver) => match intent {
                     DraftSaveIntent::ForceOverwriteOutdated => {
                         if acknowledged_server_version == Option::Some(cur_ver) {
-                            match validate_and_encode_entry(draft.entry, banks, existing_entry) {
+                            match validate_and_encode_entry(prepare_save(draft.entry, existing_entry, now_utc), banks, existing_entry) {
                                 Result::Err(err) => DraftSaveDecision::Rejected(err),
                                 Result::Ok(encoded) => DraftSaveDecision::CommitOverwrite(
                                     target_id,
@@ -1036,7 +1132,7 @@ export fn plan_draft_save(
                         Option::Some(s) => s.change_seq,
                         Option::None => 0,
                     };
-                    match validate_and_encode_entry(draft.entry, banks, existing_entry) {
+                    match validate_and_encode_entry(prepare_save(draft.entry, existing_entry, now_utc), banks, existing_entry) {
                         Result::Err(err) => DraftSaveDecision::Rejected(err),
                         Result::Ok(encoded) => DraftSaveDecision::CommitOverwrite(
                             target_id,

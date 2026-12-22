@@ -3,6 +3,9 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { loadClientCore } from "../generated/ak0/ClientCore/ClientCore.ts";
+import { registerFromInvite } from "../web/src/adapters/accountFlow.ts";
+import { issueAdminInvite } from "../cli/owner_ops.ts";
 import { loadWorkerCore } from "../generated/ak0/WorkerCore/WorkerCore.ts";
 import { createWorkerHandler } from "../worker/src/app.ts";
 import type { PrivacySafeLogEntry, WorkerEnv } from "../worker/src/types.ts";
@@ -65,6 +68,7 @@ async function main(): Promise<void> {
 
   const handler = createWorkerHandler(async () => workerCore);
 
+  let seeded = false, breakPull = false;
   const server = http.createServer(async (req, res) => {
     try {
       const host = req.headers.host ?? "127.0.0.1";
@@ -87,6 +91,49 @@ async function main(): Promise<void> {
           });
         });
         return;
+      }
+
+      // Disposable loopback database only. Force a real interrupted first sync, not a mock worker reply.
+      if (req.method === "POST" && url.pathname === "/__e2e/first-load" && !seeded &&
+          req.headers.origin === `http://localhost:${req.socket.localPort}`) {
+        seeded = true;
+        const core = await loadClientCore(fs.readFileSync(path.join(root, "generated/ak0/ClientCore/ClientCore.wasm")));
+        const username = "fixture_" + crypto.randomUUID().slice(0, 8);
+        const password = "Aa1!" + crypto.randomUUID();
+        const registered = await registerFromInvite({
+          core, kdfWasmSource: fs.readFileSync(path.join(root, "generated/ak0/Kdf/ak0_wasm_kdf.wasm")),
+          apiBaseUrl: url.origin, inviteToken: (await issueAdminInvite(db)).token,
+          username, password, deviceLabel: "synthetic", kdfParams: { memoryKib: 256, iterations: 2, parallelism: 1 },
+          fetchFn: (input, init) => handler(new Request(input, init), env),
+        });
+        if (!registered.ok) throw new Error("fixture registration failed");
+        const s = registered.session;
+        const ops = [1, 2].map(n => {
+          const entryId = crypto.randomUUID();
+          const sealed = core.sealVaultEntry(s.vaultKeyB64, s.accountId, s.activeGeneration, entryId, "UpsertEntry",
+            JSON.stringify({ schemaVersion: 1, entryType: "SimpleNote", title: `Fixture ${n}`, favorite: false, simpleNote: { body: "" } }));
+          if (!sealed.ok) throw new Error("fixture sealing failed");
+          return { entryId, opId: crypto.randomUUID(), opKind: "UpsertEntry", generation: s.activeGeneration,
+            editedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"), envelope: sealed.value };
+        });
+        const pushed = await handler(new Request(`${url.origin}/api/sync/push`, {
+          method: "POST", headers: { authorization: `Bearer ${s.token}`, "content-type": "application/json" },
+          body: JSON.stringify({ ops }),
+        }), env);
+        if (!pushed.ok) throw new Error("fixture push failed");
+        breakPull = true;
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify({ username, password }));
+        return;
+      }
+      if (breakPull && url.pathname === "/api/sync/changes") {
+        url.searchParams.set("limit", "1");
+        if (url.searchParams.get("afterSeq") === "1") {
+          breakPull = false;
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ code: "fixture_interrupted" }));
+          return;
+        }
       }
 
       if (url.pathname.startsWith("/api/")) {
