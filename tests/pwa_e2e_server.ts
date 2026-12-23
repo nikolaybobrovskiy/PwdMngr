@@ -171,6 +171,12 @@ async function main(): Promise<void> {
       }
 
       // Serve static built SPA assets from web/dist/
+      // Match Workers static assets: the HTML alias is a redirect, not a document.
+      if (url.pathname === "/index.html") {
+        res.writeHead(307, { location: "/", "cache-control": "no-store" });
+        res.end();
+        return;
+      }
       const reqPath = url.pathname === "/" ? "/index.html" : url.pathname;
       const safeRel = path.normalize(decodeURIComponent(reqPath)).replace(/^(\.\.[/\\])+/, "");
       const fullPath = path.join(distDir, safeRel);

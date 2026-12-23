@@ -16,7 +16,7 @@ function injectSwPrecacheManifest(): Plugin {
       const swPath = path.join(distDir, "sw.js");
       if (!fs.existsSync(swPath)) return;
 
-      const urls = new Set<string>(["/", "/index.html", "/manifest.webmanifest"]);
+      const urls = new Set<string>(["/", "/manifest.webmanifest"]);
       const hash = crypto.createHash("sha256");
       // The worker is excluded from the URL walk but must still distinguish
       // cache generations when its behavior alone changes.
@@ -30,7 +30,9 @@ function injectSwPrecacheManifest(): Plugin {
           } else {
             const rel = "/" + path.relative(distDir, full).replace(/\\/g, "/");
             if (rel === "/sw.js" || rel === "/_headers") continue;
-            urls.add(rel);
+            // Hash the HTML bytes, but precache the document only at its
+            // canonical URL. Workers static assets redirect /index.html to /.
+            if (rel !== "/index.html") urls.add(rel);
             hash.update(rel);
             hash.update(fs.readFileSync(full));
           }

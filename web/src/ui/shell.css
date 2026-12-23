@@ -607,6 +607,21 @@
 .filter-sheet button[aria-pressed="true"]::after {
   background: var(--accent);
 }
+.device-enrollment .device-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 0;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.device-consent input[type="checkbox"] {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  accent-color: var(--accent);
+}
 .lock-settings label {
   padding: 12px 16px;
   border: 1px solid var(--line);

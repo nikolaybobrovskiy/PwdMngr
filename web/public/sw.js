@@ -1,8 +1,7 @@
-// Build-time placeholders replaced by Vite writeBundle plugin with exact content-hashed assets
+// Build-time placeholders replaced by the Vite precache plugin.
 const CACHE_NAME = "__PWDMNGR_CACHE_NAME__";
 const PRECACHE_URLS = /*__PWDMNGR_PRECACHE_URLS__*/ [
   "/",
-  "/index.html",
   "/manifest.webmanifest",
   "/icon-192.png",
   "/icon-512.png",
@@ -17,10 +16,15 @@ self.addEventListener("message", (event) => {
   }
 });
 
+// Cloudflare redirects /index.html to /. A followed redirect is not a
+// valid response for a browser navigation, even if its final status is 200.
+function shellRequest() {
+  return new Request(new URL("/", self.location.origin), { redirect: "error", cache: "no-store" });
+}
+
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)),
-  );
+  const requests = PRECACHE_URLS.map((path) => path === "/" ? shellRequest() : path);
+  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(requests)));
 });
 
 self.addEventListener("activate", (event) => {
@@ -36,11 +40,14 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // A worker serves only its own immutable shell, not a newer network index.
+  // Use only this build's direct root, never the redirected HTML alias.
   if (event.request.mode === "navigate" || url.pathname === "/" || url.pathname === "/index.html") {
     event.respondWith(
-      caches.open(CACHE_NAME).then(async (cache) =>
-        (await cache.match("/index.html")) || (await cache.match("/")) || fetch(event.request)),
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const shell = await cache.match("/");
+        if (shell?.status === 200 && !shell.redirected) return shell;
+        return fetch(shellRequest());
+      }),
     );
     return;
   }

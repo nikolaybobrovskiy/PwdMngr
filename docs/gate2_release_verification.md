@@ -52,9 +52,10 @@
 | **Android** | Chrome & Installed PWA | *Pending physical Android pass* | *Test via staging HTTPS URL in Airplane Mode* | *Benchmark weakest phone RAM/latency* | *Verify Android Biometric + PRF offline restart* | Allowed when platform UV+PRF probe passes |
 | **macOS** | Chrome | *Pending physical macOS pass* | *Test via staging HTTPS URL* | *Verify canvas/camera* | *Verify Touch ID + PRF offline restart* | Allowed when platform UV+PRF probe passes |
 | **macOS** | Safari | *Pending physical macOS pass* | *Verify Safari Web Worker + IDB* | *Verify Safari canvas/camera* | *Verify Safari PRF offline restart* | **Disabled (fail-closed) until verified** |
-| **iPhone / iPad** | Safari & Installed Home Screen PWA | *Pending physical iOS/iPadOS pass* | *Verify Home Screen install + disposable KDF 32–64 MiB reclaim* | *Verify iOS camera stop on app switch* | *Verify Home Screen PWA PRF offline restart* | **Disabled (fail-closed) until verified** |
+| **iPhone** | Home Screen PWA, staging | `846d6b1bef4b`, iOS version not reported | User confirmed offline restart; memory checks pending | Pending | User confirmed Face ID and a matching test-passkey PRF after offline restart (2026-12-23). Real vault enrollment/unlock and export still need device checks. | Opt-in on staging for iPhone Home Screen (iOS 18+); requires platform verification and actual PRF output |
+| **iPhone / iPad** | Browser tabs and iPad Home Screen | *Pending physical pass* | *Pending* | *Pending* | *Pending* | **Disabled until separately verified** |
 
-> **Fail-Closed Safety:** `classifyA6Platform` in `web/src/adapters/deviceAuth.ts` explicitly sets `gate2PrfVerified = false` on unverified platforms (including iOS/iPadOS/macOS Safari Home Screen PWAs) so optional device authentication stays hidden until verified on physical hardware; master-password unlock always works everywhere.
+> **Scope:** The iPhone exception applies only to the staging origin and its localhost test fixture. It does not import diagnostic data or enable access automatically. The normal fresh master password, passcode disclosure and separate OS passkey are required. A negative PRF hint blocks setup. A missing hint permits an attempt, not success. Master-password unlock remains available. Do not enable Bootstrap or change bindings when updating the existing staging deployment.
 
 ---
 

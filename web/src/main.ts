@@ -10,6 +10,7 @@ import { renderDevicesPanel, renderPasswordPanel } from "./ui/accountPanels.ts";
 import { renderFamilyPanel } from "./ui/familyPanel.ts";
 import type { AccessPanel, AccessCall, AccessResult } from "./access.ts";
 import { createAuthScreens } from "./ui/authScreens.ts";
+import { deviceNotice, prepareDeviceTrial } from "./ui/deviceTrial.ts";
 import { createCopyAction, selectRows, type VaultTab } from "./ui/vaultActions.ts";
 import clientWasmUrl from "../../generated/ak0/ClientCore/ClientCore.wasm?url";
 import kdfWasmUrl from "../../generated/ak0/Kdf/ak0_wasm_kdf.wasm?url";
@@ -139,6 +140,9 @@ let backupPanelRevision = 0;
 let showingBankManager = false;
 let showingSettings = false;
 let showingDeviceAuthPanel = false;
+const deviceTrial = prepareDeviceTrial(deviceAuthProvider, i18n, () =>
+  showingDeviceAuthPanel && isUnlocked && currentMode === "Unlocked" && !deviceAuthEnrolled &&
+  !deviceAuthProbe.verified && deviceAuthProbe.reason === "unverified_platform_matrix");
 let pendingNewEntryType: vault_domain_EntryType | null = null;
 let timerRequest: number | null = null;
 let diagnosticsRequest: number | null = null;
@@ -986,6 +990,7 @@ function clearWorkspace(): void {
   activeEditorHandle?.maskAllSecrets();
   activeEditorHandle = null;
   if (showingDeviceAuthPanel) {
+    deviceTrial?.cancel();
     activeDeviceAuthAbort?.abort();
     activeDeviceAuthAbort = null;
   }
@@ -1032,6 +1037,7 @@ function resetLockedView(): void {
 }
 
 function maskVisibleSecretsOnly(): void {
+  deviceTrial?.cancel();
   auth.mask();
   activeBackupHandle?.mask();
   if (pendingDeviceAuthExportArgs || (activeBackupHandle && activeDeviceAuthAbort)) {
@@ -1344,18 +1350,20 @@ function renderDeviceAuthPanel(): void {
   closeBtn.className = "panel-back";
   card.append(closeBtn, top);
 
+  const iphone = deviceAuthProbe.platform === "iphone-home-screen";
   const statusText = deviceAuthEnrolled
-    ? i18n.t("deviceAuthStatusEnrolled", { platform: deviceAuthProbe.platform })
+    ? i18n.t("deviceAuthStatusEnrolled", { platform: iphone ? "iPhone" : deviceAuthProbe.platform })
     : i18n.t("deviceAuthStatusOff");
   card.append(el("p", { className: "muted", text: statusText }));
 
   if (!deviceAuthProbe.verified) {
-    card.append(
-      el("p", {
-        className: "banner-warn",
-        text: i18n.t("deviceAuthUnverifiedNote", { reason: deviceAuthProbe.reason }),
-      }),
-    );
+    const notice = deviceNotice(deviceAuthProbe.reason);
+    if (deviceTrial && deviceAuthProbe.reason === "unverified_platform_matrix" && !deviceAuthEnrolled && currentMode === "Unlocked") {
+      card.append(deviceTrial.element());
+    } else {
+      card.append(el("p", { className: notice === "deviceAuthUnverifiedNote" || notice === "deviceChecking" ? "muted" : "banner-warn",
+        text: i18n.t(notice) }));
+    }
   }
 
   if (deviceAuthEnrolled) {
@@ -1366,16 +1374,26 @@ function renderDeviceAuthPanel(): void {
     });
     card.append(disableBtn);
   } else if (deviceAuthProbe.verified && currentMode === "Unlocked") {
-    const form = el("div", { className: "form-grid" });
+    const form = el("div", { className: "form-grid device-enrollment" });
+    if (iphone) form.append(el("p", { text: i18n.t("iphoneEnrollNote") }));
     const pwInput = el("input", {
       type: "password",
-      placeholder: i18n.t("freshMasterPasswordLabel"),
+      placeholder: i18n.t("deviceMasterLabel"),
     });
-    const pinLbl = el("label", { className: "checkbox-row" });
+    pwInput.setAttribute("aria-label", i18n.t("freshMasterPasswordLabel"));
+    pwInput.autocomplete = "current-password";
+    const pinLbl = el("label", { className: "device-consent" });
     const pinChk = el("input", { type: "checkbox" });
-    pinLbl.append(pinChk, el("span", { text: i18n.t("deviceAuthPinDisclosure") }));
+    pinLbl.append(pinChk, el("span", { text: i18n.t(iphone ? "iphoneConsent" : "deviceAuthPinDisclosure") }));
     const enableBtn = el("button", { className: "primary", text: i18n.t("deviceAuthEnableBtn") });
+    const updateEnabled = () => { enableBtn.disabled = !pwInput.value || !pinChk.checked; };
+    pwInput.oninput = updateEnabled;
+    pwInput.onchange = updateEnabled;
+    pinChk.onchange = updateEnabled;
+    updateEnabled();
     enableBtn.addEventListener("click", () => {
+      if (!form.isConnected || !showingDeviceAuthPanel || !isUnlocked || currentMode !== "Unlocked" ||
+          !deviceAuthProbe.verified || deviceAuthEnrolled || !pwInput.value || !pinChk.checked) return;
       bannerEl.textContent = "";
       send({
         type: "device_auth_start_enroll",
@@ -1384,11 +1402,13 @@ function renderDeviceAuthPanel(): void {
         pinRiskDisclosed: pinChk.checked,
       });
       pwInput.value = "";
+      updateEnabled();
     });
     form.append(pwInput, pinLbl, enableBtn);
     card.append(form);
   }
 
+  if (iphone && deviceAuthProbe.verified) deviceTrial?.appendCleanup(card);
   workspaceSlot.replaceChildren(card);
 }
 

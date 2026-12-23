@@ -294,7 +294,19 @@ button.danger {
 
 button,summary { touch-action:manipulation; }
 button:active:not(:disabled) {filter:brightness(.92)}
-button.icon-only {border:0;background:transparent;padding:0;width:44px;height:44px;display:grid;place-items:center;color:var(--accent);font-size:0}
+/* A zero-size text label still creates an extra grid row beside ::before. */
+button.icon-only {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  width: 44px;
+  height: 44px;
+  color: var(--accent);
+  font-size: 0;
+}
 button.primary:disabled {background:var(--tint);color:var(--muted);opacity:1}
 input[type=checkbox] {width:21px;height:21px;flex:none;margin:0}
 :where(button, input, textarea, select, [tabindex]) {scroll-margin-block:72px 100px}

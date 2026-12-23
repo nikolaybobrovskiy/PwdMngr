@@ -60,12 +60,21 @@ export interface DeviceAuthProvider {
   }): Promise<DeviceAuthAssertOutput>;
 }
 
+export function isDeviceTestOrigin(origin: string): boolean {
+  return origin === "https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev" || /^http:\/\/localhost:\d+$/.test(origin);
+}
+
+export function isHomeScreenApp(): boolean {
+  return (navigator as Navigator & { standalone?: boolean }).standalone === true ||
+    window.matchMedia?.("(display-mode: standalone)").matches === true;
+}
+
 /**
  * A6 Gate 2 Platform Classification:
  * Only environments with verified offline-restart WebAuthn PRF support are marked verified.
  * Unverified or legacy environments keep the enrollment switch disabled while retaining master-password unlock.
  */
-export function classifyA6Platform(userAgent: string): {
+export function classifyA6Platform(userAgent: string, launch?: { origin: string; standalone: boolean }): {
   readonly platform: string;
   readonly gate2PrfVerified: boolean;
 } {
@@ -78,14 +87,21 @@ export function classifyA6Platform(userAgent: string): {
   const isChrome = /Chrome\//i.test(ua) && !isEdge;
   const isSafari = /Safari\//i.test(ua) && !isChrome && !isEdge;
 
+  // Only the iPhone Home Screen flow passed the physical offline trial.
+  // This permits an enrollment attempt, never an unlock or a synthetic PRF result.
+  if (isIos) {
+    const iphone = /\(iPhone; CPU iPhone OS (\d+)[_. ]/i.exec(ua);
+    if (iphone && Number(iphone[1]) >= 18 && launch?.standalone && isDeviceTestOrigin(launch.origin)) {
+      return { platform: "iphone-home-screen", gate2PrfVerified: true };
+    }
+    return { platform: "ios-safari-pwa", gate2PrfVerified: false };
+  }
   if (isWindows && isChrome) return { platform: "windows-chrome", gate2PrfVerified: true };
   if (isWindows && isEdge) return { platform: "windows-edge", gate2PrfVerified: true };
   if (isMac && isChrome) return { platform: "macos-chrome", gate2PrfVerified: true };
   if (isAndroid && isChrome) return { platform: "android-chrome", gate2PrfVerified: true };
-  // Safari 18+ supports PRF on macOS/iOS, but Home Screen PWA offline-restart PRF must be
-  // explicitly verified on physical iOS/macOS Safari hardware before flipping to true!
+  // macOS Safari still needs its own physical offline-restart check.
   if (isMac && isSafari) return { platform: "macos-safari", gate2PrfVerified: false };
-  if (isIos && isSafari) return { platform: "ios-safari-pwa", gate2PrfVerified: false };
   return { platform: "unknown", gate2PrfVerified: false };
 }
 
@@ -121,7 +137,9 @@ export class WebAuthnPrfDeviceAuthProvider implements DeviceAuthProvider {
         reason: "insecure_context",
       };
     }
-    const { platform, gate2PrfVerified } = classifyA6Platform(navigator.userAgent);
+    const { platform, gate2PrfVerified } = classifyA6Platform(navigator.userAgent, {
+      origin: window.location?.origin ?? "", standalone: isHomeScreenApp(),
+    });
     if (
       typeof PublicKeyCredential === "undefined" ||
       typeof navigator.credentials?.create !== "function" ||
@@ -153,7 +171,7 @@ export class WebAuthnPrfDeviceAuthProvider implements DeviceAuthProvider {
     }
 
     // Check WebAuthn L3 getClientCapabilities("extension:prf") if exposed by the browser
-    let prfSupported = gate2PrfVerified;
+    let advertised: boolean | undefined;
     const pkcAny = PublicKeyCredential as unknown as {
       getClientCapabilities?: () => Promise<Record<string, boolean>>;
     };
@@ -161,13 +179,14 @@ export class WebAuthnPrfDeviceAuthProvider implements DeviceAuthProvider {
       try {
         const caps = await pkcAny.getClientCapabilities();
         if (typeof caps["extension:prf"] === "boolean") {
-          prfSupported = caps["extension:prf"];
+          advertised = caps["extension:prf"];
         }
       } catch {
         // Fall back to verified platform table
       }
     }
 
+    const prfSupported = advertised ?? gate2PrfVerified;
     const verified = gate2PrfVerified && prfSupported;
     return {
       supported: true,
@@ -176,9 +195,9 @@ export class WebAuthnPrfDeviceAuthProvider implements DeviceAuthProvider {
       platform,
       reason: verified
         ? "verified_webauthn_prf"
-        : prfSupported
-          ? "unverified_platform_matrix"
-          : "prf_extension_unavailable",
+        : advertised === false
+          ? "prf_extension_unavailable"
+          : "unverified_platform_matrix",
     };
   }
 

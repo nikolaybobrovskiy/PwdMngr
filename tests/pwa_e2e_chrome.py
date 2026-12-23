@@ -207,6 +207,29 @@ def start_backend(backend: str, explicit_url: str | None) -> tuple[str, subproce
     return str(ready_info["url"]).rstrip("/"), proc
 
 
+async def check_icon_center(cdp: CdpSession, selector: str, row: str) -> None:
+    # The hit target can be centered even when the visible ::before mask isn't.
+    root = (await cdp.send("DOM.getDocument", {"depth": 0}))["root"]["nodeId"]
+
+    async def node(css):
+        result = await cdp.send("DOM.querySelector", {"nodeId": root, "selector": css})
+        assert result["nodeId"], css
+        return result["nodeId"]
+
+    button = await node(selector)
+    info = (await cdp.send("DOM.describeNode", {"nodeId": button, "depth": 1}))["node"]
+    glyph = next(p for p in info["pseudoElements"] if p["pseudoType"] == "before")
+    icon = (await cdp.send("DOM.getBoxModel", {"backendNodeId": glyph["backendNodeId"]}))["model"]["border"]
+    hit = (await cdp.send("DOM.getBoxModel", {"nodeId": button}))["model"]["border"]
+    field = (await cdp.send("DOM.getBoxModel", {"nodeId": await node(row)}))["model"]["border"]
+    assert hit[2] - hit[0] >= 44 and hit[5] - hit[1] >= 44, selector
+    assert icon[2] > icon[0] and icon[5] > icon[1], selector
+    dx = (icon[0] + icon[2] - hit[0] - hit[2]) / 2
+    dy = (icon[1] + icon[5] - hit[1] - hit[5]) / 2
+    row_dy = (icon[1] + icon[5] - field[1] - field[5]) / 2
+    assert max(abs(dx), abs(dy), abs(row_dy)) <= 0.5, (selector, dx, dy, row_dy)
+
+
 async def check_access_layout(cdp):
     for width in (320, 390):
         await cdp.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 820, 'deviceScaleFactor': 1, 'mobile': True})
@@ -214,6 +237,127 @@ async def check_access_layout(cdp):
             [...document.querySelectorAll('.access-panel button, .family-panel button')].filter(visible).every(b => {
                 const r = b.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth+1 && r.height >= 44;
             })"""), f'layout overflow or undersized control at {width}'
+
+
+SYNTHETIC_MASTER = 'SyntheticЁMaster#2026!'
+
+
+async def check_disclosure(cdp: CdpSession) -> None:
+    pt = await cdp.eval_js("""(() => {
+        const box=document.querySelector('.workspace input[type=checkbox]');
+        const label=box.closest('label'), text=label.querySelector('span');
+        label.scrollIntoView({block:'center'});
+        const r=box.getBoundingClientRect(), t=text.getBoundingClientRect();
+        const x=r.left+r.width/2, y=r.top+r.height/2;
+        return [x,y,Number(getComputedStyle(box).opacity),t.width,t.height,
+            document.elementFromPoint(x,y)===box, !box.checked, t.right<=innerWidth+1, document.documentElement.scrollWidth<=innerWidth];
+    })()""")
+    assert pt[2] == 1 and pt[3] > 100 and pt[4] > 20 and all(pt[5:]), ('device consent hidden or obstructed', pt)
+    for kind in ('mousePressed', 'mouseReleased'):
+        await cdp.send('Input.dispatchMouseEvent', {'type':kind, 'x':pt[0], 'y':pt[1], 'button':'left', 'clickCount':1})
+    assert await cdp.eval_js("document.querySelector('.workspace input[type=checkbox]').checked")
+
+
+async def check_ios_trial(cdp: CdpSession, unlock: Any) -> None:
+    # Chrome virtual authenticator, iPhone browser tab, then Home Screen. Not physical iOS proof.
+    hint = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
+        Object.defineProperty(navigator,'userAgent',{value:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'});
+        Object.defineProperty(navigator,'standalone',{value:false,configurable:true});
+        window.trialCommands = 0;
+        const postTrial = Worker.prototype.postMessage;
+        Worker.prototype.postMessage = function(cmd,...args) {
+            if (cmd?.type?.startsWith('device_auth_')) trialCommands++;
+            return postTrial.call(this,cmd,...args);
+        };
+    """})
+
+    async def reopen(offline: bool) -> None:
+        await cdp.eval_js('window.leavingTrialPage = true')
+        await cdp.send('Network.emulateNetworkConditions', {'offline':offline,'latency':0,
+            'downloadThroughput':-1,'uploadThroughput':-1})
+        await cdp.send('Page.reload', {'ignoreCache': False})
+        await wait_until(cdp, 'fresh locked document', """!window.leavingTrialPage &&
+            window.testState?.mode==='Locked' && visible(document.querySelector('[name=master]'))""")
+        assert await cdp.eval_js('navigator.onLine') == (not offline)
+
+    async def panel() -> None:
+        await unlock()
+        await wait_until(cdp, 'master unlock for diagnostics', "window.testState?.mode==='Unlocked'")
+        await cdp.eval_js("press('Profile'); press('Lock settings'); press('Quick unlock')")
+        await wait_until(cdp, 'iOS support probe resolved', """visible(document.querySelector('.device-trial')) &&
+            !document.querySelector('.workspace input[type=password]') &&
+            document.querySelector('.device-trial').textContent.includes('Browser tab')""")
+
+    await reopen(False)
+    await panel()
+    assert await cdp.eval_js("""document.querySelector('.workspace').innerText.includes('not been tested') &&
+        !localStorage.getItem('pwdmngr:trial:v1:tab') && trialCommands===0""")
+    await cdp.eval_js("""window.realCreate=navigator.credentials.create.bind(navigator.credentials);
+        navigator.credentials.create = async () => { throw new DOMException('cancel','NotAllowedError') };
+        press('Create test passkey')""")
+    await wait_until(cdp, 'cancel leaves trial unset', """document.querySelector('.device-trial').innerText.includes('cancelled') &&
+        !localStorage.getItem('pwdmngr:trial:v1:tab') && trialCommands===0""")
+    await cdp.eval_js('navigator.credentials.create=realCreate')
+    await cdp.eval_js("press('Create test passkey')")
+    await wait_until(cdp, 'test key saved', "document.querySelector('.device-trial')?.dataset.phase==='pending'")
+    assert await cdp.eval_js("trialCommands===0 && !document.querySelector('.device-trial .primary')")
+    await reopen(True)
+    await panel()
+    await cdp.eval_js("press('Test offline')")
+    await wait_until(cdp, 'matching PRF after offline restart', "document.querySelector('.device-trial')?.dataset.phase==='passed'")
+    assert await cdp.eval_js("""trialCommands===0 && !document.querySelector('.workspace input') &&
+        !document.querySelector('.workspace').innerText.includes('not been tested') &&
+        !navigator.onLine && document.documentElement.scrollWidth <= innerWidth""")
+    # Model a previous diagnostic build with a leftover Home Screen sample.
+    await cdp.eval_js("localStorage.setItem('pwdmngr:trial:v1:app',localStorage.getItem('pwdmngr:trial:v1:tab'))")
+    await cdp.eval_js("press('Clear test data')")
+    assert await cdp.eval_js("!localStorage.getItem('pwdmngr:trial:v1:tab') && !!localStorage.getItem('pwdmngr:v1:active-profile')")
+    home = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
+        Object.defineProperty(navigator,'standalone',{value:true});
+        window.realCreate = navigator.credentials.create.bind(navigator.credentials);
+        window.enrollmentAttempts = 0;
+        navigator.credentials.create = async options => {
+            enrollmentAttempts++;
+            if (options.publicKey.user.name === 'PwdMngr Test' || options.publicKey.authenticatorSelection.userVerification !== 'required')
+                throw Error('Wrong enrollment policy');
+            if (enrollmentAttempts === 1) throw new DOMException('cancel', 'NotAllowedError');
+            return realCreate(options);
+        };
+    """})
+    await reopen(False)
+    await unlock()
+    await wait_until(cdp, 'master unlock in Home Screen app', "window.testState?.mode==='Unlocked'")
+    await cdp.eval_js("press('Profile'); press('Lock settings'); press('Quick unlock')")
+    await wait_until(cdp, 'iPhone real setup, not diagnostic', """visible(document.querySelector('.workspace input[type=password]')) &&
+        !document.querySelector('.device-trial') && document.querySelector('.workspace').innerText.includes('Status: Off')""", timeout_sec=5)
+    assert await cdp.eval_js("""!!localStorage.getItem('pwdmngr:trial:v1:app') &&
+        !!document.querySelector('.workspace details') && trialCommands===0 && enrollmentAttempts===0 &&
+        document.querySelector('.device-enrollment button').disabled""")
+    await cdp.eval_js("fillField('.workspace input[type=password]', 'incorrect')")
+    assert await cdp.eval_js("document.querySelector('.device-enrollment button').disabled")
+    await check_disclosure(cdp)
+    await cdp.eval_js("press('Enable device authentication')")
+    await wait_until(cdp, 'wrong password rejected before device prompt', """document.querySelector('.operation-feedback').textContent.includes('Master password verification failed') && enrollmentAttempts===0""")
+    async def enroll() -> None:
+        await cdp.eval_js("fillField('.workspace input[type=password]', " + json.dumps(SYNTHETIC_MASTER) + "); press('Enable device authentication')")
+    await enroll()
+    await wait_until(cdp, 'cancel leaves enrollment off', """enrollmentAttempts===1 && document.querySelector('.workspace').innerText.includes('Status: Off') &&
+        document.querySelector('.operation-feedback').textContent.includes('cancelled')""")
+    await enroll()
+    await wait_until(cdp, 'iPhone enrolled', "enrollmentAttempts===2 && document.querySelector('.workspace').innerText.includes('Status: Enabled on this device')")
+    await cdp.eval_js("document.querySelector('.workspace details summary').click(); press('Clear test data')")
+    assert await cdp.eval_js("""!localStorage.getItem('pwdmngr:trial:v1:app') &&
+        document.querySelector('.workspace').innerText.includes('Status: Enabled on this device')""")
+    await reopen(True)
+    await wait_until(cdp, 'offline unlock option', "visible(document.querySelector('.auth-actions [data-icon=device]'))")
+    assert await cdp.eval_js("!navigator.onLine && visible(document.querySelector('[name=master]')) && !document.querySelector('[name=master]').value")
+    await cdp.eval_js("press('Unlock with device')")
+    await wait_until(cdp, 'iPhone offline WebAuthn unlock', "testState.mode==='Unlocked' && !navigator.onLine && trialCommands>=2")
+    await cdp.eval_js("press('Profile'); press('Lock settings'); press('Quick unlock'); press('Disable device authentication')")
+    await wait_until(cdp, 'iPhone disabled', "document.querySelector('.workspace').innerText.includes('Status: Off')")
+    for script in (home, hint):
+        await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': script['identifier']})
+    await reopen(False)
 
 
 async def run_e2e(
@@ -557,9 +701,10 @@ async def run_e2e(
                     if (!('serviceWorker' in navigator)) return null;
                     const reg = await navigator.serviceWorker.getRegistration();
                     if (!reg || !reg.active || !navigator.serviceWorker.controller) return null;
-                    const names = await caches.keys();
-                    if (names.length === 0) return null;
-                    const cache = await caches.open(names[0]);
+                    const build = document.querySelector('meta[name="pwdmngr-build"]').content;
+                    const cacheName = `pwdmngr-v2-${build}`;
+                    if (!(await caches.has(cacheName))) return null;
+                    const cache = await caches.open(cacheName);
                     const keys = (await cache.keys()).map(r => new URL(r.url).pathname);
                     const hasCore = keys.some(k => k.includes('ClientCore-'));
                     const hasKdf = keys.some(k => k.includes('ak0_wasm_kdf-'));
@@ -567,10 +712,13 @@ async def run_e2e(
                     const fontsCached = ['cyrillic','latin'].every(script =>
                         keys.some(k => k.includes('onest-' + script + '-') && k.endsWith('.woff2')));
                     if (!hasCore || !hasKdf || !hasOcr || !fontsCached) return null;
-                    return { scriptURL: reg.active.scriptURL, cacheName: names[0], cachedCount: keys.length };
+                    const shell = await cache.match('/');
+                    return { scriptURL: reg.active.scriptURL, cacheName, cachedCount: keys.length,
+                        directRoot: shell?.status === 200 && !shell.redirected && !keys.includes('/index.html') };
                 })()""",
                 timeout_sec=15.0,
             )
+            assert sw_info["directRoot"], 'Expected a direct root document with no cached /index.html redirect'
             report["serviceWorker"] = sw_info
 
             # 7. Bootstrap synthetic account & verify Worker + ClientCore.wasm initialize to Mode: Locked
@@ -586,7 +734,13 @@ async def run_e2e(
             )
 
             # 8. Unlock via real Web Worker + disposable ak0_wasm_kdf.wasm + navigator.locks + IndexedDB
-            await cdp.eval_js("fillField('[name=master]', 'SyntheticЁMaster#2026!'); press('Unlock')")
+            async def unlock_synthetic() -> None:
+                await cdp.eval_js("fillField('[name=master]', " + json.dumps(SYNTHETIC_MASTER) + "); press('Unlock')")
+            if has_node_logs and browser == 'chrome':
+                await check_ios_trial(cdp, unlock_synthetic)
+                report['simulatedIosPrfTrial'] = True
+                report['simulatedIphoneHomeScreenUnlock'] = True
+            await unlock_synthetic()
             await wait_until(cdp, "Unlocked and hydrated with KDF timing", """window.testState?.mode === 'Unlocked' && testState.timed &&
                 visible(document.querySelector('.sticky-actions button.primary'))""")
             assert await cdp.eval_js("""!document.querySelector('input[name=master]').value &&
@@ -668,6 +822,7 @@ async def run_e2e(
                 "Entry editor rendered",
                 "(() => !!document.querySelector('.form-grid > input[required]'))()",
             )
+            await check_icon_center(cdp, ".entry-editor .field-eye", ".entry-editor input[type=password]")
             await cdp.eval_js("window.failOnce='save_draft'; fillField('.form-grid > input[required]', 'Draft test')")
             await wait_until(cdp, "latest edits only in form", "document.querySelector('.operation-feedback').textContent.includes('Draft not updated')")
             assert await cdp.eval_js("document.querySelector('.form-grid > input[required]').value === 'Draft test' && !window.savedDraft")
@@ -687,6 +842,9 @@ async def run_e2e(
                     genBtn.click();
                 })()"""
             )
+            await check_icon_center(cdp, ".gen-preview [data-icon=eye]", ".gen-preview")
+            await check_icon_center(cdp, ".gen-preview [data-icon=sync]", ".gen-preview")
+            report["passwordIconCenters"] = True
             canary_pw = await wait_until(
                 cdp,
                 "Password generator dialog produced candidate",
@@ -760,6 +918,8 @@ async def run_e2e(
             # 11. Open Detail View -> secret masked by default, Reveal shows canary, Hide masks again
             await cdp.eval_js("document.querySelector('ul.list li.entry-row button').click()")
             await wait_until(cdp, "Detail view rendered", "(() => !!document.querySelector('.detail-grid'))()")
+            for icon in ("eye", "copy"):
+                await check_icon_center(cdp, f".detail-tools [data-icon={icon}]", f".detail-tools:has([data-icon={icon}])")
             mask_check = await cdp.eval_js(
                 f"""(() => {{
                     const canary = {json.dumps(canary_pw)};
@@ -960,16 +1120,8 @@ async def run_e2e(
                 "Device auth enrollment form rendered on verified platform",
                 """(() => [...document.querySelectorAll('.vault-shell button')].some(b => b.textContent.trim() === 'Enable device authentication'))()""",
             )
-            await cdp.eval_js(
-                """(() => {
-                    const pwInp = document.querySelector('.vault-shell input[type="password"]');
-                    pwInp.value = 'SyntheticЁMaster#2026!';
-                    const chk = document.querySelector('.vault-shell .form-grid input[type="checkbox"]');
-                    chk.checked = true;
-                    const enBtn = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Enable device authentication');
-                    enBtn.click();
-                })()"""
-            )
+            await check_disclosure(cdp)
+            await cdp.eval_js("fillField('.workspace input[type=password]', " + json.dumps(SYNTHETIC_MASTER) + "); press('Enable device authentication')")
             await wait_until(
                 cdp,
                 "WebAuthn PRF device authentication enrolled",

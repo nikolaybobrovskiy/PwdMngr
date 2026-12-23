@@ -64,8 +64,6 @@
   position: absolute;
   top: 3px;
   right: 4px;
-  display: grid;
-  place-items: center;
   height: 44px;
   width: 44px;
   color: var(--muted);
@@ -195,9 +193,12 @@ summary::-webkit-details-marker {
   display: none;
 }
 .entry-detail .entry-actions > button[data-icon],
-.bank-directory li button[data-icon] {
-  display: grid;
-  place-items: center;
+.bank-directory li button[data-icon],
+.entry-detail .detail-tools button[data-icon],
+.workspace .password-history-open {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   font-size: 0;
   background: transparent;
   padding: 0;
@@ -295,17 +296,7 @@ summary::-webkit-details-marker {
 }
 .entry-detail .detail-tools button[data-icon],
 .workspace .password-history-open {
-  display: grid;
-  place-items: center;
-  color: var(--accent);
-  background: none;
-  border: 0;
   border-radius: 13px;
-  font-size: 0;
-  padding: 0;
-  flex: none;
-  width: 44px;
-  height: 44px;
 }
 .entry-detail .detail-row:not(.highlighted) button[data-icon="copy"] {
   background: var(--tint);
