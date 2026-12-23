@@ -665,9 +665,9 @@ test("A15 enrollment: locking during a delayed write must not remove a newer loc
 test("Gate 2 [A14/A15 Device Auth]: Verified-env gate, fresh PW + PIN disclosure, cancelled/locked race, offline restart unlock & export", async () => {
   const h = await createGate2Harness();
   try {
-    // Platform classification gate (A6)
+    // Platform classification labels platforms without blocking by UA allowlist
     assert.equal(classifyA6Platform("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/142.0.0.0").gate2PrfVerified, true);
-    assert.equal(classifyA6Platform("Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) Safari/605.1.15").gate2PrfVerified, false);
+    assert.equal(classifyA6Platform("Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) Safari/605.1.15").gate2PrfVerified, true);
 
     const provider = new MockDeviceAuthProvider({ verified: true, platform: "windows-chrome" });
 

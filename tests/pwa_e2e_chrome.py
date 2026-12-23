@@ -355,62 +355,18 @@ async def check_enrollment_feedback(cdp: CdpSession) -> None:
         navigator.credentials.get = o => { testGets++; return get(o); }""")
 
 
-async def check_ios_trial(cdp: CdpSession, unlock: Any) -> None:
-    # Chrome virtual authenticator, iPhone browser tab, then Home Screen. Not physical iOS proof.
+async def check_ios_quick_unlock(cdp: CdpSession, unlock: Any) -> None:
+    # Chrome virtual authenticator emulating iPhone Safari tab and Home Screen. Not physical iOS proof.
+    await cdp.eval_js("localStorage.setItem('pwdmngr:trial:v1:tab','legacy'); localStorage.setItem('pwdmngr:trial:v1:app','legacy')")
     hint = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
-        Object.defineProperty(navigator,'userAgent',{value:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'});
+        Object.defineProperty(navigator,'userAgent',{value:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1'});
         Object.defineProperty(navigator,'standalone',{value:false,configurable:true});
-        window.trialCommands = 0;
-        const postTrial = Worker.prototype.postMessage;
+        window.deviceAuthCommands = 0;
+        const postAuth = Worker.prototype.postMessage;
         Worker.prototype.postMessage = function(cmd,...args) {
-            if (cmd?.type?.startsWith('device_auth_')) trialCommands++;
-            return postTrial.call(this,cmd,...args);
+            if (cmd?.type?.startsWith('device_auth_')) deviceAuthCommands++;
+            return postAuth.call(this,cmd,...args);
         };
-    """})
-
-    async def reopen(offline: bool) -> None:
-        await cdp.eval_js('window.leavingTrialPage = true')
-        await cdp.send('Network.emulateNetworkConditions', {'offline':offline,'latency':0,
-            'downloadThroughput':-1,'uploadThroughput':-1})
-        await cdp.send('Page.reload', {'ignoreCache': False})
-        await wait_until(cdp, 'fresh locked document', """!window.leavingTrialPage &&
-            window.testState?.mode==='Locked' && visible(document.querySelector('[name=master]'))""")
-        assert await cdp.eval_js('navigator.onLine') == (not offline)
-
-    async def panel() -> None:
-        await unlock()
-        await wait_until(cdp, 'master unlock for diagnostics', "window.testState?.mode==='Unlocked'")
-        await cdp.eval_js("press('Profile'); press('Lock settings'); press('Quick unlock')")
-        await wait_until(cdp, 'iOS support probe resolved', """visible(document.querySelector('.device-trial')) &&
-            !document.querySelector('.workspace input[type=password]') &&
-            document.querySelector('.device-trial').textContent.includes('Browser tab')""")
-
-    await reopen(False)
-    await panel()
-    assert await cdp.eval_js("""document.querySelector('.workspace').innerText.includes('not been tested') &&
-        !localStorage.getItem('pwdmngr:trial:v1:tab') && trialCommands===0""")
-    await cdp.eval_js("""window.realCreate=navigator.credentials.create.bind(navigator.credentials);
-        navigator.credentials.create = async () => { throw new DOMException('cancel','NotAllowedError') };
-        press('Create test passkey')""")
-    await wait_until(cdp, 'cancel leaves trial unset', """document.querySelector('.device-trial').innerText.includes('cancelled') &&
-        !localStorage.getItem('pwdmngr:trial:v1:tab') && trialCommands===0""")
-    await cdp.eval_js('navigator.credentials.create=realCreate')
-    await cdp.eval_js("press('Create test passkey')")
-    await wait_until(cdp, 'test key saved', "document.querySelector('.device-trial')?.dataset.phase==='pending'")
-    assert await cdp.eval_js("trialCommands===0 && !document.querySelector('.device-trial .primary')")
-    await reopen(True)
-    await panel()
-    await cdp.eval_js("press('Test offline')")
-    await wait_until(cdp, 'matching PRF after offline restart', "document.querySelector('.device-trial')?.dataset.phase==='passed'")
-    assert await cdp.eval_js("""trialCommands===0 && !document.querySelector('.workspace input') &&
-        !document.querySelector('.workspace').innerText.includes('not been tested') &&
-        !navigator.onLine && document.documentElement.scrollWidth <= innerWidth""")
-    # Model a previous diagnostic build with a leftover Home Screen sample.
-    await cdp.eval_js("localStorage.setItem('pwdmngr:trial:v1:app',localStorage.getItem('pwdmngr:trial:v1:tab'))")
-    await cdp.eval_js("press('Clear test data')")
-    assert await cdp.eval_js("!localStorage.getItem('pwdmngr:trial:v1:tab') && !!localStorage.getItem('pwdmngr:v1:active-profile')")
-    home = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
-        Object.defineProperty(navigator,'standalone',{value:true});
         window.realCreate = navigator.credentials.create.bind(navigator.credentials);
         window.enrollmentAttempts = 0;
         navigator.credentials.create = async options => {
@@ -421,15 +377,28 @@ async def check_ios_trial(cdp: CdpSession, unlock: Any) -> None:
             return realCreate(options);
         };
     """})
+
+    async def reopen(offline: bool) -> None:
+        await cdp.eval_js('window.leavingIosPage = true')
+        await cdp.send('Network.emulateNetworkConditions', {'offline':offline,'latency':0,
+            'downloadThroughput':-1,'uploadThroughput':-1})
+        await cdp.send('Page.reload', {'ignoreCache': False})
+        await wait_until(cdp, 'fresh locked document', """!window.leavingIosPage &&
+            window.testState?.mode==='Locked' && visible(document.querySelector('[name=master]'))""")
+        assert await cdp.eval_js('navigator.onLine') == (not offline)
+
+    # Browser tab: legacy diagnostic keys cleared on startup; direct quick unlock setup shown with no trial UI.
     await reopen(False)
+    assert await cdp.eval_js("""!localStorage.getItem('pwdmngr:trial:v1:tab') &&
+        !localStorage.getItem('pwdmngr:trial:v1:app') && !!localStorage.getItem('pwdmngr:v1:active-profile')""")
     await unlock()
-    await wait_until(cdp, 'master unlock in Home Screen app', "window.testState?.mode==='Unlocked'")
+    await wait_until(cdp, 'master unlock in iPhone browser tab', "window.testState?.mode==='Unlocked'")
     await cdp.eval_js("press('Profile'); press('Lock settings'); press('Quick unlock')")
-    await wait_until(cdp, 'iPhone real setup, not diagnostic', """visible(document.querySelector('.workspace input[type=password]')) &&
+    await wait_until(cdp, 'iPhone tab direct setup, no diagnostic trial', """visible(document.querySelector('.workspace input[type=password]')) &&
         !document.querySelector('.device-trial') && document.querySelector('.workspace').innerText.includes('Status: Off')""", timeout_sec=5)
-    assert await cdp.eval_js("""!!localStorage.getItem('pwdmngr:trial:v1:app') &&
-        !!document.querySelector('.workspace details') && trialCommands===0 && enrollmentAttempts===0 &&
-        document.querySelector('.device-enrollment button').disabled""")
+    assert await cdp.eval_js("""deviceAuthCommands===0 && enrollmentAttempts===0 &&
+        document.querySelector('.device-enrollment button').disabled &&
+        document.documentElement.scrollWidth <= innerWidth""")
     await cdp.eval_js("fillField('.workspace input[type=password]', 'incorrect')")
     assert await cdp.eval_js("document.querySelector('.device-enrollment button').disabled")
     await check_disclosure(cdp)
@@ -445,17 +414,23 @@ async def check_ios_trial(cdp: CdpSession, unlock: Any) -> None:
     assert await cdp.eval_js("document.querySelector('.enroll-error[open]').textContent.includes('os_check_not_allowed')")
     await cdp.eval_js("document.querySelector('.enroll-error button').click()")
     await enroll()
-    await wait_until(cdp, 'iPhone enrolled', "enrollmentAttempts===2 && document.querySelector('.workspace').innerText.includes('Status: Enabled on this device')")
-    await cdp.eval_js("document.querySelector('.workspace details summary').click(); press('Clear test data')")
-    assert await cdp.eval_js("""!localStorage.getItem('pwdmngr:trial:v1:app') &&
-        document.querySelector('.workspace').innerText.includes('Status: Enabled on this device')""")
+    await wait_until(cdp, 'iPhone tab enrolled', "enrollmentAttempts===2 && document.querySelector('.workspace').innerText.includes('Status: Enabled on this device (iPhone)')")
     await reopen(True)
     await wait_until(cdp, 'offline unlock option', "visible(document.querySelector('.auth-actions [data-icon=device]'))")
     assert await cdp.eval_js("!navigator.onLine && visible(document.querySelector('[name=master]')) && !document.querySelector('[name=master]').value")
     await cdp.eval_js("press('Unlock with device')")
-    await wait_until(cdp, 'iPhone offline WebAuthn unlock', "testState.mode==='Unlocked' && !navigator.onLine && trialCommands>=2")
+    await wait_until(cdp, 'iPhone offline WebAuthn unlock', "testState.mode==='Unlocked' && !navigator.onLine && deviceAuthCommands>=2")
     await cdp.eval_js("press('Profile'); press('Lock settings'); press('Quick unlock'); press('Disable device authentication')")
     await wait_until(cdp, 'iPhone disabled', "document.querySelector('.workspace').innerText.includes('Status: Off')")
+
+    # Home Screen mode also offers direct enrollment without trial UI.
+    home = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {'source': "Object.defineProperty(navigator,'standalone',{value:true});"})
+    await reopen(False)
+    await unlock()
+    await wait_until(cdp, 'master unlock in Home Screen app', "window.testState?.mode==='Unlocked'")
+    await cdp.eval_js("press('Profile'); press('Lock settings'); press('Quick unlock')")
+    await wait_until(cdp, 'iPhone Home Screen direct setup', """visible(document.querySelector('.workspace input[type=password]')) &&
+        !document.querySelector('.device-trial') && document.querySelector('.workspace').innerText.includes('Status: Off')""", timeout_sec=5)
     for script in (home, hint):
         await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': script['identifier']})
     await reopen(False)
@@ -932,9 +907,8 @@ async def run_e2e(
             async def unlock_synthetic() -> None:
                 await cdp.eval_js("fillField('[name=master]', " + json.dumps(SYNTHETIC_MASTER) + "); press('Unlock')")
             if has_node_logs and browser == 'chrome':
-                await check_ios_trial(cdp, unlock_synthetic)
-                report['simulatedIosPrfTrial'] = True
-                report['simulatedIphoneHomeScreenUnlock'] = True
+                await check_ios_quick_unlock(cdp, unlock_synthetic)
+                report['simulatedIosQuickUnlock'] = True
             await unlock_synthetic()
             await wait_until(cdp, "Unlocked and hydrated with KDF timing", """window.testState?.mode === 'Unlocked' && testState.timed &&
                 visible(document.querySelector('.sticky-actions button.primary'))""")

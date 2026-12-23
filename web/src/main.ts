@@ -10,8 +10,7 @@ import { renderDevicesPanel, renderPasswordPanel } from "./ui/accountPanels.ts";
 import { renderFamilyPanel } from "./ui/familyPanel.ts";
 import type { AccessPanel, AccessCall, AccessResult } from "./access.ts";
 import { createAuthScreens } from "./ui/authScreens.ts";
-import { deviceNotice, prepareDeviceTrial } from "./ui/deviceTrial.ts";
-import { enrollmentFeedback } from "./ui/deviceEnrollment.ts";
+import { clearLegacyTrialStorage, deviceNotice, enrollmentFeedback } from "./ui/deviceEnrollment.ts";
 import { createCopyAction, selectRows, type VaultTab } from "./ui/vaultActions.ts";
 import clientWasmUrl from "../../generated/ak0/ClientCore/ClientCore.wasm?url";
 import kdfWasmUrl from "../../generated/ak0/Kdf/ak0_wasm_kdf.wasm?url";
@@ -148,9 +147,7 @@ let backupPanelRevision = 0;
 let showingBankManager = false;
 let showingSettings = false;
 let showingDeviceAuthPanel = false;
-const deviceTrial = prepareDeviceTrial(deviceAuthProvider, i18n, () =>
-  showingDeviceAuthPanel && isUnlocked && currentMode === "Unlocked" && !deviceAuthEnrolled &&
-  !deviceAuthProbe.verified && deviceAuthProbe.reason === "unverified_platform_matrix");
+clearLegacyTrialStorage();
 let pendingNewEntryType: vault_domain_EntryType | null = null;
 let timerRequest: number | null = null;
 let diagnosticsRequest: number | null = null;
@@ -1033,7 +1030,6 @@ function clearWorkspace(): void {
   activeEditorHandle = null;
   if (showingDeviceAuthPanel) {
     enrollment.reset();
-    deviceTrial?.cancel();
     activeDeviceAuthAbort?.abort();
     activeDeviceAuthAbort = null;
   }
@@ -1091,7 +1087,6 @@ function maskVisibleSecretsOnly(): void {
     bannerEl.replaceChildren();
     renderDeviceAuthPanel();
   }
-  deviceTrial?.cancel();
   auth.mask();
   activeBackupHandle?.mask();
   if (pendingDeviceAuthExportArgs || (activeBackupHandle && activeDeviceAuthAbort)) {
@@ -1403,20 +1398,18 @@ function renderDeviceAuthPanel(): void {
   closeBtn.className = "panel-back";
   card.append(closeBtn, top);
 
-  const iphone = deviceAuthProbe.platform === "iphone-home-screen";
+  const iphone = deviceAuthProbe.platform === "iphone-home-screen" || deviceAuthProbe.platform === "iphone-safari";
+  const ipad = deviceAuthProbe.platform === "ipad-home-screen" || deviceAuthProbe.platform === "ipad-safari";
+  const platformLabel = iphone ? "iPhone" : ipad ? "iPad" : deviceAuthProbe.platform;
   const statusText = deviceAuthEnrolled
-    ? i18n.t("deviceAuthStatusEnrolled", { platform: iphone ? "iPhone" : deviceAuthProbe.platform })
+    ? i18n.t("deviceAuthStatusEnrolled", { platform: platformLabel })
     : i18n.t("deviceAuthStatusOff");
   card.append(el("p", { className: "muted", text: statusText }));
 
   if (!deviceAuthProbe.verified) {
     const notice = deviceNotice(deviceAuthProbe.reason);
-    if (deviceTrial && deviceAuthProbe.reason === "unverified_platform_matrix" && !deviceAuthEnrolled && currentMode === "Unlocked") {
-      card.append(deviceTrial.element());
-    } else {
-      card.append(el("p", { className: notice === "deviceAuthUnverifiedNote" || notice === "deviceChecking" ? "muted" : "banner-warn",
-        text: i18n.t(notice) }));
-    }
+    card.append(el("p", { className: notice === "deviceUnavailable" || notice === "deviceChecking" ? "muted" : "banner-warn",
+      text: i18n.t(notice) }));
   }
 
   if (deviceAuthEnrolled) {
@@ -1430,7 +1423,6 @@ function renderDeviceAuthPanel(): void {
     card.append(disableBtn);
   } else if (deviceAuthProbe.verified && currentMode === "Unlocked") {
     const form = el("fieldset", { className: "form-grid device-enrollment" });
-    if (iphone) form.append(el("p", { text: i18n.t("iphoneEnrollNote") }));
     if (deviceAuthProbe.platform === "windows-chrome") form.append(el("p", { className: "muted", text: i18n.t("enrollWindows") }));
     const pwInput = el("input", {
       type: "password",
@@ -1466,7 +1458,6 @@ function renderDeviceAuthPanel(): void {
     card.append(form);
   }
 
-  if (iphone && deviceAuthProbe.verified) deviceTrial?.appendCleanup(card);
   enrollment.render(card, card.querySelector("fieldset") ?? undefined);
   workspaceSlot.replaceChildren(card);
 }

@@ -1,6 +1,27 @@
 import type { EnrollmentStep } from "../adapters/deviceAuth.ts";
-import type { I18nController } from "../i18n/messages.ts";
+import type { I18nController, MessageKey } from "../i18n/messages.ts";
 import { el } from "./entryForms.ts";
+
+export function clearLegacyTrialStorage(storage?: Pick<Storage, "removeItem">): void {
+  try {
+    const store = storage ?? globalThis.localStorage;
+    store?.removeItem("pwdmngr:trial:v1:app");
+    store?.removeItem("pwdmngr:trial:v1:tab");
+  } catch {
+    // Ignore restricted storage; quick unlock does not depend on legacy diagnostic keys.
+  }
+}
+
+export function deviceNotice(reason: string): MessageKey {
+  switch (reason) {
+    case "probing": return "deviceChecking";
+    case "insecure_context": return "deviceInsecure";
+    case "webauthn_unavailable": return "deviceNoApi";
+    case "no_platform_authenticator": return "deviceNoPlatform";
+    case "prf_extension_unavailable": return "deviceNoPrf";
+    default: return "deviceUnavailable";
+  }
+}
 
 // Panel-local, deliberately not part of the persisted profile or sync diagnostics.
 // Neither the credential, user, PRF input/output nor raw DOMException is retained.

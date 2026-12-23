@@ -9,8 +9,8 @@ import {
  * Gate 2 Optional Device Authentication Adapter (A14 / A15 / A27).
  *
  * Security & Platform Policy:
- * - OFF by default; exposed ONLY on environments verified in Gate 2 (A6 matrix) with hardware/OS
- *   WebAuthn user-verifying platform authenticator + PRF extension support.
+ * - OFF by default; exposed whenever the browser runs in a secure context with a hardware/OS
+ *   WebAuthn user-verifying platform authenticator and PRF is not reported unavailable.
  * - Never collects or sees the OS PIN; always requires disclosure that OS PIN may satisfy OS check.
  * - Never stores raw PRF output, vault key, or master password; IDB stores ONLY credentialId,
  *   random PRF salt, and AK0 AEAD-wrapped vault key bound to (accountId, deviceAuthId, passwordVersion).
@@ -63,21 +63,17 @@ export interface DeviceAuthProvider {
   }): Promise<DeviceAuthAssertOutput>;
 }
 
-export function isDeviceTestOrigin(origin: string): boolean {
-  return origin === "https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev" || /^http:\/\/localhost:\d+$/.test(origin);
-}
-
 export function isHomeScreenApp(): boolean {
-  return (navigator as Navigator & { standalone?: boolean }).standalone === true ||
-    window.matchMedia?.("(display-mode: standalone)").matches === true;
+  return (typeof navigator !== "undefined" && (navigator as Navigator & { standalone?: boolean }).standalone === true) ||
+    (typeof window !== "undefined" && window.matchMedia?.("(display-mode: standalone)").matches === true);
 }
 
 /**
- * A6 Gate 2 Platform Classification:
- * Only environments with verified offline-restart WebAuthn PRF support are marked verified.
- * Unverified or legacy environments keep the enrollment switch disabled while retaining master-password unlock.
+ * Platform classification for local status labels and enrollment metadata.
+ * Runtime availability is decided by browser WebAuthn + UVPA + PRF capability probing,
+ * not a hardcoded browser/origin allowlist.
  */
-export function classifyA6Platform(userAgent: string, launch?: { origin: string; standalone: boolean }): {
+export function classifyA6Platform(userAgent: string, launch?: { origin?: string; standalone?: boolean }): {
   readonly platform: string;
   readonly gate2PrfVerified: boolean;
 } {
@@ -90,22 +86,22 @@ export function classifyA6Platform(userAgent: string, launch?: { origin: string;
   const isChrome = /Chrome\//i.test(ua) && !isEdge;
   const isSafari = /Safari\//i.test(ua) && !isChrome && !isEdge;
 
-  // Only the iPhone Home Screen flow passed the physical offline trial.
-  // This permits an enrollment attempt, never an unlock or a synthetic PRF result.
   if (isIos) {
-    const iphone = /\(iPhone; CPU iPhone OS (\d+)[_. ]/i.exec(ua);
-    if (iphone && Number(iphone[1]) >= 18 && launch?.standalone && isDeviceTestOrigin(launch.origin)) {
-      return { platform: "iphone-home-screen", gate2PrfVerified: true };
+    if (/iPad/i.test(ua)) {
+      return { platform: launch?.standalone ? "ipad-home-screen" : "ipad-safari", gate2PrfVerified: true };
     }
-    return { platform: "ios-safari-pwa", gate2PrfVerified: false };
+    if (/iPhone/i.test(ua)) {
+      return { platform: launch?.standalone ? "iphone-home-screen" : "iphone-safari", gate2PrfVerified: true };
+    }
+    return { platform: launch?.standalone ? "ios-home-screen" : "ios-safari", gate2PrfVerified: true };
   }
   if (isWindows && isChrome) return { platform: "windows-chrome", gate2PrfVerified: true };
   if (isWindows && isEdge) return { platform: "windows-edge", gate2PrfVerified: true };
   if (isMac && isChrome) return { platform: "macos-chrome", gate2PrfVerified: true };
   if (isAndroid && isChrome) return { platform: "android-chrome", gate2PrfVerified: true };
-  // macOS Safari still needs its own physical offline-restart check.
-  if (isMac && isSafari) return { platform: "macos-safari", gate2PrfVerified: false };
-  return { platform: "unknown", gate2PrfVerified: false };
+  if (isMac && isSafari) return { platform: "macos-safari", gate2PrfVerified: true };
+  if (/Firefox\//i.test(ua)) return { platform: "firefox", gate2PrfVerified: true };
+  return { platform: "browser", gate2PrfVerified: true };
 }
 
 interface PrfExtensionResults {
@@ -160,8 +156,8 @@ export class WebAuthnPrfDeviceAuthProvider implements DeviceAuthProvider {
         reason: "insecure_context",
       };
     }
-    const { platform, gate2PrfVerified } = classifyA6Platform(navigator.userAgent, {
-      origin: window.location?.origin ?? "", standalone: isHomeScreenApp(),
+    const { platform } = classifyA6Platform(navigator.userAgent, {
+      standalone: isHomeScreenApp(),
     });
     if (
       typeof PublicKeyCredential === "undefined" ||
@@ -209,18 +205,14 @@ export class WebAuthnPrfDeviceAuthProvider implements DeviceAuthProvider {
       }
     }
 
-    const prfSupported = advertised ?? gate2PrfVerified;
-    const verified = gate2PrfVerified && prfSupported;
+    const prfSupported = advertised !== false;
+    const verified = prfSupported;
     return {
       supported: true,
       verified,
       prfSupported,
       platform,
-      reason: verified
-        ? "verified_webauthn_prf"
-        : advertised === false
-          ? "prf_extension_unavailable"
-          : "unverified_platform_matrix",
+      reason: verified ? "verified_webauthn_prf" : "prf_extension_unavailable",
     };
   }
 
