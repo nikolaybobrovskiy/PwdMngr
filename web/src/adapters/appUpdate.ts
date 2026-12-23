@@ -7,11 +7,31 @@ export function runningVersion(): string {
 }
 
 let registration: Promise<ServiceWorkerRegistration | null> | undefined;
+let ocrPrecacheBound = false;
+function requestOcrPrecache(reg: ServiceWorkerRegistration | null): void {
+  const sw = reg?.active;
+  if (!sw) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  try {
+    sw.postMessage({ type: "precache-ocr" });
+  } catch {
+    // Non-blocking background hint only.
+  }
+}
 export async function registerAppWorker(): Promise<ServiceWorkerRegistration | null> {
   try {
     if (typeof navigator === "undefined" || !navigator.serviceWorker || runningVersion() === "dev") return null;
     registration ??= navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" });
-    return await registration;
+    const reg = await registration;
+    if (!ocrPrecacheBound) {
+      ocrPrecacheBound = true;
+      void navigator.serviceWorker.ready.then(requestOcrPrecache).catch(() => {});
+      navigator.serviceWorker.addEventListener("controllerchange", () => requestOcrPrecache(reg));
+      if (typeof window !== "undefined") {
+        window.addEventListener("online", () => requestOcrPrecache(reg));
+      }
+    }
+    return reg;
   } catch {
     registration = undefined;
     return null;

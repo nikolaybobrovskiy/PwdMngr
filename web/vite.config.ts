@@ -6,11 +6,31 @@ import { defineConfig, type Plugin } from "vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+const MODEL_MANIFEST = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, "ocr-models/manifest.json"), "utf8"),
+) as {
+  readonly files: ReadonlyArray<{
+    readonly name: string;
+    readonly sha256: string;
+  }>;
+};
+
 const OCR_ASSET_SPECS = [
-  { src: "node_modules/tesseract.js/dist/worker.min.js", name: "worker.min.js" },
-  { src: "node_modules/tesseract.js-core/tesseract-core-simd-lstm.wasm.js", name: "tesseract-core-simd-lstm.wasm.js" },
-  { src: "node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz", name: "eng.traineddata.gz" },
-  { src: "node_modules/@tesseract.js-data/rus/4.0.0_best_int/rus.traineddata.gz", name: "rus.traineddata.gz" },
+  ...MODEL_MANIFEST.files.map((f) => ({
+    src: `ocr-models/${f.name}`,
+    name: f.name,
+    expectedSha256: f.sha256,
+  })),
+  {
+    src: "node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs",
+    name: "ort-wasm-simd-threaded.mjs",
+    expectedSha256: undefined as string | undefined,
+  },
+  {
+    src: "node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm",
+    name: "ort-wasm-simd-threaded.wasm",
+    expectedSha256: undefined as string | undefined,
+  },
 ] as const;
 
 function computeOcrAssets() {
@@ -18,6 +38,12 @@ function computeOcrAssets() {
   const files = OCR_ASSET_SPECS.map((spec) => {
     const abs = path.resolve(__dirname, spec.src);
     const bytes = fs.readFileSync(abs);
+    if (spec.expectedSha256) {
+      const actual = crypto.createHash("sha256").update(bytes).digest("hex");
+      if (actual !== spec.expectedSha256) {
+        throw new Error(`OCR model SHA-256 mismatch for ${spec.name}: expected ${spec.expectedSha256}, got ${actual}`);
+      }
+    }
     hash.update(spec.name);
     hash.update(bytes);
     return { name: spec.name, bytes };
@@ -30,11 +56,9 @@ function computeOcrAssets() {
 const OCR_BUNDLE = computeOcrAssets();
 
 /**
- * Copies the exact pinned Tesseract.js 7.0.0 browser assets into dist/ocr/<content-hash>/
- * and injects:
- * - Main app precache manifest (PRECACHE_URLS) excluding /ocr/*
- * - Separate content-versioned OCR model cache manifest (OCR_CACHE_NAME / OCR_PRECACHE_URLS)
- * so first-visit Airplane Mode launch works without duplicating ~9.5 MB of models on every release.
+ * Copies the verified PP-OCR models (PP-OCRv3_mobile_det + eslav_PP-OCRv5_mobile_rec + dict.txt)
+ * and the matching onnxruntime-web WASM runtime pair into dist/ocr/<content-hash>/,
+ * keeping them out of the main app PRECACHE_URLS so routine releases stay tiny and fast.
  */
 function injectSwPrecacheManifest(): Plugin {
   return {
@@ -43,6 +67,17 @@ function injectSwPrecacheManifest(): Plugin {
       const distDir = path.resolve(__dirname, "dist");
       const swPath = path.join(distDir, "sw.js");
       if (!fs.existsSync(swPath)) return;
+
+      // Remove duplicate onnxruntime-web WASM emitted by Vite into /assets/;
+      // ocrWorker strictly loads it from /ocr/<hash>/ via ort.env.wasm.wasmPaths.
+      const assetsDir = path.join(distDir, "assets");
+      if (fs.existsSync(assetsDir)) {
+        for (const f of fs.readdirSync(assetsDir)) {
+          if (f.startsWith("ort-wasm") && f.endsWith(".wasm")) {
+            fs.unlinkSync(path.join(assetsDir, f));
+          }
+        }
+      }
 
       // Copy versioned OCR assets outside Vite's JS bundle graph
       const ocrDir = path.join(distDir, "ocr", OCR_BUNDLE.ocrHash);
@@ -70,6 +105,8 @@ function injectSwPrecacheManifest(): Plugin {
           } else {
             const rel = "/" + path.relative(distDir, full).replace(/\\/g, "/");
             if (rel === "/sw.js" || rel === "/_headers" || rel.startsWith("/ocr/")) continue;
+            // Ensure onnxruntime-web's 15 MB .wasm isn't duplicated in main /assets/ precache
+            if (rel.startsWith("/assets/ort-wasm") && rel.endsWith(".wasm")) continue;
             // Hash the HTML bytes, but precache the document only at its
             // canonical URL. Workers static assets redirect /index.html to /.
             if (rel !== "/index.html") urls.add(rel);

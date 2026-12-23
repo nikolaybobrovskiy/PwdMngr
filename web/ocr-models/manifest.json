@@ -1,0 +1,28 @@
+{
+  "sourceRepo": "monkt/paddleocr-onnx",
+  "revision": "7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65",
+  "license": "Apache-2.0",
+  "files": [
+    {
+      "name": "det.onnx",
+      "upstreamPath": "detection/v3/det.onnx",
+      "modelName": "PP-OCRv3_mobile_det",
+      "bytes": 2429873,
+      "sha256": "ee40e80071ba3a320d4efda75f3e22047a7d049e9bf7bcaaf9daea23fc21b935"
+    },
+    {
+      "name": "rec.onnx",
+      "upstreamPath": "languages/eslav/rec.onnx",
+      "modelName": "eslav_PP-OCRv5_mobile_rec",
+      "bytes": 7870092,
+      "sha256": "dc6bf0e855247decce214ba6dae5bc135fa0ad725a5918a7fcfb59fad6c9cdee"
+    },
+    {
+      "name": "dict.txt",
+      "upstreamPath": "languages/eslav/dict.txt",
+      "modelName": "ppocrv5_eslav_dict",
+      "bytes": 1663,
+      "sha256": "3e95f1581557162870cacdba5af91a4c6be2890710d395b0c3c7578e7ee5e6eb"
+    }
+  ]
+}

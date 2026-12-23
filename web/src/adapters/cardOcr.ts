@@ -582,8 +582,8 @@ export class InProcessOfflineCardOcrEngine implements CardOcrEngine {
  *   so zero OCR memory or card pixels remain resident!
  */
 export class DisposableWorkerCardOcrEngine implements CardOcrEngine {
-  public readonly name = "tesseract-7.0.0-eng+rus-wasm";
-  public readonly version = "7.0.0";
+  public readonly name = "ppocr-v3-det+v5-eslav-rec";
+  public readonly version = "v3+v5-eslav";
   private activeWorker: Worker | null = null;
   private activeReject: ((reason?: unknown) => void) | null = null;
 
@@ -613,7 +613,7 @@ export class DisposableWorkerCardOcrEngine implements CardOcrEngine {
       let settled = false;
       const timer = setTimeout(() => {
         settleReject(new Error("OCR timed out"));
-      }, 30_000);
+      }, 90_000);
       const cleanup = () => {
         clearTimeout(timer);
         opts?.signal?.removeEventListener("abort", onAbort);

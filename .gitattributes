@@ -1,0 +1,4 @@
+# Preserve exact bytes of pinned OCR models and dictionary so SHA-256 checks
+# succeed on Windows checkouts with core.autocrlf=true.
+web/ocr-models/** -text
+web/ocr-models/*.onnx binary

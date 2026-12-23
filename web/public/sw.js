@@ -7,8 +7,9 @@ const PRECACHE_URLS = /*__PWDMNGR_PRECACHE_URLS__*/ [
   "/icon-512.png",
   "/icon.svg",
 ];
-// Separate content-versioned cache for offline OCR engine & language models
-// so routine app releases do not re-download ~9.5 MB of unchanged model data.
+// Separate content-versioned cache for offline OCR engine & models (~25 MB raw).
+// Cached on demand (and on explicit `precache-ocr` message) so routine app updates
+// never block or fail waiting on a large model download.
 const OCR_CACHE_NAME = "__PWDMNGR_OCR_CACHE_NAME__";
 const OCR_PRECACHE_URLS = /*__PWDMNGR_OCR_PRECACHE_URLS__*/ [];
 
@@ -17,6 +18,9 @@ self.addEventListener("message", (event) => {
   if (event.data?.type === "build") event.ports[0]?.postMessage(BUILD);
   if (event.data?.type === "activate-build" && event.data.build === BUILD) {
     event.waitUntil(self.skipWaiting());
+  }
+  if (event.data?.type === "precache-ocr" && OCR_PRECACHE_URLS.length > 0) {
+    event.waitUntil(precacheMissing(OCR_CACHE_NAME, OCR_PRECACHE_URLS, true));
   }
 });
 
@@ -54,12 +58,8 @@ async function precacheMissing(cacheName, urls, validateNonHtml) {
 }
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    Promise.all([
-      caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS.map((path) => path === "/" ? shellRequest() : path))),
-      OCR_PRECACHE_URLS.length > 0 ? precacheMissing(OCR_CACHE_NAME, OCR_PRECACHE_URLS, true) : Promise.resolve(),
-    ]),
-  );
+  const requests = PRECACHE_URLS.map((path) => path === "/" ? shellRequest() : path);
+  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(requests)));
 });
 
 self.addEventListener("activate", (event) => {
@@ -87,7 +87,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Serve versioned OCR assets from the separate model cache.
+  // Serve versioned OCR assets from the separate model cache (populated on demand).
   if (OCR_PRECACHE_URLS.includes(url.pathname) && !url.search) {
     event.respondWith(
       caches.open(OCR_CACHE_NAME).then((cache) => cache.match(event.request)).then(
@@ -96,7 +96,7 @@ self.addEventListener("fetch", (event) => {
           fetch(event.request).then((resp) => {
             if (isCacheableStaticResponse(resp)) {
               const clone = resp.clone();
-              caches.open(OCR_CACHE_NAME).then((cache) => cache.put(event.request, clone));
+              event.waitUntil(caches.open(OCR_CACHE_NAME).then((cache) => cache.put(event.request, clone)));
             }
             return resp;
           }),
