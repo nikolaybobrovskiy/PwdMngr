@@ -97,7 +97,9 @@ export type WorkerCommand =
       readonly typeFilter: vault_domain_EntryType | null;
       readonly favoritesOnly: boolean;
     }
-  | { readonly type: "open_entry"; readonly entryId: string }
+  | { readonly type: "open_entry"; readonly entryId: string; readonly refreshId?: number }
+  | { readonly type: "set_favorite"; readonly requestId: number; readonly entryId: string; readonly favorite: boolean;
+      readonly epoch: number; readonly generation: number }
   | { readonly type: "open_draft"; readonly draftId: string }
   | { readonly type: "save_draft"; readonly draft: vault_domain_DraftPayload; readonly requestId: number }
   | { readonly type: "discard_draft"; readonly draftId: string }
@@ -174,12 +176,14 @@ export type WorkerCommand =
   | { readonly type: "card_ocr_clear_suggestion" }
   | {
       readonly type: "device_auth_start_enroll";
+      readonly requestId: number;
       readonly masterPassword: string;
       readonly environmentVerified: boolean;
       readonly pinRiskDisclosed: boolean;
     }
   | {
       readonly type: "device_auth_finish_enroll";
+      readonly requestId: number;
       readonly opId: number;
       readonly epoch: number;
       readonly ok: boolean;
@@ -239,6 +243,9 @@ export type WorkerMessage =
     }
   | {
       readonly type: "entry_detail";
+      readonly refreshId?: number;
+      readonly epoch: number;
+      readonly generation: number;
       readonly entry: vault_domain_IndexedEntry;
       readonly bankName: string | null;
       readonly bankArchived: boolean;
@@ -330,6 +337,7 @@ export type WorkerMessage =
     }
   | {
       readonly type: "device_auth_enroll_challenge";
+      readonly requestId: number;
       readonly ok: boolean;
       readonly opId?: number;
       readonly epoch?: number;
@@ -339,6 +347,7 @@ export type WorkerMessage =
     }
   | {
       readonly type: "device_auth_enroll_result";
+      readonly requestId: number;
       readonly ok: boolean;
       readonly code?: string;
     }
@@ -541,6 +550,29 @@ async function postFullView(extra?: Partial<Extract<WorkerMessage, { type: "stat
     draftStatuses,
     ...extra,
   });
+}
+
+// Only an admitted, hydrated copy can open ahead of sync. The worker keeps
+// receiving commands while this handler waits for the background refresh.
+async function showUnlockedVault(
+  owner: VaultRuntime,
+  epoch: number,
+  extra?: Parameters<typeof postFullView>[0],
+): Promise<void> {
+  const current = () => runtime === owner && owner.getState().sessionEpoch === epoch &&
+    owner.isUnlockedInMemory() && initialLoadGate.mayPublish(owner);
+  if (!current()) return;
+  startTimers();
+  const localReady = owner.getState().mode === "Unlocked" && owner.getBackupMeta().loadingRestoreCount == null;
+  if (localReady) {
+    await postFullView(extra);
+    if (!current()) return;
+  }
+  owner.triggerSync();
+  await owner.whenIdle();
+  if (!current()) return;
+  scheduleNextPoll(); // Use the resulting backoff without resetting the idle timer.
+  await postFullView(localReady ? undefined : extra);
 }
 
 self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
@@ -865,8 +897,12 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
       await runtime.setLockPolicy(await store.getLockPolicy());
       await runtime.hydrateDeviceAuthState();
-      runtime.unlockWithVaultKey(unwrapped.value);
-      await runtime.hydrateUnlockedCache();
+      const unlocked = signInRuntime.unlockWithVaultKey(unwrapped.value);
+      await signInRuntime.hydrateUnlockedCache();
+      if (runtime !== signInRuntime) return;
+      if (loadKind === "existing" && signInRuntime.getState().sessionEpoch !== unlocked.sessionEpoch) return;
+      // Re-authentication can already tell us a restore replaced the local generation.
+      const reuseLocal = loadKind === "existing" && loginBody.activeGeneration === initialState.generation;
       if (loadKind === "initial") {
         const loaded = await runInitialLoad(signInRuntime, initialLoadGate);
         if (!loaded.ok || runtime !== signInRuntime) {
@@ -881,13 +917,12 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           self.postMessage({ type: "error", code: "initial_load_failed" } satisfies WorkerMessage);
           return;
         }
-      } else {
-        runtime.triggerSyncNow();
-        await runtime.whenIdle();
+      } else if (!reuseLocal) {
+        signInRuntime.triggerSyncNow();
+        await signInRuntime.whenIdle();
+        if (runtime !== signInRuntime || signInRuntime.getState().sessionEpoch !== unlocked.sessionEpoch) return;
       }
-      if (runtime.isUnlockedInMemory()) {
-        startTimers();
-      }
+      if (!reuseLocal && signInRuntime.isUnlockedInMemory()) startTimers();
       self.postMessage({
         type: "auth_completed",
         accountId: currentAccountId,
@@ -903,11 +938,13 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         passwordVersion: pwVer,
         wrappedVaultKey: loginBody.wrappedVaultKey,
       } satisfies WorkerMessage);
-      await postFullView({
+      const timing = {
         ready: true,
         kdfMs: Math.round(kdf.durationMs),
         kdfPeakMiB: Math.round((kdf.peakMemoryBytes / (1024 * 1024)) * 10) / 10,
-      });
+      };
+      if (reuseLocal) await showUnlockedVault(signInRuntime, unlocked.sessionEpoch, timing);
+      else await postFullView(timing);
       return;
     }
 
@@ -1076,15 +1113,9 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           }
           vaultKeyB64 = unwrapped.value;
         }
-        runtime.unlockWithVaultKey(vaultKeyB64);
-        await runtime.hydrateUnlockedCache();
-        // A24: Check for remote changes on unlock
-        runtime.triggerSync();
-        await runtime.whenIdle();
-        if (runtime.isUnlockedInMemory()) {
-          startTimers();
-        }
-        await postFullView({
+        const unlocked = owner.unlockWithVaultKey(vaultKeyB64);
+        await owner.hydrateUnlockedCache();
+        await showUnlockedVault(owner, unlocked.sessionEpoch, {
           kdfMs: Math.round(kdf.durationMs),
           kdfPeakMiB: Math.round((kdf.peakMemoryBytes / (1024 * 1024)) * 10) / 10,
         });
@@ -1150,8 +1181,19 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "open_entry": {
-        const detail = await runtime.openEntryDetail(cmd.entryId);
+        const owner = runtime;
+        const { sessionEpoch, generation } = owner.getState();
+        const detail = await owner.openEntryDetail(cmd.entryId).catch(error => {
+          if (cmd.refreshId === undefined) throw error;
+          return null;
+        });
+        if (owner !== runtime || !owner.isUnlockedInMemory() || owner.getState().sessionEpoch !== sessionEpoch ||
+            owner.getState().generation !== generation || !initialLoadGate.mayPublish(owner)) return;
         if (!detail) {
+          if (cmd.refreshId !== undefined) {
+            self.postMessage({ type: "mutation_result", requestId: cmd.refreshId, ok: false, code: "entry_changed" } satisfies WorkerMessage);
+            return;
+          }
           self.postMessage({ type: "error", code: "ENTRY_NOT_FOUND" } satisfies WorkerMessage);
           return;
         }
@@ -1161,6 +1203,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
             : null;
         const msg: WorkerMessage = {
           type: "entry_detail",
+          epoch: sessionEpoch, generation, refreshId: cmd.refreshId,
           entry: detail.entry,
           bankName: detail.bankName,
           bankArchived: detail.bankArchived,
@@ -1220,6 +1263,25 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         }));
         self.postMessage({ type: "save_result", requestId: cmd.requestId, ...res } satisfies WorkerMessage);
         await postFullView();
+        return;
+      }
+
+      case "set_favorite": {
+        const owner = runtime;
+        const current = () => owner === runtime && owner.getState().sessionEpoch === cmd.epoch &&
+          owner.getState().generation === cmd.generation && owner.isUnlockedInMemory() && initialLoadGate.mayPublish(owner);
+        if (!current()) {
+          self.postMessage({ type: "mutation_result", requestId: cmd.requestId, ok: false, code: "entry_changed" } satisfies WorkerMessage);
+          return;
+        }
+        const result = await owner.setEntryFavorite(cmd.entryId, cmd.favorite, current);
+        if (!current()) return;
+        self.postMessage({ type: "mutation_result", requestId: cmd.requestId, ...result } satisfies WorkerMessage);
+        await postFullView();
+        if (result.ok && current()) {
+          await owner.whenIdle();
+          if (current()) await postFullView();
+        }
         return;
       }
 
@@ -1495,15 +1557,18 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "device_auth_start_enroll": {
-        const res = await runtime.requestDeviceAuthEnroll({
+        const owner = runtime;
+        const res = await owner.requestDeviceAuthEnroll({
           masterPassword: cmd.masterPassword,
           kdfWasmSource: kdfBytes,
           environmentVerified: cmd.environmentVerified,
           pinRiskDisclosed: cmd.pinRiskDisclosed,
-        });
+        }).catch(() => ({ ok: false as const, code: "device_auth_prepare_failed" }));
+        if (owner !== runtime) return;
         if (res.ok) {
           self.postMessage({
             type: "device_auth_enroll_challenge",
+            requestId: cmd.requestId,
             ok: true,
             opId: res.opId,
             epoch: res.epoch,
@@ -1513,6 +1578,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         } else {
           self.postMessage({
             type: "device_auth_enroll_challenge",
+            requestId: cmd.requestId,
             ok: false,
             code: res.code,
           } satisfies WorkerMessage);
@@ -1521,7 +1587,8 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "device_auth_finish_enroll": {
-        const res = await runtime.completeDeviceAuthEnroll({
+        const owner = runtime;
+        const res = await owner.completeDeviceAuthEnroll({
           opId: cmd.opId,
           epoch: cmd.epoch,
           ok: cmd.ok,
@@ -1529,9 +1596,11 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           prfSaltB64: cmd.prfSaltB64,
           prfOutputB64: cmd.prfOutputB64,
           environmentId: cmd.environmentId,
-        });
+        }).catch(() => ({ ok: false as const, code: "device_auth_finish_failed" }));
+        if (owner !== runtime) return;
         self.postMessage({
           type: "device_auth_enroll_result",
+          requestId: cmd.requestId,
           ok: res.ok,
           ...(!res.ok ? { code: res.code } : {}),
         } satisfies WorkerMessage);
@@ -1565,7 +1634,8 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       }
 
       case "device_auth_unlock_complete": {
-        const res = await runtime.unlockWithDeviceAuth({
+        const owner = runtime;
+        const res = await owner.unlockWithDeviceAuth({
           prfOutputB64: cmd.prfOutputB64,
           environmentVerified: cmd.environmentVerified,
         });
@@ -1573,13 +1643,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           self.postMessage({ type: "error", code: res.code } satisfies WorkerMessage);
           return;
         }
-        // A24: Check for remote changes on unlock (offline-safe if disconnected)
-        runtime.triggerSync();
-        await runtime.whenIdle();
-        if (runtime.isUnlockedInMemory()) {
-          startTimers();
-        }
-        await postFullView();
+        await showUnlockedVault(owner, res.state.sessionEpoch);
         return;
       }
 

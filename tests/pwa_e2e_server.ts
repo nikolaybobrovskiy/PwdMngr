@@ -70,11 +70,42 @@ async function main(): Promise<void> {
 
   let seeded = false, breakPull = false;
   let nextBuild = false;
+  let holdStatus = false;
+  let resumeStatus: (() => void) | undefined;
+  let peerUpdate: Request | undefined;
   const server = http.createServer(async (req, res) => {
     try {
       const host = req.headers.host ?? "127.0.0.1";
       const rawUrl = req.url ?? "/";
       const url = new URL(rawUrl, `http://${host}`);
+
+      // Keep the browser online while a real worker request has no response.
+      if (req.method === "POST" && url.pathname === "/__e2e/status" &&
+          req.headers.origin === `http://localhost:${req.socket.localPort}`) {
+        const action = url.searchParams.get("action");
+        if (action === "hold") holdStatus = true;
+        if (action === "peer-update" && resumeStatus && peerUpdate) {
+          const update = peerUpdate;
+          peerUpdate = undefined;
+          if (!(await handler(update, env)).ok) throw new Error("fixture update failed");
+        }
+        if (action === "release") {
+          holdStatus = false;
+          resumeStatus?.();
+        }
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify({ waiting: !!resumeStatus }));
+        return;
+      }
+      if (holdStatus && url.pathname === "/api/status") {
+        holdStatus = false;
+        await new Promise<void>(resolve => {
+          resumeStatus = resolve;
+          res.once("close", resolve);
+        });
+        resumeStatus = undefined;
+        if (res.destroyed) return;
+      }
 
       // Exercise real service worker installation without overwriting build output.
       if (req.method === "POST" && url.pathname === "/__e2e/next-build" && seeded &&
@@ -118,19 +149,21 @@ async function main(): Promise<void> {
         });
         if (!registered.ok) throw new Error("fixture registration failed");
         const s = registered.session;
-        const ops = [1, 2].map(n => {
-          const entryId = crypto.randomUUID();
+        const note = (title: string, entryId = crypto.randomUUID()) => {
           const sealed = core.sealVaultEntry(s.vaultKeyB64, s.accountId, s.activeGeneration, entryId, "UpsertEntry",
-            JSON.stringify({ schemaVersion: 1, entryType: "SimpleNote", title: `Fixture ${n}`, favorite: false, simpleNote: { body: "" } }));
+            JSON.stringify({ schemaVersion: 1, entryType: "SimpleNote", title, favorite: false, simpleNote: { body: "" } }));
           if (!sealed.ok) throw new Error("fixture sealing failed");
           return { entryId, opId: crypto.randomUUID(), opKind: "UpsertEntry", generation: s.activeGeneration,
             editedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"), envelope: sealed.value };
-        });
-        const pushed = await handler(new Request(`${url.origin}/api/sync/push`, {
+        };
+        const ops = [note("Fixture 1"), note("Fixture 2")];
+        const push = (batch: typeof ops) => new Request(`${url.origin}/api/sync/push`, {
           method: "POST", headers: { authorization: `Bearer ${s.token}`, "content-type": "application/json" },
-          body: JSON.stringify({ ops }),
-        }), env);
+          body: JSON.stringify({ ops: batch }),
+        });
+        const pushed = await handler(push(ops), env);
         if (!pushed.ok) throw new Error("fixture push failed");
+        peerUpdate = push([note("Fixture 2 updated", ops[1].entryId)]);
         breakPull = true;
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
         res.end(JSON.stringify({ username, password }));

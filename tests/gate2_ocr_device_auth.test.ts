@@ -370,6 +370,86 @@ test("Gate 2 [Offline Bilingual OCR]: Latin + Cyrillic cards, front/back merge, 
   }
 });
 
+test("A15 enrollment: a failed local write never reports Enabled and permits another attempt", async () => {
+  const h = await createGate2Harness();
+  try {
+    const provider = new MockDeviceAuthProvider({ verified: true });
+    const enroll = async () => {
+      const start = await h.rt.requestDeviceAuthEnroll({environmentVerified: true, pinRiskDisclosed: true, freshMasterPwVerified: true});
+      if (!start.ok) throw new Error("fixture start");
+      const reply = await provider.enroll({accountId:h.boot.accountId, username:"fixture", prfSaltB64:start.prfSaltB64});
+      if (!reply.ok) throw new Error("fixture credential");
+      return h.rt.completeDeviceAuthEnroll({opId:start.opId, epoch:start.epoch, ok:true,
+        credentialIdB64:reply.credentialIdB64, prfOutputB64:reply.prfOutputB64, prfSaltB64:start.prfSaltB64});
+    };
+    const original = h.store.setDeviceAuthEnrollment.bind(h.store);
+    let premature = false;
+    h.store.setDeviceAuthEnrollment = async record => {
+      if (!record) return original(null);
+      premature = h.rt.isDeviceAuthEnrolled() || !!h.rt.getState().deviceAuthEnrolled;
+      throw new DOMException("fixture", "QuotaExceededError");
+    };
+    const failed = await enroll().catch(() => null);
+    assert.equal(premature, false, "UI must wait for durable enrollment");
+    assert.deepEqual(failed, {ok:false, code:"device_auth_store_failed"});
+    assert.equal(h.rt.isDeviceAuthEnrolled(), false);
+    assert.equal(await h.store.getDeviceAuthEnrollment(), null);
+    h.store.setDeviceAuthEnrollment = original;
+    assert.equal((await enroll()).ok, true);
+    assert.equal(h.rt.isDeviceAuthEnrolled(), true);
+  } finally { h.close(); }
+});
+
+test("A15 enrollment: superseded storage callback is not a storage failure; only the latest operation may commit", async () => {
+  const h = await createGate2Harness();
+  try {
+    const provider = new MockDeviceAuthProvider({ verified: true });
+    const start = async () => {
+      const req = await h.rt.requestDeviceAuthEnroll({ environmentVerified: true, pinRiskDisclosed: true, freshMasterPwVerified: true });
+      if (!req.ok) throw new Error("fixture start");
+      const key = await provider.enroll({accountId: h.boot.accountId, username: "fixture", prfSaltB64: req.prfSaltB64});
+      if (!key.ok) throw new Error("fixture key");
+      return () => h.rt.completeDeviceAuthEnroll({ ...req, ...key });
+    };
+    const original = h.store.setDeviceAuthEnrollment.bind(h.store);
+    const first = await start();
+    let second: Awaited<ReturnType<typeof start>> | undefined;
+    h.store.setDeviceAuthEnrollment = async (record, check) => {
+      h.store.setDeviceAuthEnrollment = original;
+      second = await start();
+      await original(record, check);
+    };
+    assert.deepEqual(await first(), { ok: false, code: "device_auth_enroll_cancelled" });
+    assert.equal(await h.store.getDeviceAuthEnrollment(), null);
+    if (!second) throw new Error("Second enrollment was not started");
+    assert.equal((await second()).ok, true);
+    assert.equal((await first()).ok, false);
+    assert.ok(await h.store.getDeviceAuthEnrollment());
+  } finally { h.close(); }
+});
+
+test("A15 enrollment: locking during a delayed write must not remove a newer local enrollment", async () => {
+  const h = await createGate2Harness();
+  try {
+    const req = await h.rt.requestDeviceAuthEnroll({ environmentVerified: true, pinRiskDisclosed: true, freshMasterPwVerified: true });
+    if (!req.ok) throw new Error("fixture start");
+    const key = await new MockDeviceAuthProvider({verified:true}).enroll({accountId:h.boot.accountId, username:"fixture", prfSaltB64:req.prfSaltB64});
+    if (!key.ok) throw new Error("fixture key");
+    const original = h.store.setDeviceAuthEnrollment.bind(h.store);
+    h.store.setDeviceAuthEnrollment = async (record, check) => {
+      await original(record, check);
+      if (record) {
+        h.rt.lock();
+        // Another owner wrote its own registration after this transaction committed.
+        await original({ ...record, credentialIdB64: btoa('other-fixture') });
+      }
+    };
+    assert.equal((await h.rt.completeDeviceAuthEnroll({ ...req, ...key })).ok, false);
+    assert.equal(h.rt.isDeviceAuthEnrolled(), false);
+    assert.ok((await h.store.getDeviceAuthEnrollment())?.credentialIdB64 === btoa('other-fixture'));
+  } finally { h.close(); }
+});
+
 test("Gate 2 [A14/A15 Device Auth]: Verified-env gate, fresh PW + PIN disclosure, cancelled/locked race, offline restart unlock & export", async () => {
   const h = await createGate2Harness();
   try {

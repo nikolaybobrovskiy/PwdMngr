@@ -89,6 +89,37 @@
   font-weight: 500;
   min-height: 46px;
 }
+.shell-bar button[data-icon="back"] {
+  padding-inline: 12px;
+  margin-inline-start: -12px;
+}
+.copy-toast {
+  position: fixed;
+  z-index: 8;
+  inset-inline: 0;
+  bottom: calc(var(--bottom) + 76px);
+  margin-inline: auto;
+  width: fit-content;
+  max-width: min(20rem, 100% - 2 * var(--side));
+  padding: 10px 16px;
+  background: var(--accent);
+  color: var(--accent-text);
+  box-shadow: 0 4px 16px #0002;
+  border-radius: 14px;
+  font-size: 14px;
+  line-height: 1.35;
+  text-align: center;
+  pointer-events: none;
+}
+.copy-toast:empty {
+  display: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .copy-toast[data-fading] {
+    opacity: 0;
+    transition: opacity 160ms ease-out;
+  }
+}
 .shell .workspace:empty,
 .operation-feedback:empty,
 .status-message:empty {
@@ -606,6 +637,24 @@
 }
 .filter-sheet button[aria-pressed="true"]::after {
   background: var(--accent);
+}
+.device-enrollment {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
+.enroll-diagnostics summary {
+  color: var(--muted);
+  cursor: pointer;
+}
+.enroll-error h3 { color: var(--danger); }
+.enroll-error code, .enroll-diagnostics code {
+  display: block;
+  padding: 12px;
+  background: var(--tint);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
 }
 .device-enrollment .device-consent {
   display: flex;

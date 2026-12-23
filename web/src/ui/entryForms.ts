@@ -203,6 +203,7 @@ export function extractDetailFields(
 export interface DetailViewHandle {
   readonly element: HTMLElement;
   maskAllSecrets(): void;
+  setFavorite(value: boolean): void;
   setDeleting(busy: boolean): void;
 }
 
@@ -261,9 +262,10 @@ export function renderEntryDetailView(opts: {
   readonly safeUrl: string | null;
   readonly hasDraft: boolean;
   readonly readOnly: boolean;
-  readonly onEdit: () => void;
+  readonly onFavorite: (value: boolean) => void;
+  readonly onEdit: (favorite: boolean) => void;
   /** Called only after the user confirms the single inline deletion warning. */
-  readonly onDelete: () => void;
+  readonly onDelete: (favorite: boolean) => void;
   readonly onClose: () => void;
   /** isPassword is true only for password fields; caller shows async success/failure notice. */
   readonly onCopy: (text: string, label: string, isPassword: boolean, source: HTMLButtonElement) => void;
@@ -272,12 +274,24 @@ export function renderEntryDetailView(opts: {
   const t = entryTranslator(opts.i18n);
   const wrap = el("section", { className: "card entry-detail" });
   wrap.dataset.entryType = opts.entry.payload.entryType;
-  const header = el("div", { className: "row space-between" });
+  const header = el("div", { className: "detail-heading" });
   const titleBox = el("div");
   titleBox.append(
-    el("h2", { text: `${opts.entry.payload.favorite ? "★ " : ""}${opts.entry.payload.title}` }),
+    el("h2", { text: opts.entry.payload.title }),
     el("p", { className: "muted", text: localizedEntryType(opts.entry.payload.entryType, opts.i18n) }),
   );
+  const star = el("button", { className: "icon-only entry-favorite" });
+  star.type = "button";
+  star.dataset.icon = "star";
+  star.ariaLabel = star.title = t("favorite");
+  star.disabled = opts.readOnly;
+  let favorite = opts.entry.payload.favorite;
+  const setFavorite = (value: boolean) => {
+    favorite = value;
+    star.setAttribute("aria-pressed", String(value));
+  };
+  setFavorite(favorite);
+  star.addEventListener("click", () => opts.onFavorite(!favorite));
 
   const actions = el("div", { className: "entry-actions" });
   if (opts.safeUrl) {
@@ -295,7 +309,7 @@ export function renderEntryDetailView(opts: {
   let deleteConfirm: HTMLButtonElement | null = null;
   if (!opts.readOnly) {
     const editBtn = el("button", { className: "primary", text: opts.hasDraft ? t("resumeDraft") : t("edit") });
-    editBtn.addEventListener("click", () => { for (const fn of maskCallbacks) fn(); opts.onEdit(); });
+    editBtn.addEventListener("click", () => { for (const fn of maskCallbacks) fn(); opts.onEdit(favorite); });
     const delBtn = el("button", { className: "danger", text: t("delete") });
     delBtn.dataset.icon = "trash";
     deleteButton = delBtn;
@@ -311,7 +325,7 @@ export function renderEntryDetailView(opts: {
     confirmBtn.type = "button";
     confirmBtn.addEventListener("click", () => {
       if (deleting) return;
-      opts.onDelete();
+      opts.onDelete(favorite);
     });
     const cancelBtn = el("button", { className: "entry-delete-cancel", text: t("cancel") });
     cancelBtn.type = "button";
@@ -325,7 +339,7 @@ export function renderEntryDetailView(opts: {
   closeBtn.addEventListener("click", () => { for (const fn of maskCallbacks) fn(); opts.onClose(); });
   closeBtn.className = "screen-back";
   closeBtn.dataset.icon = "back";
-  header.append(titleBox);
+  header.append(titleBox, star);
   wrap.append(closeBtn, header);
   const card = opts.entry.payload.card;
   if (opts.entry.payload.entryType === "PaymentCard" && card) {
@@ -398,6 +412,7 @@ export function renderEntryDetailView(opts: {
 
   return {
     element: wrap,
+    setFavorite,
     maskAllSecrets() {
       for (const fn of maskCallbacks) fn();
     },

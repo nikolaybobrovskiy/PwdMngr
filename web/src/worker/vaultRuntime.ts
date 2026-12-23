@@ -393,6 +393,39 @@ export class VaultRuntime {
     this.dispatch({ kind: "DeleteEntryRequested", entryId, nowUtc: ts });
   }
 
+  /** Change only the stored record. An editor save would consume its local draft. */
+  async setEntryFavorite(entryId: string, favorite: boolean, stillOwner: () => boolean = () => true): Promise<MutationResult> {
+    const { sessionEpoch, generation, accountId } = this.state;
+    const checkCurrent = () => {
+      this.checkWritable(sessionEpoch, generation);
+      if (!stillOwner()) throw new MutationRefused("edits_blocked");
+    };
+    try {
+      checkCurrent();
+      const row = await this.store.getEntry(entryId);
+      checkCurrent();
+      const key = this.vaultKeyB64;
+      if (!key || !row?.envelope || row.isDeleted || row.opKind !== "UpsertEntry") {
+        return { ok: false, code: "entry_changed" };
+      }
+      // Start from the latest encrypted row, not a possibly stale detail view.
+      const opened = this.core.openVaultEntry(key, accountId, generation, entryId, row.opKind, row.envelope);
+      if (!opened.ok) return { ok: false, code: "entry_changed" };
+      const decoded = this.core.decodeVaultEntry(opened.value);
+      if (!decoded.ok) return { ok: false, code: "entry_changed" };
+      const entry = decoded.value;
+      if (entry.favorite === favorite) return { ok: true };
+      const encoded = this.core.validateAndEncodeVaultEntry({ ...entry, favorite }, this.buildBankPayloadMap(), entry);
+      if (!encoded.ok) return { ok: false, code: encoded.error };
+      return this.commitMutation({
+        kind: "SaveEntryRequested", entryId, opKind: "UpsertEntry", plaintextJson: encoded.value,
+        vaultKey: key, nowUtc: this.isoNow(),
+      }, { checkCurrent, expectedEntry: row, requiredBankId: entry.card?.bankId });
+    } catch (error) {
+      return { ok: false, code: error instanceof MutationRefused ? error.message : "local_storage_error" };
+    }
+  }
+
   async deleteSavedEntry(entryId: string, expectedChangeSeq: number, hasDraft: boolean): Promise<MutationResult> {
     const { sessionEpoch, generation } = this.state;
     const checkCurrent = () => this.checkWritable(sessionEpoch, generation);
@@ -425,7 +458,9 @@ export class VaultRuntime {
     this.localMutations.set(event, mutation);
     try {
       this.dispatch(event);
-      await this.whenIdle();
+      // The favorite button needs the local commit, not the subsequent upload.
+      if (guard.expectedEntry) await this.storageChain;
+      else await this.whenIdle();
     } catch {
       // Only a completed transaction can report success, even if a later sync fails.
     } finally {
@@ -2268,6 +2303,7 @@ export class VaultRuntime {
     | { readonly ok: true; readonly opId: number; readonly epoch: number; readonly prfSaltB64: Base64Bytes }
     | { readonly ok: false; readonly code: string }
   > {
+    const { sessionEpoch, passwordVersion } = this.state;
     let pwOk = opts.freshMasterPwVerified === true;
     if (opts.masterPassword !== undefined) {
       if (!opts.kdfWasmSource) return { ok: false, code: "kdf_wasm_required" };
@@ -2275,6 +2311,9 @@ export class VaultRuntime {
         password: opts.masterPassword,
         kdfWasmSource: opts.kdfWasmSource,
       });
+    }
+    if (this.state.sessionEpoch !== sessionEpoch || this.state.passwordVersion !== passwordVersion) {
+      return { ok: false, code: "device_auth_enroll_cancelled" };
     }
     this.pendingDeviceAuthEnrollOp = null;
     const prevNotifLen = this.notifications.length;
@@ -2310,55 +2349,73 @@ export class VaultRuntime {
     readonly prfOutputB64?: Base64Bytes;
     readonly environmentId?: string;
   }): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string }> {
-    const canWrap =
-      opts.ok &&
-      Boolean(this.vaultKeyB64) &&
-      Boolean(opts.credentialIdB64) &&
-      Boolean(opts.prfSaltB64) &&
-      Boolean(opts.prfOutputB64);
-
-    this.dispatch({
-      kind: "DeviceAuthEnrollCompleted",
-      opId: opts.opId,
-      epoch: opts.epoch,
-      ok: canWrap,
-    });
-
-    if (
-      !canWrap ||
-      this.state.deviceAuthEnrolled !== true ||
-      this.state.sessionEpoch !== opts.epoch ||
-      !this.vaultKeyB64
-    ) {
-      return { ok: false, code: "device_auth_enroll_cancelled" };
+    const { opId, epoch } = opts;
+    const { passwordVersion, deviceAuthId } = this.state;
+    const current = () => this.state.sessionEpoch === epoch && this.state.activeDeviceAuthEnrollOpId === opId &&
+      this.state.passwordVersion === passwordVersion && this.state.deviceAuthId === deviceAuthId &&
+      this.state.mode === "Unlocked" && this.vaultKeyB64 !== null;
+    const finish = (ok: boolean) => {
+      if (this.pendingDeviceAuthEnrollOp?.opId === opId) this.pendingDeviceAuthEnrollOp = null;
+      this.activeOps.delete(opId);
+      this.dispatch({ kind: "DeviceAuthEnrollCompleted", opId, epoch, ok });
+    };
+    const cancelled = { ok: false, code: "device_auth_enroll_cancelled" } as const;
+    if (!current() || !this.vaultKeyB64) return cancelled;
+    if (!opts.ok || !opts.credentialIdB64 || !opts.prfSaltB64 || !opts.prfOutputB64) {
+      finish(false);
+      return cancelled;
     }
 
     const wrapped = this.core.wrapDeviceAuthVaultKey(
-      opts.prfOutputB64!,
+      opts.prfOutputB64,
       this.state.accountId,
       this.state.deviceAuthId,
       this.state.passwordVersion,
       this.vaultKeyB64,
     );
     if (!wrapped.ok) {
-      this.dispatch({ kind: "DeviceAuthDisableRequested" });
-      await this.whenIdle();
-      return { ok: false, code: `device_auth_wrap_${wrapped.error}` };
+      finish(false);
+      return { ok: false, code: "device_auth_wrap_failed" };
     }
 
     const record: StoredDeviceAuthEnrollment = {
-      credentialIdB64: opts.credentialIdB64!,
-      prfSaltB64: opts.prfSaltB64!,
+      credentialIdB64: opts.credentialIdB64,
+      prfSaltB64: opts.prfSaltB64,
       wrappedVaultKey: wrapped.value,
       passwordVersion: this.state.passwordVersion,
       deviceAuthId: this.state.deviceAuthId,
       enrolledAt: this.isoNow(),
       environmentId: opts.environmentId ?? "verified-browser",
     };
-    this.deviceAuthEnrolled = true;
+    // Do not publish AK0's success notification or an enabled snapshot until
+    // the local transaction has committed. A lock invalidates a queued write.
+    let saved = false, writeFailed = false;
     await this.enqueueStorage(async () => {
-      await this.store.setDeviceAuthEnrollment(record);
+      if (!current()) return;
+      try {
+        await this.store.setDeviceAuthEnrollment(record, previous => {
+          if (!current() || previous) throw new Error("stale_enrollment");
+        });
+      } catch {
+        if (current()) { writeFailed = true; finish(false); }
+        return;
+      }
+      if (!current()) {
+        // A lock may have arrived between the last IDB request and oncomplete.
+        // Compare and remove in one transaction, never undo a different attempt.
+        await this.store.setDeviceAuthEnrollment(null, previous => {
+          if (previous?.credentialIdB64 !== record.credentialIdB64 || previous.prfSaltB64 !== record.prfSaltB64 ||
+              previous.deviceAuthId !== record.deviceAuthId) throw new Error("superseded_enrollment");
+        }).catch(() => undefined);
+        return;
+      }
+      saved = true;
+      finish(true);
     });
+    if (this.state.sessionEpoch !== epoch || !this.vaultKeyB64) return cancelled;
+    if (writeFailed) return { ok: false, code: "device_auth_store_failed" };
+    if (!saved || !this.state.deviceAuthEnrolled) return cancelled;
+    this.deviceAuthEnrolled = true;
     return { ok: true };
   }
 
@@ -2831,7 +2888,7 @@ export class VaultRuntime {
                 "GET",
                 "/api/status",
                 undefined,
-                ac.signal,
+                AbortSignal.any([ac.signal, AbortSignal.timeout(10_000)]),
               );
               this.activeOps.delete(eff.opId);
               if (!res.ok || !res.data) {
@@ -2907,7 +2964,7 @@ export class VaultRuntime {
                 "POST",
                 "/api/sync/push",
                 { ops: batch.map((b) => b.syncOp) },
-                ac.signal,
+                AbortSignal.any([ac.signal, AbortSignal.timeout(30_000)]),
               );
               this.activeOps.delete(eff.opId);
               if (!res.ok || !res.data) {
@@ -2968,7 +3025,7 @@ export class VaultRuntime {
                 "GET",
                 `/api/sync/changes?generation=${eff.generation}&afterSeq=${eff.afterSeq}&limit=${eff.limit}`,
                 undefined,
-                ac.signal,
+                AbortSignal.any([ac.signal, AbortSignal.timeout(30_000)]),
               );
               this.activeOps.delete(eff.opId);
               if (!res.ok || !res.data) {
@@ -3154,7 +3211,12 @@ export class VaultRuntime {
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal,
     });
-    const data = (await resp.json().catch(() => ({}))) as T;
+    const data = (await resp.json().catch(() => {
+      // Fetch may resolve headers before a timeout interrupts the body. Never
+      // treat that interruption as a successful response with empty data.
+      signal?.throwIfAborted();
+      return {};
+    })) as T;
     return { ok: resp.ok, status: resp.status, data };
   }
 

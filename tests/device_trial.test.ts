@@ -40,6 +40,70 @@ test('unverified is not described as an unsupported browser', () => {
 });
 
 const stage = 'https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev';
+
+test('Windows Chrome: a missing PRF hint tries only the new credential, with the original input and required verification', async (t: test.TestContext) => {
+  const provider = new WebAuthnPrfDeviceAuthProvider();
+  const id = Uint8Array.of(9, 8, 7);
+  const salt = crypto.getRandomValues(new Uint8Array(32));
+  const opts = {accountId: 'fixture', username: 'test', prfSaltB64: btoa(String.fromCharCode(...salt))};
+  const output = () => ({results: {first: new ArrayBuffer(32)}});
+  let created: unknown = {}, asserted: unknown = {prf: output()};
+  let returnedId = id.buffer, creates = 0;
+  const calls: CredentialRequestOptions[] = [];
+  const ac = new AbortController();
+  const env = {window: {isSecureContext: true, location: {hostname: 'localhost'}},
+    navigator: {userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/158.0.0.0', credentials: {
+      async create() {
+        creates++;
+        if (created instanceof Error) throw created;
+        return {rawId: id.buffer, getClientExtensionResults: () => created};
+      },
+      async get(request: CredentialRequestOptions) {
+        calls.push(request);
+        if (asserted instanceof Error) throw asserted;
+        return {rawId: returnedId, getClientExtensionResults: () => asserted};
+      },
+    }}};
+  for (const [k,v] of Object.entries(env)) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, k);
+    Object.defineProperty(globalThis, k, {configurable: true, value: v});
+    t.after(() => { if (old) Object.defineProperty(globalThis, k, old); else Reflect.deleteProperty(globalThis, k); });
+  }
+  const run = () => provider.enroll({...opts, signal: ac.signal});
+  assert.equal((await run()).ok, true, 'missing create output should permit a single bound get');
+  assert.equal(creates, 1);
+  assert.equal(calls.length, 1);
+  const req = calls[0].publicKey!;
+  assert.equal(req.userVerification, 'required');
+  assert.equal(req.rpId, 'localhost');
+  assert.equal(calls[0].signal, ac.signal);
+  assert.equal(req.allowCredentials?.length, 1);
+  assert.deepEqual(new Uint8Array(req.allowCredentials![0].id as ArrayBuffer), id);
+  assert.deepEqual((req.extensions as {prf: {eval: {first: Uint8Array}}}).prf.eval.first, salt);
+  created = {prf: {enabled: true}};
+  assert.equal((await run()).ok, true);
+  returnedId = Uint8Array.of(1).buffer;
+  assert.equal((await run()).ok, false, 'wrong credential');
+  returnedId = id.buffer;
+  asserted = {};
+  const missing = await run();
+  assert.equal(!missing.ok && missing.code, 'prf_missing_output');
+  asserted = new DOMException('private data', 'NotAllowedError');
+  const denied = await run();
+  assert.ok(!denied.ok && !JSON.stringify(denied).includes('private data'));
+  assert.equal(calls.length, 5);
+  created = {prf: output()};
+  assert.equal((await run()).ok, true);
+  for (created of [{prf:{enabled:false}}, {prf:{enabled:false,...output()}},
+    {prf:{results:{first:new ArrayBuffer(31)}}}, {prf:{results:{first:new ArrayBuffer(33)}}},
+    new DOMException('private data','NotAllowedError')]) {
+    assert.equal((await run()).ok, false);
+  }
+  created = {};
+  ac.abort();
+  assert.equal((await run()).ok, false);
+  assert.equal(calls.length, 5, 'no repeat prompt on cancellation, invalid output or explicit refusal');
+});
 test('only an iPhone Home Screen launch on the test origins can offer actual enrollment', async (t) => {
   const provider = new WebAuthnPrfDeviceAuthProvider();
   let standaloneMedia = false, uv = true;

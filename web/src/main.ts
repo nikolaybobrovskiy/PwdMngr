@@ -11,6 +11,7 @@ import { renderFamilyPanel } from "./ui/familyPanel.ts";
 import type { AccessPanel, AccessCall, AccessResult } from "./access.ts";
 import { createAuthScreens } from "./ui/authScreens.ts";
 import { deviceNotice, prepareDeviceTrial } from "./ui/deviceTrial.ts";
+import { enrollmentFeedback } from "./ui/deviceEnrollment.ts";
 import { createCopyAction, selectRows, type VaultTab } from "./ui/vaultActions.ts";
 import clientWasmUrl from "../../generated/ak0/ClientCore/ClientCore.wasm?url";
 import kdfWasmUrl from "../../generated/ak0/Kdf/ak0_wasm_kdf.wasm?url";
@@ -134,6 +135,9 @@ let latestLockPolicy: vault_domain_LockTimerPolicy = {
   backgroundTimeoutMs: 60_000,
 };
 let activeDetailHandle: DetailViewHandle | null = null;
+type EntryDetail = Extract<WorkerMessage, { type: "entry_detail" }>;
+let detailRefresh: { id: number; generation: number; accept: (detail: EntryDetail) => void } | null = null;
+let favoriteChanged = false;
 let activeEditorHandle: EntryEditorHandle | null = null;
 let activeBackupHandle: BackupPanelHandle | null = null;
 let backupPanelRevision = 0;
@@ -222,6 +226,10 @@ function renderPreferenceWarning(): void {
 }
 const statusLine = el("p", { className: "status-message" });
 const bannerEl = el("div", { className: "operation-feedback" });
+const copyToast = el("div", { className: "copy-toast" });
+copyToast.setAttribute("role", "status");
+copyToast.setAttribute("aria-atomic", "true");
+const enrollment = enrollmentFeedback(i18n, bannerEl);
 bannerEl.setAttribute("role", "status");
 header.append(headerTop, statusLine);
 const languageBadge = el("span", { className: "language-badge" });
@@ -456,11 +464,13 @@ home.append(emptyIntro, searchCard, syncNotice, reminderBanner, safeArt, emptyMe
 vaultShell.append(a17Banner, home, profilePage, draftsCard, workspaceSlot);
 headerTop.append(profileBtn, backBtn, h1, lockBtn);
 header.append(prefBar);
-rootEl.append(header, bannerEl, auth.element, vaultShell);
+rootEl.append(header, bannerEl, auth.element, vaultShell, copyToast);
 type Page = "vault" | "profile" | "account" | "languageTheme" | "syncTitle" | "drafts";
 let page: Page = "vault";
 let pendingCount = 0;
 let syncBusy = false;
+let slowSync = false;
+let slowSyncTimer: number | undefined;
 let updateRequired = false;
 let syncFailed = false;
 let lastSync: string | null = null;
@@ -514,6 +524,7 @@ function openAccess(route: NonNullable<typeof accessRoute>, startInvite = false)
     });
     const render = route === "family" ? renderFamilyPanel : renderDevicesPanel;
     activeAccess = render({ ...common, startInvite, accountId: profile.accountId, call,
+      onLinkCopied: () => { if (current()) showCopyToast(tr("Link copied", "Ссылка скопирована")); },
       onAccount: () => { if (current()) { clearWorkspace(); navigate("account"); } } });
   }
   workspaceSlot.replaceChildren(activeAccess.element);
@@ -619,8 +630,8 @@ function renderNavigation(): void {
     : "The server confirmed the replacement. Sync again to finish loading your records.";
   const notices = [!isOnline ? i18n.t("offline") : "", loadingRestore ? loadNotice : "", updateRequired ? i18n.t("updateRequired")
     : syncFailed && !loadingRestore ? i18n.t("syncProblem") : "", pendingCount ? i18n.t("syncWaiting", { count: pendingCount }) : ""].filter(Boolean);
-  syncNotice.hidden = !notices.length || currentMode === "RestoreReadOnly";
-  syncNotice.textContent = notices.join(" · ");
+  syncNotice.hidden = (!notices.length && !slowSync) || currentMode === "RestoreReadOnly";
+  syncNotice.textContent = notices.join(" · ") || (slowSync ? i18n.t("syncBusy") : "");
   syncNotice.dataset.pending = String(isOnline && !syncFailed && !updateRequired);
   syncBtn.disabled = !isOnline || syncBusy || updateRequired || currentMode !== "Unlocked";
   syncBtn.textContent = i18n.t(syncBusy ? "syncBusy" : "syncNow");
@@ -928,12 +939,32 @@ function sendSearch(): void {
 }
 
 let copySource: HTMLButtonElement | null = null;
+let toastTimer: number | undefined;
+function dismissCopyToast(): void {
+  window.clearTimeout(toastTimer);
+  delete copyToast.dataset.fading;
+  copyToast.replaceChildren();
+}
+function showCopyToast(message: string, duration = 1800): void {
+  dismissCopyToast();
+  copyToast.textContent = message;
+  if (!duration) return;
+  toastTimer = window.setTimeout(() => {
+    copyToast.dataset.fading = "";
+    toastTimer = window.setTimeout(dismissCopyToast, 180);
+  }, duration);
+}
 const copy = createCopyAction((text) => navigator.clipboard.writeText(text), (state, label) => {
-  bannerEl.dataset.error = String(state === "failed");
-  bannerEl.textContent = state === "copied" ? i18n.t("copiedNotice", { label })
-    : i18n.t(state === "pending" ? "copying" : state === "password" ? "passwordCopied" : "copyFailed");
+  if (state === "pending") {
+    if (bannerEl.querySelector(".copy-close")) bannerEl.replaceChildren();
+    showCopyToast(i18n.t("copying"), 0);
+    return;
+  }
   if (state === "failed") {
-    const close = el("button", { className: "text-action", text: i18n.t("closeBtn") });
+    dismissCopyToast();
+    bannerEl.dataset.error = "true";
+    bannerEl.textContent = i18n.t("copyFailed");
+    const close = el("button", { className: "text-action copy-close", text: i18n.t("closeBtn") });
     close.onclick = () => bannerEl.replaceChildren();
     if (copySource) {
       const retry = el("button", { text: i18n.t("retry") });
@@ -941,7 +972,10 @@ const copy = createCopyAction((text) => navigator.clipboard.writeText(text), (st
       bannerEl.append(retry);
     }
     bannerEl.append(close);
+    return;
   }
+  if (state === "password") showCopyToast(i18n.t("passwordCopied"), 4500);
+  else showCopyToast(i18n.t("copiedNotice", { label }));
 });
 let nextRequest = 0;
 let draftRequest: number | null = null;
@@ -974,6 +1008,7 @@ function commitDraft(draft: vault_domain_DraftPayload,
 function clearWorkspace(): void {
   closeAccess();
   copy.reset();
+  dismissCopyToast();
   copySource = null;
   bannerEl.replaceChildren();
   delete bannerEl.dataset.error;
@@ -987,9 +1022,12 @@ function clearWorkspace(): void {
   draftConfirmed = false;
   activeDetailHandle?.maskAllSecrets();
   activeDetailHandle = null;
+  detailRefresh = null;
+  favoriteChanged = false;
   activeEditorHandle?.maskAllSecrets();
   activeEditorHandle = null;
   if (showingDeviceAuthPanel) {
+    enrollment.reset();
     deviceTrial?.cancel();
     activeDeviceAuthAbort?.abort();
     activeDeviceAuthAbort = null;
@@ -1037,6 +1075,17 @@ function resetLockedView(): void {
 }
 
 function maskVisibleSecretsOnly(): void {
+  copy.reset();
+  dismissCopyToast();
+  if (detailRefresh) {
+    detailRefresh = null;
+    workspaceSlot.inert = false;
+  }
+  if (showingDeviceAuthPanel) {
+    enrollment.reset();
+    bannerEl.replaceChildren();
+    renderDeviceAuthPanel();
+  }
   deviceTrial?.cancel();
   auth.mask();
   activeBackupHandle?.mask();
@@ -1370,12 +1419,15 @@ function renderDeviceAuthPanel(): void {
     // A15: Disabling while unlocked requires NO extra password or OS check
     const disableBtn = el("button", { className: "danger", text: i18n.t("deviceAuthDisableBtn") });
     disableBtn.addEventListener("click", () => {
+      enrollment.reset();
+      bannerEl.replaceChildren();
       send({ type: "device_auth_disable" });
     });
     card.append(disableBtn);
   } else if (deviceAuthProbe.verified && currentMode === "Unlocked") {
-    const form = el("div", { className: "form-grid device-enrollment" });
+    const form = el("fieldset", { className: "form-grid device-enrollment" });
     if (iphone) form.append(el("p", { text: i18n.t("iphoneEnrollNote") }));
+    if (deviceAuthProbe.platform === "windows-chrome") form.append(el("p", { className: "muted", text: i18n.t("enrollWindows") }));
     const pwInput = el("input", {
       type: "password",
       placeholder: i18n.t("deviceMasterLabel"),
@@ -1392,11 +1444,13 @@ function renderDeviceAuthPanel(): void {
     pinChk.onchange = updateEnabled;
     updateEnabled();
     enableBtn.addEventListener("click", () => {
-      if (!form.isConnected || !showingDeviceAuthPanel || !isUnlocked || currentMode !== "Unlocked" ||
+      if (enrollment.busy || !form.isConnected || !showingDeviceAuthPanel || !isUnlocked || currentMode !== "Unlocked" ||
           !deviceAuthProbe.verified || deviceAuthEnrolled || !pwInput.value || !pinChk.checked) return;
-      bannerEl.textContent = "";
+      const requestId = ++nextRequest;
+      enrollment.start(requestId, currentSessionEpoch);
       send({
         type: "device_auth_start_enroll",
+        requestId,
         masterPassword: pwInput.value,
         environmentVerified: deviceAuthProbe.verified,
         pinRiskDisclosed: pinChk.checked,
@@ -1409,10 +1463,11 @@ function renderDeviceAuthPanel(): void {
   }
 
   if (iphone && deviceAuthProbe.verified) deviceTrial?.appendCleanup(card);
+  enrollment.render(card, card.querySelector("fieldset") ?? undefined);
   workspaceSlot.replaceChildren(card);
 }
 
-type MutationCommand = Extract<WorkerCommand, { type: "delete_bank" | "save_bank" | "delete_entry" }>;
+type MutationCommand = Extract<WorkerCommand, { type: "delete_bank" | "save_bank" | "delete_entry" | "set_favorite" }>;
 let mutation: MutationCommand | null = null;
 function submitMutation(cmd: MutationCommand): void {
   if (mutation || !isUnlocked || currentMode !== "Unlocked") return;
@@ -1622,13 +1677,30 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   const msg = event.data;
   if ("panelId" in msg && (!activeBackupHandle || msg.panelId !== backupPanelRevision || !isUnlocked)) return;
   if (msg.type === "mutation_result") {
+    if (detailRefresh?.id === msg.requestId) {
+      detailRefresh = null;
+      workspaceSlot.inert = false;
+      bannerEl.dataset.error = "true";
+      bannerEl.textContent = i18n.translateError("favorite_changed");
+      return;
+    }
     if (!isUnlocked || !mutation || msg.requestId !== mutation.requestId) return;
-    const kind = mutation.type;
+    const pending = mutation;
+    const kind = pending.type;
     mutation = null;
     workspaceSlot.inert = false;
     activeDetailHandle?.setDeleting(false);
     if (msg.ok) {
       if (kind === "delete_entry") clearWorkspace();
+      if (pending.type === "set_favorite") {
+        favoriteChanged = true;
+        activeDetailHandle?.setFavorite(pending.favorite);
+      }
+      return;
+    }
+    if (kind === "set_favorite") {
+      bannerEl.dataset.error = "true";
+      bannerEl.textContent = i18n.translateError(msg.code === "entry_changed" ? "favorite_changed" : "favorite_failed");
       return;
     }
     const code = msg.code === "local_storage_error" || !msg.code
@@ -1775,11 +1847,13 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   }
 
   if (msg.type === "device_auth_enroll_challenge") {
-    if (!showingDeviceAuthPanel || !isUnlocked || document.visibilityState !== "visible") return;
+    if (!enrollment.matches(msg.requestId, currentSessionEpoch) || !showingDeviceAuthPanel ||
+        !isUnlocked || currentMode !== "Unlocked" || document.visibilityState !== "visible") return;
     if (!msg.ok || msg.opId === undefined || msg.epoch === undefined || !msg.prfSaltB64 || !msg.accountId) {
-      bannerEl.textContent = i18n.translateError(msg.code ?? "device_auth_enroll_cancelled");
+      enrollment.complete(false, msg.code);
       return;
     }
+    if (msg.epoch !== currentSessionEpoch) return enrollment.complete(false, "device_auth_enroll_cancelled");
     activeDeviceAuthAbort?.abort();
     const ac = new AbortController();
     activeDeviceAuthAbort = ac;
@@ -1790,14 +1864,19 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         username: profile?.username ?? "vault-member",
         prfSaltB64: msg.prfSaltB64,
         signal: ac.signal,
+        onStep: step => {
+          if (!ac.signal.aborted && enrollment.matches(msg.requestId, currentSessionEpoch)) enrollment.step(step);
+        },
       })
       .then((res) => {
-        if (ac.signal.aborted || activeDeviceAuthAbort !== ac || !showingDeviceAuthPanel || !isUnlocked) return;
+        if (ac.signal.aborted || activeDeviceAuthAbort !== ac || !showingDeviceAuthPanel || !isUnlocked ||
+            !enrollment.matches(msg.requestId, currentSessionEpoch) || currentMode !== "Unlocked" || document.visibilityState !== "visible") return;
         activeDeviceAuthAbort = null;
         if (!res.ok) {
-          bannerEl.textContent = i18n.translateError(res.code);
+          enrollment.failed(res.code);
           send({
             type: "device_auth_finish_enroll",
+            requestId: msg.requestId,
             opId: msg.opId!,
             epoch: msg.epoch!,
             ok: false,
@@ -1806,6 +1885,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         }
         send({
           type: "device_auth_finish_enroll",
+          requestId: msg.requestId,
           opId: msg.opId!,
           epoch: msg.epoch!,
           ok: true,
@@ -1819,9 +1899,8 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   }
 
   if (msg.type === "device_auth_enroll_result") {
-    bannerEl.textContent = i18n.translateError(
-      msg.ok ? "device_auth_enrolled" : (msg.code ?? "device_auth_enroll_cancelled"),
-    );
+    if (showingDeviceAuthPanel && isUnlocked && currentMode === "Unlocked" &&
+        enrollment.matches(msg.requestId, currentSessionEpoch)) enrollment.complete(msg.ok, msg.code);
     return;
   }
 
@@ -1949,7 +2028,34 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   }
 
   if (msg.type === "entry_detail") {
+    if (!isUnlocked || msg.epoch !== currentSessionEpoch) return;
+    if (msg.refreshId !== undefined) {
+      if (detailRefresh?.id !== msg.refreshId) return;
+      const { accept } = detailRefresh;
+      detailRefresh = null;
+      workspaceSlot.inert = false;
+      accept(msg);
+      return;
+    }
     clearWorkspace();
+    // A favorite upload can advance the record version while this view stays open.
+    // Never adopt a newer version for edits or deletion if other fields changed.
+    const withCurrentEntry = (favorite: boolean, action: (detail: EntryDetail) => void) => {
+      if (!favoriteChanged) return action(msg);
+      const id = ++nextRequest;
+      detailRefresh = { id, generation: msg.generation, accept: fresh => {
+        if (fresh.generation !== msg.generation || fresh.entry.entryId !== msg.entry.entryId ||
+            JSON.stringify(fresh.entry.payload) !== JSON.stringify({ ...msg.entry.payload, favorite }) ||
+            JSON.stringify(fresh.draft) !== JSON.stringify(msg.draft)) {
+          bannerEl.dataset.error = "true";
+          bannerEl.textContent = i18n.translateError("favorite_changed");
+          return;
+        }
+        action(fresh);
+      } };
+      workspaceSlot.inert = true;
+      send({ type: "open_entry", entryId: msg.entry.entryId, refreshId: id });
+    };
     activeDetailHandle = renderEntryDetailView({
       entry: msg.entry,
       bankName: msg.bankName,
@@ -1957,20 +2063,22 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       safeUrl: msg.safeUrl,
       hasDraft: msg.draft !== null,
       readOnly: currentMode !== "Unlocked",
-      onEdit: () => {
-        const draft: vault_domain_DraftPayload = msg.draft ?? {
-          draftId: msg.entry.entryId,
-          targetEntryId: msg.entry.entryId,
-          baseServerVersion: msg.entry.changeSeq,
+      onFavorite: favorite => submitMutation({ type: "set_favorite", requestId: ++nextRequest,
+        entryId: msg.entry.entryId, favorite, epoch: msg.epoch, generation: msg.generation }),
+      onEdit: favorite => withCurrentEntry(favorite, detail => {
+        const draft: vault_domain_DraftPayload = detail.draft ?? {
+          draftId: detail.entry.entryId,
+          targetEntryId: detail.entry.entryId,
+          baseServerVersion: detail.entry.changeSeq,
           updatedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
-          entry: msg.entry.payload,
+          entry: detail.entry.payload,
         };
-        openEditor(draft, msg.conflict, msg.selectableBanks);
-      },
-      onDelete: () => {
-        submitMutation({ type: "delete_entry", requestId: ++nextRequest, entryId: msg.entry.entryId,
-          expectedChangeSeq: msg.entry.changeSeq, hasDraft: msg.draft !== null });
-      },
+        openEditor(draft, detail.conflict, detail.selectableBanks);
+      }),
+      onDelete: favorite => withCurrentEntry(favorite, detail => {
+        submitMutation({ type: "delete_entry", requestId: ++nextRequest, entryId: detail.entry.entryId,
+          expectedChangeSeq: detail.entry.changeSeq, hasDraft: detail.draft !== null });
+      }),
       onClose: clearWorkspace,
       i18n,
       onCopy: (text, label, password, source) => {
@@ -2041,6 +2149,18 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     initializingProfile = false;
     pendingCount = msg.state.outboxCount;
     syncBusy = msg.state.activeSyncOpId != null;
+    // Keep fast exchanges invisible. The existing notice prioritizes offline,
+    // pending changes and errors over this delayed progress hint.
+    if (!syncBusy || !msg.unlocked) {
+      window.clearTimeout(slowSyncTimer);
+      slowSyncTimer = undefined;
+      slowSync = false;
+    } else if (slowSyncTimer === undefined) {
+      slowSyncTimer = window.setTimeout(() => {
+        slowSync = true;
+        renderNavigation();
+      }, 1_500);
+    }
     updateRequired = msg.state.syncPausedUpdate;
     syncFailed = msg.sync.failed;
     lastSync = msg.sync.lastSyncAt;
@@ -2059,6 +2179,11 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       authInFlight = false;
     }
     currentMode = msg.state.mode;
+    if (detailRefresh && (currentSessionEpoch !== msg.state.sessionEpoch || detailRefresh.generation !== msg.state.generation ||
+        currentMode !== "Unlocked" || !msg.unlocked)) clearWorkspace();
+    if (mutation?.type === "set_favorite" && (mutation.epoch !== msg.state.sessionEpoch ||
+        mutation.generation !== msg.state.generation || !msg.unlocked)) clearWorkspace();
+    if (showingDeviceAuthPanel && (currentMode !== "Unlocked" || currentSessionEpoch !== msg.state.sessionEpoch)) clearWorkspace();
     if (msg.isAdmin !== undefined && msg.isAdmin !== adminRole) {
       adminRole = msg.isAdmin;
       try { profileGuard.updateRole(msg.state.accountId, msg.state.deviceAuthId, adminRole); }

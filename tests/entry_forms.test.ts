@@ -138,6 +138,7 @@ function detail(p: vault_domain_VaultEntryPayload, extra: Record<string, unknown
     safeUrl: null,
     hasDraft: false,
     readOnly: false,
+    onFavorite: () => {},
     onEdit: () => {},
     onDelete: () => void deleted++,
     onClose: () => {},
@@ -184,6 +185,28 @@ test("detail: copy flag true only for password; PIN never copyable", () => {
   const pw = w.copies.find(([v]) => v === "pw-synthetic");
   assert.equal(pw?.[2], true);
   assert.ok(w.copies.filter(([v]) => v !== "pw-synthetic").every(([, , f]) => f === false));
+});
+
+test("detail: all entry types wait for a confirmed favorite and expose it to Edit", () => {
+  for (const { id } of forms.ENTRY_TYPES) {
+    const calls: boolean[] = [];
+    const d = detail(payload(id), { i18n: ru(), onFavorite: (value: boolean) => calls.push(value),
+      onEdit: (value: boolean) => calls.push(value) });
+    const star = d.root.all().find(n => n.dataset.icon === "star")!;
+    assert.equal(star.ariaLabel, "Избранное");
+    star.click();
+    assert.deepEqual(calls, [true]);
+    assert.equal(star.getAttribute("aria-pressed"), "false");
+    d.h.setFavorite(true);
+    assert.equal(star.getAttribute("aria-pressed"), "true");
+    btn(d.root, "Изменить").click();
+    star.click();
+    assert.deepEqual(calls, [true, true, false]);
+    const locked = detail(payload(id, { favorite: true }), { readOnly: true });
+    const readOnly = locked.root.all().find(n => n.dataset.icon === "star")!;
+    assert.equal(readOnly.disabled, true);
+    assert.equal(readOnly.getAttribute("aria-pressed"), "true");
+  }
 });
 
 test("detail: RU localization, no seq, one deletion warning before onDelete", () => {

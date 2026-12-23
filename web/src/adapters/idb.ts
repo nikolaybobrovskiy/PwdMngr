@@ -113,6 +113,7 @@ export class MutationRefused extends Error {}
 
 export interface LocalSaveGuardOptions {
   readonly checkCurrent?: () => void;
+  readonly expectedEntry?: StoredEntryRecord;
   readonly createBank?: boolean;
   readonly requiredBankId?: string | null;
   readonly deleteProof?: {
@@ -148,6 +149,9 @@ function checkLocalTarget(
 ): void {
   if (meta.generation !== op.generation || meta.pendingOp || meta.backupMeta?.loadingRestoreCount != null || meta.mode === "Wiping") {
     throw new MutationRefused("edits_blocked");
+  }
+  if (guard.expectedEntry && (!existing || !sameSnapshot([guard.expectedEntry], [existing]))) {
+    throw new MutationRefused("entry_changed");
   }
   if (op.opKind === "DeleteEntry" && guard.bankDeleteProof) {
     const proof = guard.bankDeleteProof;
@@ -208,7 +212,7 @@ export interface AccountStore {
   getBackupReminderMeta(): Promise<BackupReminderMeta>;
   updateBackupReminderMeta(patch: Partial<BackupReminderMeta>, check?: (meta: PersistedMeta) => void): Promise<BackupReminderMeta>;
   getDeviceAuthEnrollment(): Promise<StoredDeviceAuthEnrollment | null>;
-  setDeviceAuthEnrollment(enrollment: StoredDeviceAuthEnrollment | null): Promise<void>;
+  setDeviceAuthEnrollment(enrollment: StoredDeviceAuthEnrollment | null, check?: (previous: StoredDeviceAuthEnrollment | null) => void): Promise<void>;
   getMeta(): Promise<PersistedMeta>;
   wipeAccount(): Promise<void>;
 }
@@ -577,11 +581,14 @@ export class IdbAccountStore implements AccountStore {
     return meta.deviceAuthEnrollment ?? null;
   }
 
-  async setDeviceAuthEnrollment(enrollment: StoredDeviceAuthEnrollment | null): Promise<void> {
+  async setDeviceAuthEnrollment(enrollment: StoredDeviceAuthEnrollment | null, check?: (previous: StoredDeviceAuthEnrollment | null) => void): Promise<void> {
     const db = await this.getDb();
     await transact(db, ["meta"], "readwrite", async (tx) => {
       const meta = await this.readMetaInTx(tx);
+      const previous = meta.deviceAuthEnrollment ?? null;
+      check?.(previous);
       await this.writeMetaInTx(tx, { ...meta, deviceAuthEnrollment: enrollment });
+      check?.(previous);
     });
   }
 
@@ -781,7 +788,8 @@ export class InMemoryAccountStore implements AccountStore {
     return this.meta.deviceAuthEnrollment ?? null;
   }
 
-  async setDeviceAuthEnrollment(enrollment: StoredDeviceAuthEnrollment | null): Promise<void> {
+  async setDeviceAuthEnrollment(enrollment: StoredDeviceAuthEnrollment | null, check?: (previous: StoredDeviceAuthEnrollment | null) => void): Promise<void> {
+    check?.(this.meta.deviceAuthEnrollment ?? null);
     this.meta = { ...this.meta, deviceAuthEnrollment: enrollment };
   }
 

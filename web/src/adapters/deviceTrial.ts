@@ -29,7 +29,7 @@ async function fingerprint(value: string): Promise<string> {
 }
 
 function failure(code: string): TrialResult {
-  if (code === "os_check_cancelled") return "cancelled";
+  if (code === "os_check_cancelled" || code === "os_check_not_allowed") return "cancelled";
   return code.startsWith("prf_") ? "noPrf" : "failed";
 }
 

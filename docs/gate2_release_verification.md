@@ -48,6 +48,8 @@
 | Platform | Environment | Exact Version Tested | Core PWA + Airplane Mode SW Launch | Offline Card OCR | WebAuthn PRF Device Auth (A14/A15) | Gate 2 Enrollment Default |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Windows** | Chrome (Desktop / Headless CDP Virtual CTAP2.1 PRF on **Live Cloudflare Staging**) | `Chrome/158.0.8127.38` | **Verified** (`12` SW cached assets, HTTPS offline reload PASS) | **Verified** (`23 ms` canvas PNG) | **Verified** (cold Airplane Mode unlock + export + disable) | Allowed when platform UV+PRF probe passes |
+| **Windows** | Chrome · Google Password Manager | Native check pending | Not established for this provider | — | Prior recording shows the creation dialog and a generic error, not a confirmed PRF result. | User opt-in; requires usable PRF and a committed local enrollment |
+| **Windows** | Chrome · Windows Hello | Native check pending | Not established for this provider | — | Platform availability alone is not PRF verification. | Same checks; do not infer provider from the user agent |
 | **Windows** | Edge (Desktop / Headless CDP Virtual CTAP2.1 PRF on **Live Cloudflare Staging**) | `Edg/159.0.4402.72` | **Verified** (`12` SW cached assets, HTTPS offline reload PASS) | **Verified** (`22 ms` canvas PNG) | **Verified** (cold Airplane Mode unlock + export + disable) | Allowed when platform UV+PRF probe passes |
 | **Android** | Chrome & Installed PWA | *Pending physical Android pass* | *Test via staging HTTPS URL in Airplane Mode* | *Benchmark weakest phone RAM/latency* | *Verify Android Biometric + PRF offline restart* | Allowed when platform UV+PRF probe passes |
 | **macOS** | Chrome | *Pending physical macOS pass* | *Test via staging HTTPS URL* | *Verify canvas/camera* | *Verify Touch ID + PRF offline restart* | Allowed when platform UV+PRF probe passes |
@@ -56,6 +58,8 @@
 | **iPhone / iPad** | Browser tabs and iPad Home Screen | *Pending physical pass* | *Pending* | *Pending* | *Pending* | **Disabled until separately verified** |
 
 > **Scope:** The iPhone exception applies only to the staging origin and its localhost test fixture. It does not import diagnostic data or enable access automatically. The normal fresh master password, passcode disclosure and separate OS passkey are required. A negative PRF hint blocks setup. A missing hint permits an attempt, not success. Master-password unlock remains available. Do not enable Bootstrap or change bindings when updating the existing staging deployment.
+
+For each native Windows provider use a separate synthetic test, select the intended provider **in Chrome's own dialog**, and record only the provider chosen and the local step/error labels. If it is not offered, mark it unavailable for this run. A second check of the same passkey is expected when creation lacks PRF output and support was not explicitly denied. A matching repeat tests that provider in the current document only. Verify durable enrollment and offline restart separately on a disposable vault; never clear a user's browser data to switch providers.
 
 ---
 

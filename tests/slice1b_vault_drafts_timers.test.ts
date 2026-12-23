@@ -157,6 +157,70 @@ function makeDraft(
   };
 }
 
+test("Detail favorite: offline toggle preserves linked draft, guards stale writes and syncs only the saved entry", async () => {
+  const h = await createTestHarness();
+  try {
+    const a = await h.bootstrapDevice("favorite A");
+    const b = await h.bootstrapDevice("favorite B", a.vaultKeyB64, a.accountId);
+    a.rt.setOnline(false);
+    const draft = makeDraft(h.clientCore, {
+      schemaVersion: 1, entryType: "SimpleNote", title: "Saved", favorite: false, simpleNote: { body: "Original" },
+    });
+    assert.ok((await a.rt.saveLocalDraft(draft)).ok);
+    const created = await a.rt.saveDraftEntry({ draft });
+    if (!created.ok) throw new Error("creation failed");
+    const id = created.entryId;
+    const pending = makeDraft(h.clientCore, { ...draft.entry, title: "Unsaved" }, { targetEntryId: id });
+    assert.ok((await a.rt.saveLocalDraft(pending)).ok);
+    const before = await a.store.listDrafts();
+    const commits = a.store.commitGuardedLocalSave.bind(a.store);
+    const toggle = (value: boolean) => a.rt.setEntryFavorite(id, value);
+    let active = true;
+    a.store.commitGuardedLocalSave = async (op, guard) => {
+      active = false;
+      return commits(op, guard);
+    };
+    try { assert.deepEqual(await a.rt.setEntryFavorite(id, true, () => active), { ok: false, code: "edits_blocked" }); }
+    finally { a.store.commitGuardedLocalSave = commits; }
+    assert.equal((await a.store.readOutbox(10)).length, 1);
+    a.store.commitGuardedLocalSave = async () => { throw new DOMException("full", "QuotaExceededError"); };
+    try { assert.deepEqual(await toggle(true), { ok: false, code: "local_storage_error" }); }
+    finally { a.store.commitGuardedLocalSave = commits; }
+    assert.equal(a.rt.searchVault({ favoritesOnly: true }).items.length, 0);
+    assert.ok((await toggle(true)).ok);
+    assert.equal(a.rt.searchVault({ favoritesOnly: true }).items.length, 1);
+    assert.ok((await toggle(true)).ok);
+    assert.equal((await a.store.readOutbox(10)).length, 2, "idempotent repeat must not enqueue another write");
+    // A competing unsynced save can reuse both the server version and the clock tick.
+    const newer = { ...draft.entry, title: "Newer", favorite: true };
+    a.store.commitGuardedLocalSave = async (op, guard) => {
+      const sealed = h.clientCore.sealVaultEntry(a.vaultKeyB64, a.accountId, op.generation, id, "UpsertEntry", JSON.stringify(newer));
+      if (!sealed.ok) throw new Error("fixture encryption failed");
+      await commits({ ...op, opId: crypto.randomUUID(), envelope: sealed.value }, {});
+      return commits(op, guard);
+    };
+    try { assert.deepEqual(await toggle(false), { ok: false, code: "entry_changed" }); }
+    finally { a.store.commitGuardedLocalSave = commits; }
+    await a.rt.hydrateUnlockedCache();
+    assert.equal((await a.rt.openEntryDetail(id))?.entry.payload.title, "Newer");
+    assert.ok((await toggle(false)).ok);
+    assert.ok((await toggle(true)).ok);
+    assert.deepEqual(await a.store.listDrafts(), before);
+    a.rt.setOnline(true);
+    a.rt.triggerSyncNow();
+    await a.rt.whenIdle();
+    b.rt.triggerSyncNow();
+    await b.rt.whenIdle();
+    const peer = await b.rt.openEntryDetail(id);
+    assert.equal(peer?.entry.payload.title, "Newer");
+    assert.equal(peer?.entry.payload.favorite, true);
+    assert.equal(peer?.draft, null);
+    assert.deepEqual(await a.store.listDrafts(), before);
+    a.rt.lock();
+    assert.deepEqual(await toggle(false), { ok: false, code: "vault_locked" });
+  } finally { h.close(); }
+});
+
 for (const kind of ["WebsiteLogin", "Password"] as const) {
   test(`B8 history: ${kind} keeps the two replaced values atomically, through sync and backups`, async () => {
     const h = await createTestHarness();

@@ -343,7 +343,10 @@ export function renderFamilyPanel(opts: AccessPanelOptions): AccessPanel {
           void (async () => {
             try {
               await navigator.clipboard.writeText(value);
-              if (!disposed && epoch === version) notice = t("Copied.", "Скопировано.");
+              if (!disposed && !closed && epoch === version && dialog === "link") {
+                notice = "";
+                opts.onLinkCopied?.();
+              }
             } catch {
               if (!disposed && epoch === version)
                 notice = t(

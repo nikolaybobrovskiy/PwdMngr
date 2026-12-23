@@ -45,6 +45,9 @@ export type DeviceAuthAssertOutput =
   | { readonly ok: true; readonly prfOutputB64: Base64Bytes }
   | { readonly ok: false; readonly code: string };
 
+// Only these fixed labels may leave the adapter for local progress reporting.
+export type EnrollmentStep = "create" | "created" | "get" | "get_unconfirmed" | "prf";
+
 export interface DeviceAuthProvider {
   probeEnvironment(): Promise<DeviceAuthEnvironmentProbe>;
   enroll(opts: {
@@ -114,9 +117,29 @@ interface PrfExtensionResults {
   };
 }
 
-function toUint8Array(buf: ArrayBuffer | ArrayBufferView): Uint8Array {
-  if (buf instanceof ArrayBuffer) return new Uint8Array(buf);
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+function readPrf(first: ArrayBuffer | ArrayBufferView): DeviceAuthAssertOutput {
+  if (!(first instanceof ArrayBuffer) && !ArrayBuffer.isView(first)) return { ok: false, code: "prf_invalid_output" };
+  const bytes = first instanceof ArrayBuffer ? new Uint8Array(first)
+    : new Uint8Array(first.buffer, first.byteOffset, first.byteLength);
+  try {
+    if (bytes.length !== 32) return { ok: false, code: "prf_invalid_output" };
+    return { ok: true, prfOutputB64: bytesToBase64(bytes) };
+  } finally { bytes.fill(0); }
+}
+
+function checkFailure(err: unknown): { ok: false; code: string } {
+  // Never surface a browser-supplied message, stack or unknown exception name.
+  if (err instanceof DOMException) {
+    switch (err.name) {
+      case "AbortError": return { ok: false, code: "os_check_cancelled" };
+      case "NotAllowedError": return { ok: false, code: "os_check_not_allowed" };
+      case "SecurityError": return { ok: false, code: "os_check_security" };
+      case "InvalidStateError": return { ok: false, code: "os_check_invalid_state" };
+      case "NotSupportedError": return { ok: false, code: "os_check_unsupported" };
+      case "TimeoutError": return { ok: false, code: "os_check_timeout" };
+    }
+  }
+  return { ok: false, code: "os_check_failed" };
 }
 
 /**
@@ -206,8 +229,10 @@ export class WebAuthnPrfDeviceAuthProvider implements DeviceAuthProvider {
     readonly username: string;
     readonly prfSaltB64: Base64Bytes;
     readonly signal?: AbortSignal;
+    readonly onStep?: (step: EnrollmentStep) => void;
   }): Promise<DeviceAuthEnrollOutput> {
     try {
+      if (opts.signal?.aborted) return { ok: false, code: "os_check_cancelled" };
       const challenge = new Uint8Array(32);
       crypto.getRandomValues(challenge);
       const userIdBytes = new TextEncoder().encode(opts.accountId);
@@ -243,37 +268,27 @@ export class WebAuthnPrfDeviceAuthProvider implements DeviceAuthProvider {
         signal: opts.signal,
       } as CredentialCreationOptions;
 
+      opts.onStep?.("create");
       const cred = (await navigator.credentials.create(createOpts)) as PublicKeyCredential | null;
-      if (!cred) return { ok: false, code: "os_check_cancelled" };
+      if (!cred || opts.signal?.aborted) return { ok: false, code: "os_check_cancelled" };
+      if (!cred.rawId?.byteLength) return { ok: false, code: "os_check_invalid_state" };
+      opts.onStep?.("created");
       const credentialIdB64 = bytesToBase64(new Uint8Array(cred.rawId));
       const ext = cred.getClientExtensionResults() as unknown as PrfExtensionResults;
-
-      if (ext?.prf?.results?.first) {
-        const outBytes = toUint8Array(ext.prf.results.first);
-        if (outBytes.length < 32) return { ok: false, code: "prf_short_output" };
-        const prfOutputB64 = bytesToBase64(outBytes);
-        outBytes.fill(0);
-        return { ok: true, credentialIdB64, prfOutputB64 };
+      if (ext?.prf?.enabled === false) return { ok: false, code: "prf_unsupported" };
+      const first = ext?.prf?.results?.first;
+      let result: DeviceAuthAssertOutput;
+      if (first !== undefined) {
+        result = readPrf(first);
+      } else {
+        // A missing hint is inconclusive. Never repeat create or select a different key.
+        opts.onStep?.(ext?.prf?.enabled ? "get" : "get_unconfirmed");
+        result = await this.authenticate({ credentialIdB64, prfSaltB64: opts.prfSaltB64, signal: opts.signal });
       }
-
-      if (ext?.prf?.enabled) {
-        // Two-step WebAuthn PRF: create confirmed PRF support; now evaluate salt via get()
-        const assertRes = await this.authenticate({
-          credentialIdB64,
-          prfSaltB64: opts.prfSaltB64,
-          signal: opts.signal,
-        });
-        if (!assertRes.ok) return assertRes;
-        return { ok: true, credentialIdB64, prfOutputB64: assertRes.prfOutputB64 };
-      }
-
-      return { ok: false, code: "prf_unsupported" };
-    } catch (err) {
-      if (err instanceof DOMException && (err.name === "AbortError" || err.name === "NotAllowedError")) {
-        return { ok: false, code: "os_check_cancelled" };
-      }
-      return { ok: false, code: "os_check_failed" };
-    }
+      if (!result.ok) return result;
+      opts.onStep?.("prf");
+      return { ok: true, credentialIdB64, prfOutputB64: result.prfOutputB64 };
+    } catch (err) { return checkFailure(err); }
   }
 
   async authenticate(opts: {
@@ -282,6 +297,7 @@ export class WebAuthnPrfDeviceAuthProvider implements DeviceAuthProvider {
     readonly signal?: AbortSignal;
   }): Promise<DeviceAuthAssertOutput> {
     try {
+      if (opts.signal?.aborted) return { ok: false, code: "os_check_cancelled" };
       const challenge = new Uint8Array(32);
       crypto.getRandomValues(challenge);
       const credId = base64ToBytes(opts.credentialIdB64);
@@ -311,21 +327,15 @@ export class WebAuthnPrfDeviceAuthProvider implements DeviceAuthProvider {
       } as CredentialRequestOptions;
 
       const assertion = (await navigator.credentials.get(getOpts)) as PublicKeyCredential | null;
-      if (!assertion) return { ok: false, code: "os_check_cancelled" };
+      if (!assertion || opts.signal?.aborted) return { ok: false, code: "os_check_cancelled" };
+      if (!assertion.rawId?.byteLength || bytesToBase64(new Uint8Array(assertion.rawId)) !== opts.credentialIdB64) {
+        return { ok: false, code: "prf_wrong_credential" };
+      }
       const ext = assertion.getClientExtensionResults() as unknown as PrfExtensionResults;
       const first = ext?.prf?.results?.first;
       if (!first) return { ok: false, code: "prf_missing_output" };
-      const outBytes = toUint8Array(first);
-      if (outBytes.length < 32) return { ok: false, code: "prf_short_output" };
-      const prfOutputB64 = bytesToBase64(outBytes);
-      outBytes.fill(0);
-      return { ok: true, prfOutputB64 };
-    } catch (err) {
-      if (err instanceof DOMException && (err.name === "AbortError" || err.name === "NotAllowedError")) {
-        return { ok: false, code: "os_check_cancelled" };
-      }
-      return { ok: false, code: "os_check_failed" };
-    }
+      return readPrf(first);
+    } catch (err) { return checkFailure(err); }
   }
 }
 

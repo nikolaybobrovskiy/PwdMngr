@@ -448,6 +448,63 @@ test("B25: an interrupted incoming sync stays visible until retry finishes, even
   } finally { h.close(); }
 });
 
+for (const route of ["/api/status", "/api/sync/push", "/api/sync/changes"]) {
+  test(`B25: timeout while reading ${route} keeps local data and permits retry`, async (t: test.TestContext) => {
+    const h = await createMatrixHarness();
+    try {
+      const peer = await h.bootstrapDevice();
+      let stalled = false, reached = false;
+      const deadlines: AbortController[] = [];
+      t.mock.method(AbortSignal, "timeout", (ms: number) => {
+        assert.ok(ms > 0 && ms <= 30_000);
+        const timer = new AbortController();
+        deadlines.push(timer);
+        return timer.signal;
+      });
+      const { rt } = await h.bootstrapDevice({
+        accountId: peer.accountId, vaultKeyB64: peer.vaultKeyB64,
+        customFetch: async (input, init) => {
+          const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+          const response = await h.fetchFn(input, init);
+          if (!stalled || path !== route) return response;
+          reached = true;
+          // The server may have committed the push before the response body stalls.
+          const body = response.json.bind(response);
+          response.json = async () => {
+            for (const timer of deadlines) timer.abort(new DOMException("timeout", "TimeoutError"));
+            init?.signal?.throwIfAborted();
+            return body();
+          };
+          return response;
+        },
+      });
+      rt.setOnline(false);
+      assert.ok((await rt.saveDraftEntry({ draft: makeDraft(h.clientCore, deletionNote, h.isoNow()) })).ok);
+      if (route === "/api/sync/changes") {
+        assert.ok((await peer.rt.saveDraftEntry({ draft: makeDraft(h.clientCore, deletionNote, h.isoNow()) })).ok);
+        await peer.rt.whenIdle();
+      }
+      stalled = true;
+      rt.setOnline(true);
+      rt.triggerSyncNow();
+      await rt.whenIdle();
+      assert.ok(reached);
+      assert.equal(rt.getSyncProgress().failed, true, "deadline must interrupt the response body");
+      assert.equal(rt.getSyncProgress().lastSyncAt, null);
+      assert.ok(rt.getState().activeSyncOpId == null, "timeout must release the active operation");
+      assert.equal(rt.getState().outboxCount, route === "/api/sync/changes" ? 0 : 1);
+      assert.equal(rt.searchVault().items.length, 1);
+      stalled = false;
+      rt.triggerSyncNow();
+      await rt.whenIdle();
+      assert.equal(rt.getSyncProgress().failed, false);
+      assert.ok(rt.getSyncProgress().lastSyncAt);
+      assert.equal(rt.getState().outboxCount, 0);
+      assert.equal(rt.searchVault().items.length, route === "/api/sync/changes" ? 2 : 1);
+    } finally { h.close(); }
+  });
+}
+
 test("B25: a late failed status must not mark the next unlocked session as failed", async () => {
   const h = await createMatrixHarness();
   try {

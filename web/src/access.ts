@@ -48,6 +48,7 @@ export interface AccessPanelOptions {
   call: AccessCall;
   onClose(): void;
   onAccount(): void;
+  onLinkCopied?(): void;
   accountId: string;
   startInvite?: boolean;
 }

@@ -7,6 +7,28 @@
 .entry-detail h2 {
   font-size: clamp(24px, 7.7vw, 30px);
 }
+.entry-detail .detail-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.detail-heading > div {
+  min-width: 0;
+}
+.detail-heading .entry-favorite {
+  flex: none;
+  --icon-size: 24px;
+  margin-top: -4px;
+}
+.entry-favorite:is(:hover, :focus-visible) {
+  background: var(--tint);
+}
+.entry-favorite[aria-pressed="true"] {
+  color: var(--warn-border);
+  background: var(--warn-bg);
+  --glyph: var(--i-star-filled);
+}
 .editor-status,
 .entry-detail h2 + p {
   margin: 8px 0 23px;

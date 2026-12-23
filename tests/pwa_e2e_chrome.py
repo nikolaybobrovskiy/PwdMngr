@@ -258,6 +258,103 @@ async def check_disclosure(cdp: CdpSession) -> None:
     assert await cdp.eval_js("document.querySelector('.workspace input[type=checkbox]').checked")
 
 
+STATUS_CONTROL = "async action => (await fetch('/__e2e/status?action='+action,{method:'POST'})).json()"
+STATUS_WAITING = f"({STATUS_CONTROL})('probe').then(r=>r.waiting)"
+
+
+async def check_slow_unlock(cdp: CdpSession, unlock: Any, *, device: bool) -> None:
+    # Do not fake navigator.onLine or use an arbitrary network delay. Prove a real
+    # local row and search are usable before the loopback server is released.
+    await cdp.eval_js(f"({STATUS_CONTROL})('hold')")
+    try:
+        if device:
+            await cdp.eval_js("press('Unlock with device')")
+        else:
+            await unlock()
+        await wait_until(cdp, 'status request held at server', STATUS_WAITING, timeout_sec=5)
+        await wait_until(cdp, 'local row before status response', """navigator.onLine && testState.busy &&
+            testState.mode==='Unlocked' && visible(document.querySelector('li.entry-row'))""", timeout_sec=2)
+        await cdp.eval_js("fillField('input[placeholder*=Search]', 'zzz-no-match-999')")
+        await wait_until(cdp, 'local search during stalled status', "!document.querySelector('li.entry-row')", timeout_sec=2)
+        assert await cdp.eval_js(STATUS_WAITING)
+        if device:
+            await wait_until(cdp, 'slow sync indication while still online', """testState.busy && !testState.failed &&
+                visible(document.querySelector('.sync-notice')) && document.querySelector('.sync-notice').textContent==='Synchronizing…'""", timeout_sec=4)
+            await wait_until(cdp, 'status timeout without locking vault', """!testState.busy && testState.failed &&
+                testState.mode==='Unlocked' && visible(document.querySelector('.sync-notice'))""", timeout_sec=14)
+    finally:
+        await cdp.eval_js(f"({STATUS_CONTROL})('release')")
+    await wait_until(cdp, 'refresh keeps current query', """!testState.busy &&
+        document.querySelector('input[placeholder*=Search]').value==='zzz-no-match-999' &&
+        !document.querySelector('li.entry-row')""")
+    await cdp.eval_js("fillField('input[placeholder*=Search]', '')")
+    await wait_until(cdp, 'row remains available', "visible(document.querySelector('li.entry-row'))")
+
+
+async def check_enrollment_preparation(cdp: CdpSession) -> None:
+    # Fail the challenge before Chrome is asked for a passkey. Never echo an unknown worker code.
+    for code, expected, message in (
+        ('rng_failed', 'rng_failed', 'secure random'),
+        ('device_auth_requires_unlocked', 'device_auth_requires_unlocked', 'Unlock the vault'),
+        ('kdf_wasm_required', 'kdf_wasm_required', 'password verification'),
+        ('device_auth_enroll_rejected', 'device_auth_enroll_rejected', 'start'),
+        ('private-canary', 'device_auth_prepare_failed', 'prepare the passkey request'),
+        (None, 'device_auth_prepare_failed', 'prepare the passkey request'),
+    ):
+        await cdp.eval_js(f"window.prepareFault = {json.dumps(code)}; "
+                          "fillField('.workspace input[type=password]', 'fixture'); press('Enable device authentication')")
+        await wait_until(cdp, 'preparation failure', "visible(document.querySelector('.enroll-error[open]'))")
+        assert await cdp.eval_js(f"""(() => {{
+            const dlg = document.querySelector('.enroll-error[open]');
+            const trace = 'prepare → {expected}';
+            const banner = document.querySelector('.operation-feedback').textContent;
+            return dlg.querySelector('code').textContent === trace &&
+                document.querySelector('.enroll-diagnostics code').textContent === trace &&
+                banner.includes('{message}') && dlg.querySelector('p').textContent === banner &&
+                !dlg.textContent.includes('private-canary') && !banner.includes('private-canary') &&
+                !document.querySelector('.device-enrollment').disabled &&
+                document.querySelector('.workspace').innerText.includes('Status: Off');
+        }})()"""), f'wrong preparation message or trace for {expected}'
+        await cdp.eval_js("document.querySelector('.enroll-error button').click()")
+
+
+async def check_enrollment_feedback(cdp: CdpSession) -> None:
+    # Inject only WebAuthn results. Wait for the worker cleanup reply, not the
+    # transient provider error that used to be replaced by a generic cancellation.
+    await cdp.eval_js("""window.enrollReplies = 0;
+        window.testCreates = window.testGets = 0;
+        navigator.credentials.create = async () => {
+            testCreates++;
+            return {rawId: new Uint8Array([19,22,23,27]).buffer,
+                getClientExtensionResults: () => testCreates === 1 ? {prf:{enabled:false}} : {}};
+        };
+        navigator.credentials.get = async () => {
+            testGets++;
+            throw new DOMException('private-canary', 'NotAllowedError');
+        }""")
+    for attempt, code in enumerate(('prf_unsupported', 'os_check_not_allowed'), 1):
+        await cdp.eval_js("fillField('.workspace input[type=password]', " + json.dumps(SYNTHETIC_MASTER) + "); press('Enable device authentication')")
+        await wait_until(cdp, 'enrollment cleanup acknowledged', f'enrollReplies === {attempt}')
+        assert await cdp.eval_js(f"""(() => {{
+            const dlg = document.querySelector('.enroll-error[open]');
+            return visible(dlg) && dlg.textContent.includes('{code}') &&
+                !dlg.textContent.includes('private-canary') && !dlg.textContent.includes('ExYXGw==') &&
+                !dlg.textContent.includes('vault locked') && document.querySelector('.workspace').innerText.includes('Status: Off') &&
+                testCreates === {attempt} && testGets === {attempt - 1};
+        }})()"""), 'specific enrollment failure must survive worker cleanup'
+        await cdp.eval_js("document.querySelector('.enroll-error button').click()")
+        assert await cdp.eval_js(f"document.querySelector('.enroll-diagnostics').textContent.includes('{code}')")
+    await cdp.eval_js("""delete navigator.credentials.create; delete navigator.credentials.get;
+        const create = navigator.credentials.create.bind(navigator.credentials);
+        const get = navigator.credentials.get.bind(navigator.credentials);
+        navigator.credentials.create = async o => {
+            testCreates++;
+            const key = await create(o);
+            return {rawId:key.rawId, getClientExtensionResults:()=>({})};
+        };
+        navigator.credentials.get = o => { testGets++; return get(o); }""")
+
+
 async def check_ios_trial(cdp: CdpSession, unlock: Any) -> None:
     # Chrome virtual authenticator, iPhone browser tab, then Home Screen. Not physical iOS proof.
     hint = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
@@ -338,11 +435,15 @@ async def check_ios_trial(cdp: CdpSession, unlock: Any) -> None:
     await check_disclosure(cdp)
     await cdp.eval_js("press('Enable device authentication')")
     await wait_until(cdp, 'wrong password rejected before device prompt', """document.querySelector('.operation-feedback').textContent.includes('Master password verification failed') && enrollmentAttempts===0""")
+    assert await cdp.eval_js("visible(document.querySelector('.enroll-error[open]'))")
+    await cdp.eval_js("document.querySelector('.enroll-error button').click()")
     async def enroll() -> None:
         await cdp.eval_js("fillField('.workspace input[type=password]', " + json.dumps(SYNTHETIC_MASTER) + "); press('Enable device authentication')")
     await enroll()
     await wait_until(cdp, 'cancel leaves enrollment off', """enrollmentAttempts===1 && document.querySelector('.workspace').innerText.includes('Status: Off') &&
         document.querySelector('.operation-feedback').textContent.includes('cancelled')""")
+    assert await cdp.eval_js("document.querySelector('.enroll-error[open]').textContent.includes('os_check_not_allowed')")
+    await cdp.eval_js("document.querySelector('.enroll-error button').click()")
     await enroll()
     await wait_until(cdp, 'iPhone enrolled', "enrollmentAttempts===2 && document.querySelector('.workspace').innerText.includes('Status: Enabled on this device')")
     await cdp.eval_js("document.querySelector('.workspace details summary').click(); press('Clear test data')")
@@ -512,6 +613,13 @@ async def run_e2e(
                 window.Worker = class extends Worker {
                     // UI fault injection only. The runtime tests exercise actual store rejection separately.
                     postMessage(cmd, ...rest) {
+                        if (cmd.type === 'device_auth_start_enroll' && 'prepareFault' in window) {
+                            const data = {type:'device_auth_enroll_challenge', requestId:cmd.requestId,
+                                ok:false, code:window.prepareFault ?? undefined};
+                            delete window.prepareFault;
+                            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {data})));
+                            return;
+                        }
                         if (window.holdExport && cmd.type === 'export_backup_plaintext') {
                             window.holdExport = false;
                             const panelId = cmd.panelId;
@@ -522,7 +630,7 @@ async def run_e2e(
                         }
                         if (window.failOnce && cmd.type === window.failOnce) {
                             window.failOnce = null;
-                            const data = cmd.type === 'delete_entry'
+                            const data = ['delete_entry', 'set_favorite'].includes(cmd.type)
                                 ? {type:'mutation_result', requestId:cmd.requestId, ok:false, code:'local_storage_error'}
                                 : cmd.type === 'save_draft'
                                 ? {type:'draft_saved', requestId:cmd.requestId, error:'draft_storage_error'}
@@ -537,6 +645,7 @@ async def run_e2e(
                         super(...args);
                         this.addEventListener('message', ({data}) => {
                             if (data.type === 'draft_saved' && !data.error) window.savedDraft = true;
+                            if (data.type === 'device_auth_enroll_result') window.enrollReplies = (window.enrollReplies || 0) + 1;
                             if (window.observeFirstLoad && data.type === 'state' && data.unlocked) {
                                 if (data.items?.length !== 2) window.earlyVault = true;
                                 window.observeFirstLoad = false;
@@ -548,6 +657,7 @@ async def run_e2e(
                             }
                             if (data.type !== 'state') return;
                             window.testState = {mode:data.state.mode, seq:data.state.lastSeq, background:data.lockPolicy?.backgroundTimeoutMs,
+                                busy:data.state.activeSyncOpId!=null, failed:data.sync.failed,
                                 drafts:data.draftStatuses?.length ?? window.testState?.drafts,
                                 pending:data.state.outboxCount, timed:data.kdfMs !== undefined || window.testState?.timed};
                         });
@@ -753,6 +863,13 @@ async def run_e2e(
             await cdp.eval_js("press('Profile')")
             assert await cdp.eval_js("""![...document.querySelectorAll('.profile-menu button')].some(b => visible(b) && b.textContent.startsWith('Family'))"""), 'ordinary member profile'
             report["memberProfile"] = True
+            back_padding = await cdp.eval_js("""(() => {
+                const back = document.querySelector('.shell-bar [data-icon=back]');
+                const style = getComputedStyle(back);
+                return visible(back) && back.textContent.trim() === 'Vault' && back.offsetHeight >= 44 &&
+                    parseFloat(style.paddingLeft) >= 8 && style.paddingRight === style.paddingLeft &&
+                    back.getBoundingClientRect().left >= 0 && back.scrollWidth <= back.clientWidth;
+            })()""")
             # B26/B27: system language describes the device, not the current manual choice.
             assert await cdp.eval_js("visible(document.querySelector('.profile-menu .about-app'))"), 'About screen is missing'
             await cdp.eval_js("press('About')")
@@ -889,6 +1006,11 @@ async def run_e2e(
                 })()""",
             )
             report["syncedStatus"] = synced_status
+            if has_node_logs:
+                await cdp.eval_js("press('Lock')")
+                await wait_until(cdp, 'lock before slow unlock', "testState.mode==='Locked' && visible(document.querySelector('[name=master]'))")
+                await check_slow_unlock(cdp, unlock_synthetic, device=False)
+                report['localBeforeStatusMaster'] = True
 
             # 10. Live EN/RU search (Cyrillic lowercase normalization)
             search_res = await cdp.eval_js(
@@ -940,13 +1062,28 @@ async def run_e2e(
             assert await cdp.eval_js("""(() => {
                 const row = [...document.querySelectorAll('.detail-row')].find(r => r.querySelector('.detail-label').textContent === 'Password');
                 window.copyTest = [...row.querySelectorAll('button')].find(b => b.textContent === 'Copy');
+                window.beforeCopyY = row.getBoundingClientRect().top;
                 copyTest.click();
-                return testWrites === 1 && document.querySelector('.operation-feedback').textContent === 'Copying…';
+                return testWrites === 1;
             })()""")
+            detail_checks = await cdp.eval_js("""(() => {
+                const toast = document.querySelector('.copy-toast');
+                const star = document.querySelector('.entry-detail button[aria-pressed=false]');
+                return {toast: !!toast && toast.textContent === 'Copying…' && getComputedStyle(toast).position === 'fixed' &&
+                    copyTest.closest('.detail-row').getBoundingClientRect().top === beforeCopyY,
+                    favorite: !!star && visible(star) && star.offsetWidth >= 44 && star.offsetHeight >= 44 &&
+                        star.ariaLabel === 'Favorite' && document.documentElement.scrollWidth <= innerWidth};
+            })()""")
+            detail_checks['vaultBackPadding'] = back_padding
+            assert all(detail_checks.values()), detail_checks
+            report['vaultBackPadding'] = True
             await cdp.eval_js("refuseWrite()")
             await wait_until(cdp, "clipboard rejection", "document.querySelector('.operation-feedback').textContent.includes('Could not copy')")
             await cdp.eval_js("press('Retry'); completeWrite()")
-            await wait_until(cdp, "confirmed copy hint", "document.querySelector('.operation-feedback').textContent.includes('Password copied')")
+            await wait_until(cdp, "confirmed copy hint", """document.querySelector('.copy-toast')?.textContent.includes('Password copied') &&
+                document.querySelector('.copy-toast').textContent.includes('After pasting') &&
+                !document.querySelector('.operation-feedback').textContent &&
+                copyTest.closest('.detail-row').getBoundingClientRect().top === beforeCopyY""")
             assert await cdp.eval_js("testWrites === 2 && document.querySelector('.detail-row .detail-val') !== null && copyTest.closest('.detail-row').querySelector('.detail-val').textContent === '••••••••••••'")
             # History appears only after a different saved password, never after typing alone.
             assert await cdp.eval_js("!document.querySelector('.password-history-open')")
@@ -967,8 +1104,35 @@ async def run_e2e(
                 return !visible(panel) && !panel.textContent.includes(old) && testWrites === 2;
             }})()""")
             report["passwordHistory"] = True
+            await cdp.eval_js("document.querySelector('.entry-detail [data-icon=copy]').click(); completeWrite()")
+            await wait_until(cdp, 'small copy toast', """(() => {
+                const t = document.querySelector('.copy-toast');
+                return visible(t) && t.textContent.startsWith('Copied ') && t.offsetWidth < innerWidth - 48 &&
+                    t.offsetHeight < 60 && !document.querySelector('.operation-feedback').textContent && testWrites === 3;
+            })()""")
+            await wait_until(cdp, 'copy toast auto-dismissed', "!document.querySelector('.copy-toast').textContent", timeout_sec=4)
+            report['smallCopyToast'] = True
+            if has_node_logs:
+                await cdp.eval_js("window.failOnce='set_favorite'; document.querySelector('.entry-detail [aria-pressed=false]').click()")
+                await wait_until(cdp, 'favorite failure retains entry', """document.querySelector('.operation-feedback').dataset.error === 'true' &&
+                    document.querySelector('.entry-detail .entry-favorite').ariaPressed === 'false' && !document.querySelector('.workspace').inert""")
+                await cdp.eval_js("document.querySelector('.entry-favorite').click()")
+                await wait_until(cdp, 'favorite saved in view mode', """document.querySelector('.entry-favorite')?.ariaPressed === 'true' &&
+                    !!document.querySelector('.vault-item[data-favorite=true]') && !document.querySelector('.entry-editor') && !testState.pending""")
+                await cdp.eval_js("press('Edit')")
+                await wait_until(cdp, 'edit keeps favorite', "document.querySelector('.entry-editor .checkbox-row input')?.checked")
+                await cdp.eval_js("fillField('.form-grid > input[required]', 'Альфа Почта — Synthetic · Saved favorite'); press('Save')")
+                await wait_until(cdp, 'edit after starring without false version conflict', """!document.querySelector('.entry-editor') &&
+                    document.querySelector('.vault-item[data-favorite=true]')?.textContent.includes('Saved favorite') && !testState.pending""", timeout_sec=5)
+                await wait_until(cdp, 'vault visible after closing detail', "visible(document.querySelector('[data-tab=favorites]'))")
+                await cdp.eval_js("press('Favorites'); document.querySelector('.entry-row button').click()")
+                await wait_until(cdp, 'favorite after reopening', "document.querySelector('.entry-favorite')?.ariaPressed === 'true'")
+                await cdp.eval_js("document.querySelector('.entry-favorite').click()")
+                await wait_until(cdp, 'removed from favorites in place', """document.querySelector('.entry-favorite')?.ariaPressed === 'false' &&
+                    !document.querySelector('.entry-row') && !!document.querySelector('.password-history-open') && !testState.pending""")
+                report['favoriteFromDetail'] = True
             await cdp.eval_js("press('Close')")
-            assert await cdp.eval_js("testWrites === 2 && document.querySelector('.operation-feedback').textContent === ''")
+            assert await cdp.eval_js("testWrites === 3 && !document.querySelector('.copy-toast').textContent && document.querySelector('.operation-feedback').textContent === ''")
             report["confirmedCopy"] = True
             await cdp.eval_js("press('Recent'); fillField('input[type=search]', 'not-present')")
             await wait_until(cdp, "recent tab filters the query", "!document.querySelector('li.entry-row') && visible(document.querySelector('[data-tab=recent][aria-pressed=true]'))")
@@ -1121,6 +1285,10 @@ async def run_e2e(
                 """(() => [...document.querySelectorAll('.vault-shell button')].some(b => b.textContent.trim() === 'Enable device authentication'))()""",
             )
             await check_disclosure(cdp)
+            if has_node_logs and browser == 'chrome':
+                await check_enrollment_preparation(cdp)
+                report['enrollmentPreparationFeedback'] = True
+                await check_enrollment_feedback(cdp)
             await cdp.eval_js("fillField('.workspace input[type=password]', " + json.dumps(SYNTHETIC_MASTER) + "); press('Enable device authentication')")
             await wait_until(
                 cdp,
@@ -1128,6 +1296,13 @@ async def run_e2e(
                 """(() => (document.querySelector('.vault-shell')?.textContent || '').includes('Status: Enabled on this device'))()""",
                 timeout_sec=15.0,
             )
+
+            if has_node_logs and browser == 'chrome':
+                await wait_until(cdp, 'durable enrollment after second prompt', """enrollReplies===3 && testCreates===3 && testGets===2 &&
+                    document.querySelector('.enroll-diagnostics')?.textContent.includes('get_unconfirmed') &&
+                    document.querySelector('.enroll-diagnostics')?.textContent.includes('saved')""")
+                await cdp.eval_js('delete navigator.credentials.create; delete navigator.credentials.get')
+                report['specificErrorAndSameCredentialFallback'] = True
 
             # B18: exercise the real worker and timer decision. Only the visibility signal
             # and an OS cancellation are simulated; no physical user authentication.
@@ -1167,7 +1342,11 @@ async def run_e2e(
             await cdp.eval_js("changeVisibility('hidden'); changeVisibility('visible')")
             await cdp.eval_js("new Promise(resolve => setTimeout(resolve, 200))")
             assert await cdp.eval_js("unlockAttempts === 2 && testState.mode === 'Locked'")
-            await cdp.eval_js("press('Unlock with device')")
+            if has_node_logs:
+                await check_slow_unlock(cdp, unlock_synthetic, device=True)
+                report['localBeforeStatusDeviceAndTimeout'] = True
+            else:
+                await cdp.eval_js("press('Unlock with device')")
             await wait_until(cdp, 'manual device retry', "unlockAttempts === 3 && testState.mode === 'Unlocked' && visible(document.querySelector('.entry-row'))")
             await cdp.eval_js("changeVisibility('hidden')")
             await wait_until(cdp, 'new auto-lock', "testState.mode === 'Locked'")
@@ -1187,7 +1366,7 @@ async def run_e2e(
             await wait_until(
                 cdp,
                 "Mode: Locked after Lock click",
-                "testState.mode === 'Locked' && document.querySelector('.vault-shell').hidden && !document.querySelector('.entry-row') && !document.querySelector('[name=master]').value && testWrites === 2 && testErrors === 0",
+                "testState.mode === 'Locked' && document.querySelector('.vault-shell').hidden && !document.querySelector('.entry-row') && !document.querySelector('[name=master]').value && testWrites === 3 && testErrors === 0",
             )
 
             # Enable TRUE browser-level Airplane Mode (offline=True) BEFORE cold reload!
@@ -1345,16 +1524,33 @@ async def run_e2e(
                     document.querySelector('.account-identity').textContent.includes('Administrator') && document.documentElement.scrollWidth <= innerWidth""")
                 await cdp.eval_js("press('Back'); press('Back')")
                 report["adminProfile"] = True
-                await cdp.eval_js("document.querySelector('.entry-row button').click()")
-                await wait_until(cdp, "fixture detail", "!!document.querySelector('.entry-delete-confirm')")
-                await cdp.eval_js("press('Edit'); window.savedDraft = false; fillField('.form-grid > input[required]', 'Unfinished')")
-                await wait_until(cdp, "draft stored before lock", "window.savedDraft === true")
+                await cdp.eval_js("press('Lock')")
+                await wait_until(cdp, 'lock before peer edit', "testState.mode==='Locked' && visible(document.querySelector('[name=master]'))")
+                await cdp.eval_js(f"({STATUS_CONTROL})('hold')")
+                try:
+                    await cdp.eval_js("unlockFixture()")
+                    await wait_until(cdp, 'status pending before edit', STATUS_WAITING)
+                    await wait_until(cdp, 'two local notes', "document.querySelectorAll('.entry-row').length===2 && testState.busy")
+                    await cdp.eval_js("[...document.querySelectorAll('.entry-row')].find(row=>row.textContent.includes('Fixture 1')).querySelector('button').click()")
+                    await wait_until(cdp, "fixture detail", "!!document.querySelector('.entry-delete-confirm')")
+                    await cdp.eval_js("press('Edit'); window.savedDraft = false; fillField('.form-grid > input[required]', 'Unfinished')")
+                    await wait_until(cdp, "draft stored before lock", "window.savedDraft === true")
+                    assert await cdp.eval_js(f"({STATUS_CONTROL})('peer-update').then(r=>r.waiting)")
+                finally:
+                    await cdp.eval_js(f"({STATUS_CONTROL})('release')")
+                await wait_until(cdp, 'remote update behind intact editor', """!testState.busy && !testState.failed && testState.seq===3 &&
+                    [...document.querySelectorAll('.entry-row')].some(row=>row.textContent.includes('Fixture 2 updated')) &&
+                    visible(document.querySelector('.form-grid')) && document.querySelector('.form-grid > input[required]').value==='Unfinished'""")
+                report['peerUpdatePreservedEditor'] = True
                 await cdp.eval_js("press('Lock')")
                 await wait_until(cdp, "fixture locked", "testState.mode === 'Locked' && visible(document.querySelector('[name=master]'))")
                 await cdp.eval_js("unlockFixture()")
                 await wait_until(cdp, "reopened fixture", "testState.mode === 'Unlocked' && document.querySelectorAll('.entry-row').length === 2")
-                await cdp.eval_js("document.querySelector('.entry-row button').click()")
+                await cdp.eval_js("[...document.querySelectorAll('.entry-row')].find(row=>row.textContent.includes('Fixture 1')).querySelector('button').click()")
                 await wait_until(cdp, "draft warning", "document.querySelector('.entry-delete-confirm')?.textContent === 'Delete entry and draft'")
+                await cdp.eval_js("document.querySelector('.entry-favorite').click()")
+                await wait_until(cdp, 'favorite keeps linked draft', """document.querySelector('.entry-favorite')?.ariaPressed === 'true' &&
+                    testState.drafts === 1 && !testState.pending && !testState.busy && testState.seq >= 4""")
                 await cdp.eval_js("press('Delete'); window.failOnce='delete_entry'; press('Delete entry and draft')")
                 await wait_until(cdp, "delete refused", "document.querySelector('.operation-feedback').textContent.includes('not deleted')")
                 assert await cdp.eval_js("visible(document.querySelector('.entry-delete-confirm')) && testState.drafts === 1")
@@ -1408,6 +1604,9 @@ async def run_e2e(
                 assert await cdp.eval_js("[...document.querySelectorAll('.family-member')].every(row => !row.textContent.includes('Administrator') || !row.querySelector('button'))"), 'administrator must have no member actions'
                 await cdp.eval_js("press('Create invitation'); press('Create link')")
                 await wait_until(cdp, 'invitation issued', "!!document.querySelector('.family-link')?.value")
+                await cdp.eval_js("press('Copy link'); completeWrite()")
+                await wait_until(cdp, 'invitation copy toast only', """document.querySelector('.copy-toast')?.textContent === 'Link copied' &&
+                    !document.querySelector('.family-notice') && !!document.querySelector('.family-link')?.value""")
                 await cdp.eval_js("press('Done')")
                 await wait_until(cdp, 'active invite in metadata only', "!document.querySelector('.family-link') && !!document.querySelector('.family-cancel-invite:enabled') && visible(document.querySelector('.family-cancel-invite'))")
                 await cdp.eval_js("press('Cancel invitation'); press('Confirm cancellation')")
