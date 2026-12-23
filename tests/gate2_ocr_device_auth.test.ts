@@ -291,6 +291,65 @@ test("Gate 2 [Offline Bilingual OCR]: Latin + Cyrillic cards, front/back merge, 
     assert.equal(archSug.cardholder ?? null, null, "Archived bank name MUST NOT be suggested as cardholder");
     assert.equal(archSug.cardNumber, latinPan);
 
+    // 4b. Contrasting surrounding table (dark card on light table & light card on dark table)
+    const embedOnTable = (
+      inner: CardOcrImageBuffer,
+      tableRgb: readonly [number, number, number],
+      padX: number,
+      padY: number,
+    ): CardOcrImageBuffer => {
+      const out = new Uint8ClampedArray(inner.width * inner.height * 4);
+      for (let i = 0; i < out.length; i += 4) {
+        out[i] = tableRgb[0];
+        out[i + 1] = tableRgb[1];
+        out[i + 2] = tableRgb[2];
+        out[i + 3] = 255;
+      }
+      const cropW = inner.width - padX * 2;
+      const cropH = inner.height - padY * 2;
+      for (let y = 0; y < cropH; y++) {
+        for (let x = 0; x < cropW; x++) {
+          const si = (y * inner.width + x) * 4;
+          const di = ((y + padY) * inner.width + (x + padX)) * 4;
+          out[di] = inner.rgba[si];
+          out[di + 1] = inner.rgba[si + 1];
+          out[di + 2] = inner.rgba[si + 2];
+          out[di + 3] = 255;
+        }
+      }
+      return { width: inner.width, height: inner.height, rgba: out };
+    };
+
+    for (const [label, bgRgb, fgRgb, tableRgb] of [
+      ["dark card on light table", [18, 30, 54], [242, 246, 255], [238, 235, 228]],
+      ["light card on dark table", [240, 244, 248], [18, 24, 38], [18, 20, 24]],
+    ] as const) {
+      h.rt.clearCardOcrSuggestion();
+      const cardInner = renderSyntheticCardRgba({
+        bgRgb,
+        fgRgb,
+        lines: [
+          { text: "NORDIC BANK", x: 30, y: 26, scale: 3 },
+          { text: latinPan, x: 30, y: 150, scale: 3 },
+          { text: "VALID THRU 08/29", x: 30, y: 222, scale: 2 },
+          { text: "ELENA MOROZOVA", x: 30, y: 292, scale: 3 },
+        ],
+      });
+      const onTable = embedOnTable(cardInner, tableRgb, 28, 22);
+      cardInner.rgba.fill(0);
+      h.rt.startCardOcrScan(onTable, "front");
+      await h.rt.whenIdle();
+      assert.equal(onTable.rgba.every((b) => b === 0), true, `${label}: RGBA buffer zeroized`);
+      const sug = h.rt.getPendingCardOcrSuggestion();
+      assert.ok(sug, `${label}: expected OCR suggestion`);
+      assert.equal(sug.bankId, activeEnBank.bankId, `${label}: bank matched`);
+      assert.equal(sug.cardNumber, latinPan, `${label}: PAN matched`);
+      assert.equal(sug.expiration, "08/29", `${label}: expiration matched`);
+      assert.equal(sug.cardholder, "ELENA MOROZOVA", `${label}: cardholder matched`);
+      assert.equal("cvv" in sug, false, `${label}: no CVV field`);
+      assert.equal("pin" in sug, false, `${label}: no PIN field`);
+    }
+
     // 5. Invalid Luhn / uncertain / blank noisy image leaves uncertain fields blank (never hallucinates!)
     h.rt.clearCardOcrSuggestion();
     const badLuhnPan = latinPan.slice(0, -1) + String((Number(latinPan.slice(-1)) + 1) % 10);
