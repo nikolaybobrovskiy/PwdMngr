@@ -383,6 +383,9 @@ const filterSheet = document.createElement("dialog");
 filterSheet.className = "modal-dialog filter-sheet";
 document.body.append(filterSheet);
 const filterTitle = el("h2");
+filterTitle.id = "filter-sheet-title";
+filterTitle.tabIndex = -1;
+filterSheet.setAttribute("aria-labelledby", filterTitle.id);
 const emptyIntro = el("div", { className: "empty-intro" });
 const safeArt = el("div", { className: "safe-art" });
 safeArt.ariaHidden = "true";
@@ -417,6 +420,7 @@ function showFilter() {
   }
   filterButton.setAttribute("aria-expanded", "true");
   filterSheet.showModal();
+  filterTitle.focus({ preventScroll: true });
 }
 filterButton.onclick = showFilter;
 chip.onclick = () => { typeSelect.value = ""; typeSelect.dispatchEvent(new Event("change")); };

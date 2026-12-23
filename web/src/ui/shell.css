@@ -759,6 +759,13 @@
 .modal-dialog.filter-sheet {
   gap: 4px;
 }
+.modal-dialog.filter-sheet > .row {
+  flex-wrap: nowrap;
+  margin-bottom: 10px;
+}
+.modal-dialog.filter-sheet h2:focus {
+  outline: none;
+}
 .modal-dialog:is(.type-picker, .generator)[open] {
   height: 100dvh;
   max-height: 100dvh;

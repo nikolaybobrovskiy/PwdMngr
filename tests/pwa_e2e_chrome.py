@@ -1199,6 +1199,35 @@ async def run_e2e(
             assert await cdp.eval_js("document.querySelector('input[type=search]').value === 'not-present' && document.querySelector('[data-tab=all]').ariaPressed === 'true'")
             await cdp.eval_js("fillField('input[type=search]', '')")
             await wait_until(cdp, "query reset", "document.querySelectorAll('li.entry-row').length === 1")
+            # 11b. Filter sheet focus and close-button clearance
+            await cdp.eval_js("document.querySelector('.filter-button').click()")
+            await wait_until(cdp, "filter sheet opened", "!!document.querySelector('dialog.filter-sheet[open]')")
+            filter_check = await cdp.eval_js(
+                """(() => {
+                    const dlg = document.querySelector('dialog.filter-sheet[open]');
+                    const title = dlg.querySelector('h2');
+                    const close = dlg.querySelector('button.icon-only');
+                    const first = dlg.querySelector('button[aria-pressed]');
+                    const dr = dlg.getBoundingClientRect();
+                    const cr = close.getBoundingClientRect();
+                    const fr = first.getBoundingClientRect();
+                    const res = {
+                        activeIsTitle: document.activeElement === title,
+                        activeIsClose: document.activeElement === close,
+                        closeSizeOk: cr.width >= 44 && cr.height >= 44,
+                        gapCloseToFirst: Math.round((fr.top - cr.bottom) * 10) / 10,
+                        insideSheet: cr.left >= dr.left && cr.right <= dr.right && cr.top >= dr.top,
+                        overflowX: dlg.scrollWidth > dlg.clientWidth,
+                    };
+                    close.click();
+                    return res;
+                })()"""
+            )
+            assert filter_check["activeIsTitle"] and not filter_check["activeIsClose"], f"Bad filter focus: {filter_check}"
+            assert filter_check["closeSizeOk"] and filter_check["insideSheet"] and not filter_check["overflowX"], f"Bad filter layout: {filter_check}"
+            assert filter_check["gapCloseToFirst"] >= 10, f"Filter close overlaps first row: {filter_check}"
+            await wait_until(cdp, "filter sheet closed", "!document.querySelector('dialog.filter-sheet[open]')")
+            report["filterSheetFocusAndGap"] = filter_check
             # 12. Local diagnostics, without the canary
             await cdp.eval_js("press('Profile'); press('Synchronization'); press('Diagnostics')")
             diag_text = await wait_until(
