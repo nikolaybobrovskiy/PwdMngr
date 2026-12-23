@@ -437,16 +437,35 @@ export interface EntryEditorHandle {
   setSaving(busy: boolean, retry?: boolean): void;
 }
 
+export type EntryFieldKey = "title" | "password" | "code";
+
+export interface EntryValidationError {
+  readonly field: EntryFieldKey;
+  readonly message: string;
+}
+
+export function validateEntryDraftFields(
+  entry: vault_domain_VaultEntryPayload,
+  i18n?: EntryLocaleSource,
+): EntryValidationError[] {
+  const t = entryTranslator(i18n);
+  const errors: EntryValidationError[] = [];
+  if (!entry.title.trim()) errors.push({ field: "title", message: t("errTitle") });
+  if (entry.entryType === "Password" && !(entry.password?.password ?? "").trim()) {
+    errors.push({ field: "password", message: t("errPassword") });
+  }
+  if (entry.entryType === "Code" && !(entry.code?.code ?? "").trim()) {
+    errors.push({ field: "code", message: t("errCode") });
+  }
+  return errors;
+}
+
 /** Returns a localized validation message, or null when the draft may be saved. */
 export function validateEntryDraft(
   entry: vault_domain_VaultEntryPayload,
   i18n?: EntryLocaleSource,
 ): string | null {
-  const t = entryTranslator(i18n);
-  if (!entry.title.trim()) return t("errTitle");
-  if (entry.entryType === "Password" && !(entry.password?.password ?? "").trim()) return t("errPassword");
-  if (entry.entryType === "Code" && !(entry.code?.code ?? "").trim()) return t("errCode");
-  return null;
+  return validateEntryDraftFields(entry, i18n)[0]?.message ?? null;
 }
 
 export function renderEntryEditor(opts: {
@@ -505,16 +524,84 @@ export function renderEntryEditor(opts: {
 
   const errorEl = el("p", { className: "banner-warn form-error", text: "" });
   errorEl.hidden = true;
-  const showError = (msg: string | null) => {
-    errorEl.textContent = msg ?? "";
-    errorEl.hidden = !msg;
+  type RegisteredField = {
+    readonly input: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+    readonly errorEl: HTMLElement;
+    readonly errorId: string;
   };
+  const fieldRegistry = new Map<EntryFieldKey, RegisteredField>();
+  const fieldOrder: EntryFieldKey[] = [];
+  let validationAttempted = false;
+
+  const createFieldError = (key: EntryFieldKey, input: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, pair?: "left" | "right"): HTMLElement => {
+    const errorId = `entry-error-${key}`;
+    const msgEl = el("p", { className: "field-error", text: "" });
+    msgEl.id = errorId;
+    msgEl.hidden = true;
+    msgEl.setAttribute("role", "alert");
+    if (pair) msgEl.dataset.pair = pair;
+    fieldRegistry.set(key, { input, errorEl: msgEl, errorId });
+    fieldOrder.push(key);
+    return msgEl;
+  };
+
+  const applyFieldErrors = (scrollToFirst: boolean): EntryValidationError[] => {
+    const errs = validateEntryDraftFields(draft.entry, opts.i18n);
+    const byField = new Map<EntryFieldKey, string>();
+    for (const e of errs) byField.set(e.field, e.message);
+
+    for (const key of fieldOrder) {
+      const reg = fieldRegistry.get(key);
+      if (!reg) continue;
+      const msg = byField.get(key);
+      const prevDesc = (reg.input.getAttribute("aria-describedby") ?? "")
+        .split(/\s+/)
+        .filter((id) => id && id !== reg.errorId);
+      if (msg) {
+        reg.errorEl.textContent = msg;
+        reg.errorEl.hidden = false;
+        reg.input.setAttribute("aria-invalid", "true");
+        reg.input.setAttribute("aria-describedby", [...prevDesc, reg.errorId].join(" "));
+        const parentExtras = reg.input.closest?.("details.editor-extras") as HTMLDetailsElement | null;
+        if (parentExtras && scrollToFirst) parentExtras.open = true;
+      } else {
+        reg.errorEl.textContent = "";
+        reg.errorEl.hidden = true;
+        reg.input.removeAttribute("aria-invalid");
+        if (prevDesc.length) reg.input.setAttribute("aria-describedby", prevDesc.join(" "));
+        else reg.input.removeAttribute("aria-describedby");
+      }
+    }
+
+    // Keep bottom form-error hidden for field-level errors (errors render inline under each field).
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+
+    if (scrollToFirst && errs.length > 0) {
+      const firstKey = fieldOrder.find((k) => byField.has(k)) ?? errs[0].field;
+      const target = fieldRegistry.get(firstKey)?.input;
+      if (target) {
+        const reduced =
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        target.scrollIntoView?.({
+          behavior: reduced ? "auto" : "smooth",
+          block: "center",
+          inline: "nearest",
+        });
+        target.focus?.({ preventScroll: true });
+      }
+    }
+    return errs;
+  };
+
   /** Runs an action only when not already saving and the draft passes validation. */
   const guarded = (fn: () => void) => () => {
     if (saving) return;
-    const err = validateEntryDraft(draft.entry, opts.i18n);
-    showError(err);
-    if (err) return;
+    validationAttempted = true;
+    const errs = applyFieldErrors(true);
+    if (errs.length > 0) return;
     for (const mask of maskers) mask();
     fn();
   };
@@ -562,7 +649,7 @@ export function renderEntryEditor(opts: {
 
   const emitChange = () => {
     draft = { ...draft, updatedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z") };
-    if (!errorEl.hidden) showError(validateEntryDraft(draft.entry, opts.i18n));
+    if (validationAttempted) applyFieldErrors(false);
     opts.onDraftChanged(draft);
   };
 
@@ -589,7 +676,7 @@ export function renderEntryEditor(opts: {
     Passport: "Мой загранпаспорт", Code: "Домофон", SimpleNote: "На выходные", SecureNote: "Инструкции" };
   titleInput.placeholder = ru ? `Например, ${examples[kind]}` : t("title");
   favLabel.dataset.icon = "star";
-  form.append(titleLabel, titleInput, favLabel);
+  form.append(titleLabel, titleInput, createFieldError("title", titleInput), favLabel);
   const extras = el("details", { className: "editor-extras" });
   const summary = el("summary", { text: ru ? "Дополнительно" : "More fields" });
   summary.append(el("small", { text: kind === "WebsiteLogin" ? (ru ? "Контактная почта и заметка" : "Contact email and notes")
@@ -603,7 +690,7 @@ export function renderEntryEditor(opts: {
     labelText: string,
     value: string,
     onChange: (v: string) => void,
-    fieldOpts?: { sensitive?: boolean; multiline?: boolean; withGenerator?: boolean; required?: boolean; pair?: "left" | "right" },
+    fieldOpts?: { sensitive?: boolean; multiline?: boolean; withGenerator?: boolean; required?: boolean; pair?: "left" | "right"; errorKey?: EntryFieldKey },
   ): HTMLInputElement | HTMLTextAreaElement => {
     const label = el("label", { text: labelText });
     label.htmlFor = `entry-field-${++fieldNumber}`;
@@ -688,6 +775,9 @@ export function renderEntryEditor(opts: {
       }
     }
     target.append(row);
+    if (fieldOpts?.errorKey) {
+      target.append(createFieldError(fieldOpts.errorKey, inp, fieldOpts.pair));
+    }
     return inp;
   };
 
@@ -841,6 +931,7 @@ export function renderEntryEditor(opts: {
         sensitive: true,
         withGenerator: true,
         required: true,
+        errorKey: "password",
       });
       addTextField(t("usernameOptional"), p.username, (username) => update({ username }));
       addTextField(t("notes"), p.notes, (notes) => update({ notes }), { multiline: true });
@@ -863,7 +954,7 @@ export function renderEntryEditor(opts: {
       const update = (patch: Partial<typeof cd>) => {
         draft = { ...draft, entry: { ...draft.entry, code: { ...(draft.entry.code ?? cd), ...patch } } };
       };
-      addTextField(t("code"), cd.code, (code) => update({ code }), { sensitive: true, required: true });
+      addTextField(t("code"), cd.code, (code) => update({ code }), { sensitive: true, required: true, errorKey: "code" });
       addTextField(t("notes"), cd.notes, (notes) => update({ notes }), { multiline: true });
       break;
     }

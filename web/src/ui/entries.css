@@ -201,6 +201,33 @@ summary::-webkit-details-marker {
 .entry-editor .form-error {
   margin-top: 16px;
 }
+.entry-editor .form-grid > :is(input, select, textarea),
+.entry-editor .form-grid > .row > :is(input, select, textarea) {
+  scroll-margin-top: 84px;
+  scroll-margin-bottom: 120px;
+}
+.entry-editor .form-grid :is(input, select, textarea)[aria-invalid="true"] {
+  border-color: var(--danger);
+  outline-color: var(--danger);
+}
+.entry-editor .form-grid :is(input, select, textarea)[aria-invalid="true"]:focus,
+.entry-editor .form-grid :is(input, select, textarea)[aria-invalid="true"]:focus-visible {
+  border-color: var(--danger);
+  outline-color: var(--danger);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 28%, transparent);
+}
+.entry-editor .field-error {
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 18px;
+  margin: -2px 0 0;
+}
+.entry-editor .editor-extras > .field-error {
+  margin: 6px 0 0;
+}
+.entry-editor .field-error[hidden] {
+  display: none;
+}
 .entry-editor .card-scan {
   order: -1;
   min-width: 0;

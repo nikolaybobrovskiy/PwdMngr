@@ -1346,6 +1346,59 @@ async def run_e2e(
                 "applied": ocr_applied,
             }
 
+            # 12b2. Inline required-field validation & scroll-to-first-error on PaymentCard
+            await cdp.eval_js("press('Add entry'); press('Payment card')")
+            await wait_until(
+                cdp,
+                "PaymentCard editor opened for inline validation check",
+                "!!document.querySelector('#entry-title')",
+            )
+            await cdp.eval_js(
+                """(() => {
+                    const ex = document.querySelector('details.editor-extras');
+                    if (ex) ex.open = true;
+                    const save = [...document.querySelectorAll('.editor-dock button.primary')][0];
+                    save?.scrollIntoView({ behavior: 'instant', block: 'end' });
+                    save?.click();
+                })()"""
+            )
+            await wait_until(
+                cdp,
+                "Inline title error visible and scrolled into view",
+                """(() => {
+                    const inp = document.getElementById('entry-title');
+                    const err = document.getElementById('entry-error-title');
+                    if (!inp || !err || err.hidden) return false;
+                    const r = inp.getBoundingClientRect();
+                    const er = err.getBoundingClientRect();
+                    const dock = document.querySelector('.editor-dock')?.getBoundingClientRect();
+                    const maxBottom = dock ? dock.top : innerHeight;
+                    const describedBy = (inp.getAttribute('aria-describedby') || '').split(/\\s+/);
+                    return inp.getAttribute('aria-invalid') === 'true' &&
+                        describedBy.includes('entry-error-title') &&
+                        document.activeElement === inp &&
+                        r.top >= 0 && r.bottom <= maxBottom &&
+                        er.top >= r.bottom - 1 && er.bottom <= maxBottom &&
+                        err.textContent.trim().length > 0;
+                })()""",
+            )
+            inline_err_cleared = await cdp.eval_js(
+                """(() => {
+                    const inp = document.getElementById('entry-title');
+                    inp.value = 'Test Card';
+                    inp.dispatchEvent(new Event('input'));
+                    const err = document.getElementById('entry-error-title');
+                    const ok = err?.hidden === true && !inp.hasAttribute('aria-invalid');
+                    const back = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Back' || b.classList.contains('screen-back'));
+                    back?.click();
+                    const discard = [...document.querySelectorAll('dialog button.danger')][0];
+                    discard?.click();
+                    return ok;
+                })()"""
+            )
+            assert inline_err_cleared, "Inline error did not clear after filling Title"
+            report["inlineValidationScroll"] = True
+
             # 12c. Gate 2 Real Browser WebAuthn PRF Device Auth Enrollment (A14/A15)!
             await cdp.eval_js("press('Profile'); press('Lock settings'); press('Quick unlock')")
             await wait_until(

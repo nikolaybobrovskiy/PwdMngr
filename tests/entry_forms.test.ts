@@ -251,23 +251,47 @@ test("detail: simple note visible, secure note masked; safe text only", () => {
 
 // ---------- editor ----------
 test("editor: required validation per type", () => {
-  const cases: Array<[vault_domain_EntryType, Partial<vault_domain_VaultEntryPayload>, boolean]> = [
-    ["WebsiteLogin", { title: "T" }, true],
-    ["PaymentCard", { title: "T" }, true],
-    ["WebsiteLogin", { title: "  " }, false],
-    ["Password", { title: "T" }, false],
-    ["Password", { title: "T", password: { username: "", password: " ", notes: "" } }, false],
-    ["Password", { title: "T", password: { username: "", password: "p", notes: "" } }, true],
-    ["Code", { title: "T" }, false],
-    ["Code", { title: "T", code: { code: "123", notes: "" } }, true],
-    ["SimpleNote", { title: "" }, false],
+  const cases: Array<[vault_domain_EntryType, Partial<vault_domain_VaultEntryPayload>, boolean, string[]]> = [
+    ["WebsiteLogin", { title: "T" }, true, []],
+    ["PaymentCard", { title: "T" }, true, []],
+    ["WebsiteLogin", { title: "  " }, false, ["entry-error-title"]],
+    ["PaymentCard", { title: "" }, false, ["entry-error-title"]],
+    ["Password", { title: "T" }, false, ["entry-error-password"]],
+    ["Password", { title: "T", password: { username: "", password: " ", notes: "" } }, false, ["entry-error-password"]],
+    ["Password", { title: "", password: { username: "", password: "", notes: "" } }, false, ["entry-error-title", "entry-error-password"]],
+    ["Password", { title: "T", password: { username: "", password: "p", notes: "" } }, true, []],
+    ["Code", { title: "T" }, false, ["entry-error-code"]],
+    ["Code", { title: "", code: { code: "", notes: "" } }, false, ["entry-error-title", "entry-error-code"]],
+    ["Code", { title: "T", code: { code: "123", notes: "" } }, true, []],
+    ["Passport", { title: "" }, false, ["entry-error-title"]],
+    ["SecureNote", { title: "" }, false, ["entry-error-title"]],
+    ["SimpleNote", { title: "" }, false, ["entry-error-title"]],
   ];
-  for (const [t, patch, ok] of cases) {
+  for (const [t, patch, ok, expectedErrIds] of cases) {
     const e = editor(payload(t, patch));
+    // Empty form must NOT show errors before Save is pressed.
+    assert.equal(e.root.all().some((n) => n.className.includes("field-error") && !n.hidden), false, `${t} clean before save`);
     btn(e.root, "Save").click();
     assert.equal(e.saved.length, ok ? 1 : 0, `${t} ${JSON.stringify(patch)}`);
-    if (!ok) assert.ok(e.root.all().some((n) => n.className.includes("form-error") && !n.hidden && n.textContent));
+    const visibleErrs = e.root.all().filter((n) => n.className.includes("field-error") && !n.hidden);
+    assert.deepEqual(visibleErrs.map((n) => n.id), expectedErrIds, `${t} ${JSON.stringify(patch)} inline errors`);
+    if (!ok) {
+      assert.ok(e.root.all().every((n) => !n.className.includes("form-error") || n.hidden), `${t} bottom form-error stays hidden for field errors`);
+      assert.ok(e.root.all().some((n) => n.getAttribute("aria-invalid") === "true"), `${t} aria-invalid set`);
+    }
   }
+
+  // Fixing one field clears ONLY that field's error while keeping the remaining error.
+  const pw = editor(payload("Password", { title: "", password: { username: "", password: "", notes: "" } }));
+  btn(pw.root, "Save").click();
+  assert.equal(pw.root.all().filter((n) => n.className.includes("field-error") && !n.hidden).length, 2);
+  const titleInp = pw.root.all().find((n) => n.id === "entry-title");
+  if (!titleInp) throw new Error("expected title input");
+  titleInp.value = "My Password";
+  titleInp.dispatchEvent(new Event("input"));
+  const remaining = pw.root.all().filter((n) => n.className.includes("field-error") && !n.hidden);
+  assert.deepEqual(remaining.map((n) => n.id), ["entry-error-password"]);
+  assert.equal(titleInp.getAttribute("aria-invalid"), null);
 });
 
 test("editor: setSaving disables save + inputs and allows retry", () => {
