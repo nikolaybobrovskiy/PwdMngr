@@ -446,7 +446,7 @@ async def run_e2e(
             start = await cdp.eval_js("""(() => {
                 const visible = el => el.getClientRects().length > 0;
                 return {
-                    actions: [...document.querySelectorAll('button')].filter(visible).map(b => b.textContent.trim()),
+                    actions: [...document.querySelectorAll('button')].filter(visible).map(b => (b.querySelector('.choice-title') || b).textContent.trim()),
                     passwordShown: [...document.querySelectorAll('input[type=password]')].some(visible),
                     inviteShown: [...document.querySelectorAll('input[name=invite]')].some(visible),
                 };
@@ -458,6 +458,33 @@ async def run_e2e(
             await wait_until(cdp, "test capability enabled", "visible(document.querySelector('[data-action=test-bootstrap]'))")
             assert await cdp.eval_js("!document.querySelector('input[name=master]').value")
 
+            # Board B: verify the rendered composition, not just the two routes.
+            await cdp.eval_js("""(() => {
+                const lang = document.querySelector('.pref-bar select');
+                lang.value = 'ru'; lang.dispatchEvent(new Event('change'));
+            })()""")
+            for width in (320, 390):
+                await cdp.send('Emulation.setDeviceMetricsOverride', {
+                    'width': width, 'height': 820, 'deviceScaleFactor': 1, 'mobile': True,
+                })
+                assert await cdp.eval_js("""(async () => {
+                    await document.fonts.ready;
+                    const box = q => document.querySelector(q).getBoundingClientRect();
+                    const hero = box('.key-art'), title = box('.auth-screens h2');
+                    const a = box('.auth-primary'), b = box('.auth-secondary');
+                    const brand = box('.shell-bar h1'), theme = box('.shell-header .pref-field select');
+                    const fonts = await document.fonts.load('700 33px Onest', 'Личное хранилище');
+                    return fonts.length > 0 && fonts.every(f => f.status === 'loaded') &&
+                        document.documentElement.scrollWidth <= innerWidth && brand.right <= theme.left &&
+                        hero.bottom < title.top && title.bottom < a.top && a.bottom < b.top &&
+                        document.querySelectorAll('.choice-caption').length === 2 &&
+                        getComputedStyle(document.querySelector('.key-art')).backgroundImage !== 'none' &&
+                        (innerWidth !== 390 || (Math.abs(hero.x-24)<1 && Math.abs(hero.y-108)<2 &&
+                        Math.abs(hero.width-342)<1 && Math.abs(hero.height-166)<1 && Math.abs(title.y-310)<2 &&
+                        Math.abs(a.y-466)<4 && a.height===90 && b.height===90 && Math.abs(b.y-570)<4));
+                })()"""), f'First-run composition at {width}'
+            report['firstRunGeometry'] = True
+
             # 5. Pre-unlock offline EN/RU i18n & Light/Dark theme switching (ends in English for deterministic assertions)
             i18n_theme = await cdp.eval_js(
                 """(() => {
@@ -468,8 +495,8 @@ async def run_e2e(
                     langSel.dispatchEvent(new Event('change'));
                     const ruLang = document.documentElement.lang;
                     const ruTitle = document.querySelector('h1').textContent;
-                    const ruSummary = document.querySelector('.auth-choices button').textContent;
-                    const ruStatus = document.querySelector('.auth-choices button:last-child').textContent;
+                    const ruSummary = document.querySelector('.auth-choices button .choice-title').textContent;
+                    const ruStatus = document.querySelector('.auth-choices button:last-child .choice-title').textContent;
 
                     themeSel.value = 'dark';
                     themeSel.dispatchEvent(new Event('change'));
@@ -505,7 +532,7 @@ async def run_e2e(
                 if (visible(document.querySelector('.vault-shell')) || document.documentElement.scrollWidth > 390) return false;
                 if ([...document.querySelectorAll('[hidden]')].some(x => getComputedStyle(x).display !== 'none')) return false;
                 press('I have an invitation');
-                if (!visible(document.querySelector('[name=invite]')) || document.querySelectorAll('input[autocomplete=new-password]').length !== 2) return false;
+                if (!visible(document.querySelector('[name=invite]')) || visible(document.querySelector('[name=master]')) || ![...document.querySelectorAll('button')].some(b=>visible(b) && b.textContent==='Check invitation' && b.disabled)) return false;
                 press('Back'); press('Sign in');
                 const submit = document.querySelector('.auth-actions button');
                 if (visible(document.querySelector('[name=invite]')) || !submit.disabled) return false;
@@ -537,7 +564,9 @@ async def run_e2e(
                     const hasCore = keys.some(k => k.includes('ClientCore-'));
                     const hasKdf = keys.some(k => k.includes('ak0_wasm_kdf-'));
                     const hasOcr = keys.some(k => k.includes('ocrWorker-'));
-                    if (!hasCore || !hasKdf || !hasOcr) return null;
+                    const fontsCached = ['cyrillic','latin'].every(script =>
+                        keys.some(k => k.includes('onest-' + script + '-') && k.endsWith('.woff2')));
+                    if (!hasCore || !hasKdf || !hasOcr || !fontsCached) return null;
                     return { scriptURL: reg.active.scriptURL, cacheName: names[0], cachedCount: keys.length };
                 })()""",
                 timeout_sec=15.0,
@@ -663,7 +692,9 @@ async def run_e2e(
                 "Password generator dialog produced candidate",
                 """(() => {
                     const dlg = document.querySelector('dialog[open]');
-                    const code = dlg?.querySelector('.gen-candidate')?.textContent?.trim() || '';
+                    if (!dlg || dlg.querySelector('.primary').disabled || dlg.querySelector('.primary').hidden) return '';
+                    if (dlg.querySelector('[data-icon=eye]')) dlg.querySelector('[data-icon=eye]').click();
+                    const code = dlg.querySelector('.gen-candidate')?.textContent?.trim() || '';
                     return code.length >= 15 ? code : '';
                 })()""",
             )
@@ -847,6 +878,7 @@ async def run_e2e(
             )
             await cdp.eval_js(
                 """(async () => {
+                    document.querySelector('.card-scan summary').click();
                     const canvas = document.createElement('canvas');
                     canvas.width = 640;
                     canvas.height = 404;
@@ -899,6 +931,9 @@ async def run_e2e(
                     const cancelBtn = [...document.querySelectorAll('.vault-shell button')]
                         .find(b => b.textContent.trim().startsWith('Cancel'));
                     cancelBtn.click();
+                    const dialog = document.querySelector('.leave-draft[open]');
+                    if (!dialog) throw new Error('Missing draft decision');
+                    dialog.querySelector('.danger').click();
                     return {
                         cardNumber: valAfter('Card number'),
                         expiration: valAfter('Expiration (MM/YY)'),

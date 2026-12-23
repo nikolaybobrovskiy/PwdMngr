@@ -1,6 +1,58 @@
-.about-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
-.about-panel h2, .about-panel p { margin: 0; overflow-wrap: anywhere; }
-.about-panel button { min-height: 44px; white-space: normal; }
-.about-panel .about-close { justify-self: end; }
-.about-status:empty { display: none; }
-.about-panel[data-update="failed"] .about-status { color: var(--danger); }
+/* B26. Version is the one loaded by this document. */
+.about-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  overflow-wrap: anywhere;
+}
+.about-brand,
+.about-version {
+  padding: 18px 14px 0 80px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-bottom: 0;
+  border-radius: 16px 16px 0 0;
+  font-size: 19px;
+  position: relative;
+}
+.about-brand::before {
+  content: "";
+  position: absolute;
+  top: 24px;
+  left: 24px;
+  width: 32px;
+  height: 32px;
+  background: var(--accent);
+  mask: var(--i-lock) center/contain no-repeat;
+}
+.about-version {
+  margin-top: -18px;
+  border-bottom: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0 0 16px 16px;
+  font-size: 14px;
+  padding-block: 4px 18px;
+}
+.about-panel h3 {
+  margin-top: 28px;
+}
+.about-panel p {
+  line-height: 1.45;
+}
+.about-status {
+  padding: 17px;
+  background: var(--tint);
+  border-radius: 15px;
+}
+.about-status:empty {
+  display: none;
+}
+.about-panel[data-update="failed"] .about-status {
+  color: var(--danger);
+  background: var(--warn-bg);
+}
+.about-panel .about-later {
+  border: 0;
+  color: var(--accent);
+  background: none;
+}

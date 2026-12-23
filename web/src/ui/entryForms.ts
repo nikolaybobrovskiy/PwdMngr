@@ -28,9 +28,9 @@ export const ENTRY_TYPES: readonly { readonly id: vault_domain_EntryType; readon
   { id: "WebsiteLogin", label: "Website login" },
   { id: "PaymentCard", label: "Payment card" },
   { id: "Password", label: "Password" },
-  { id: "SecureNote", label: "Secure note" },
   { id: "Code", label: "Code" },
   { id: "Passport", label: "Passport" },
+  { id: "SecureNote", label: "Secure note" },
   { id: "SimpleNote", label: "Simple note" },
 ];
 
@@ -181,7 +181,7 @@ export function extractDetailFields(
           label: t("seriesNumber"),
           value: pp.number,
           display: formatPassportSeriesNumber(pp.number),
-          sensitive: true,
+          sensitive: false,
           copyable: true,
         },
         { label: t("passportType"), value: pp.passportType, sensitive: false, copyable: true },
@@ -220,6 +220,7 @@ function createHistory(items: readonly HistoryItem[], i18n?: EntryLocaleSource):
   container.addEventListener("copy", (event) => event.preventDefault());
   container.addEventListener("cut", (event) => event.preventDefault());
   const open = el("button", { className: "password-history-open", text: "◷" });
+  open.dataset.icon = "clock";
   open.type = "button";
   open.ariaLabel = t("passwordHistory");
   open.setAttribute("title", t("passwordHistory"));
@@ -269,7 +270,8 @@ export function renderEntryDetailView(opts: {
   readonly i18n?: EntryLocaleSource;
 }): DetailViewHandle {
   const t = entryTranslator(opts.i18n);
-  const wrap = el("section", { className: "card" });
+  const wrap = el("section", { className: "card entry-detail" });
+  wrap.dataset.entryType = opts.entry.payload.entryType;
   const header = el("div", { className: "row space-between" });
   const titleBox = el("div");
   titleBox.append(
@@ -277,9 +279,10 @@ export function renderEntryDetailView(opts: {
     el("p", { className: "muted", text: localizedEntryType(opts.entry.payload.entryType, opts.i18n) }),
   );
 
-  const actions = el("div", { className: "row" });
+  const actions = el("div", { className: "entry-actions" });
   if (opts.safeUrl) {
     const openBtn = el("button", { text: t("openWebsite") });
+    openBtn.dataset.icon = "open";
     openBtn.addEventListener("click", () => {
       window.open(opts.safeUrl!, "_blank", "noopener,noreferrer");
     });
@@ -294,6 +297,7 @@ export function renderEntryDetailView(opts: {
     const editBtn = el("button", { className: "primary", text: opts.hasDraft ? t("resumeDraft") : t("edit") });
     editBtn.addEventListener("click", () => { for (const fn of maskCallbacks) fn(); opts.onEdit(); });
     const delBtn = el("button", { className: "danger", text: t("delete") });
+    delBtn.dataset.icon = "trash";
     deleteButton = delBtn;
     delBtn.addEventListener("click", () => {
       deleteWarn.hidden = false;
@@ -319,9 +323,19 @@ export function renderEntryDetailView(opts: {
   }
   const closeBtn = el("button", { text: t("close") });
   closeBtn.addEventListener("click", () => { for (const fn of maskCallbacks) fn(); opts.onClose(); });
-  actions.append(closeBtn);
-  header.append(titleBox, actions);
-  wrap.append(header);
+  closeBtn.className = "screen-back";
+  closeBtn.dataset.icon = "back";
+  header.append(titleBox);
+  wrap.append(closeBtn, header);
+  const card = opts.entry.payload.card;
+  if (opts.entry.payload.entryType === "PaymentCard" && card) {
+    const badge = el("div", { className: "card-preview" });
+    const last = card.cardNumber.replace(/\D/g, "");
+    const bank = el("span", { text: opts.bankName || (opts.i18n?.getLocale() === "ru" ? "Банковская карта" : "Payment card") });
+    bank.dataset.icon = "PaymentCard";
+    badge.append(bank, el("strong", { text: last.length >= 4 ? `••••  ${last.slice(-4)}` : "••••" }));
+    wrap.append(badge);
+  }
   if (!opts.readOnly) wrap.append(deleteWarn);
 
   const maskCallbacks: Array<() => void> = [];
@@ -335,13 +349,17 @@ export function renderEntryDetailView(opts: {
     const row = el("div", { className: "detail-row" });
     const labelEl = el("span", { className: "detail-label", text: f.label });
     const valEl = el(f.multiline ? "pre" : "code", { className: "detail-val", text: f.sensitive ? MASK : shown });
-    const btnGroup = el("div", { className: "row" });
+    const btnGroup = el("div", { className: "row detail-tools" });
+    if (f.multiline) row.className += " multiline";
+    if (f.isPassword || f.label === t("code") || f.label === t("seriesNumber")) row.className += " highlighted";
 
     if (f.sensitive && f.value) {
       let revealed = false;
       const revealBtn = el("button", { text: t("reveal") });
+      revealBtn.dataset.icon = "eye";
       const hide = () => {
         revealed = false;
+        revealBtn.dataset.icon = "eye";
         valEl.textContent = MASK;
         revealBtn.textContent = t("reveal");
       };
@@ -353,6 +371,7 @@ export function renderEntryDetailView(opts: {
         } else {
           revealed = true;
           valEl.textContent = shown;
+          revealBtn.dataset.icon = "hide";
           revealBtn.textContent = t("hide");
         }
       });
@@ -362,6 +381,7 @@ export function renderEntryDetailView(opts: {
     if (f.copyable && f.value) {
       // Copy without revealing; visibility is independent.
       const copyBtn = el("button", { text: t("copy") });
+      copyBtn.dataset.icon = "copy";
       copyBtn.addEventListener("click", () => opts.onCopy(f.value, f.label, f.isPassword === true, copyBtn));
       btnGroup.append(copyBtn);
     }
@@ -374,7 +394,7 @@ export function renderEntryDetailView(opts: {
     row.append(labelEl, valEl, btnGroup);
     grid.append(row);
   }
-  wrap.append(grid);
+  wrap.append(grid, actions);
 
   return {
     element: wrap,
@@ -391,6 +411,7 @@ export function renderEntryDetailView(opts: {
 }
 
 export interface EntryEditorHandle {
+  setDraftStatus(status: "pending" | "saved" | "failed"): void;
   readonly element: HTMLElement;
   maskAllSecrets(): void;
   applyGeneratedPassword(password: string): void;
@@ -413,6 +434,8 @@ export function validateEntryDraft(
 }
 
 export function renderEntryEditor(opts: {
+  readonly hasDraft?: boolean;
+  readonly onKeepDraft?: () => void;
   readonly initialDraft: vault_domain_DraftPayload;
   readonly conflict: vault_domain_DraftConflictStatus;
   readonly selectableBanks: readonly vault_domain_BankChoice[];
@@ -438,11 +461,31 @@ export function renderEntryEditor(opts: {
     return c;
   };
 
-  const wrap = el("section", { className: "card" });
+  const wrap = el("section", { className: "card entry-editor" });
+  const ru = opts.i18n?.getLocale() === "ru";
+  const kind = draft.entry.entryType;
+  wrap.dataset.entryType = kind;
+  const titles = { WebsiteLogin: "Вход на сайт", PaymentCard: "Банковская карта", Password: "Новый пароль",
+    Code: "Новый код", Passport: "Новый паспорт", SecureNote: "Защищённая заметка", SimpleNote: "Новая заметка" };
+  const status = el("p", { className: "editor-status" });
+  let edited = !!opts.hasDraft;
+  const keep = el("button", { className: "primary", text: ru ? "Оставить черновик" : "Keep draft" });
+  function setDraftStatus(value: "pending" | "saved" | "failed") {
+    edited = true;
+    keep.disabled = value !== "saved";
+    status.dataset.state = value;
+    status.textContent = value === "saved" ? (ru ? "Черновик на этом устройстве" : "Draft on this device")
+      : value === "pending" ? (ru ? "Сохраняем черновик…" : "Saving draft…") : (ru ? "Черновик не обновлён" : "Draft not updated");
+  }
   const typeLabel = localizedEntryType(draft.entry.entryType, opts.i18n);
   wrap.addEventListener("copy", (event) => event.preventDefault());
   wrap.addEventListener("cut", (event) => event.preventDefault());
-  wrap.append(el("h2", { text: t(draft.targetEntryId ? "editHeading" : "newHeading", { type: typeLabel }) }));
+  const heading = ru ? draft.targetEntryId ? "Изменить запись" : titles[kind] : t(draft.targetEntryId ? "editHeading" : "newHeading", { type: typeLabel });
+  status.textContent = draft.targetEntryId ? typeLabel : kind === "Password" || kind === "Code"
+    ? (ru ? `Название и ${kind === "Code" ? "код" : "пароль"} обязательны` : `Title and ${kind.toLowerCase()} are required`)
+    : "";
+  if (opts.hasDraft) setDraftStatus("saved");
+  wrap.append(el("h2", { text: heading }), status);
 
   const errorEl = el("p", { className: "banner-warn form-error", text: "" });
   errorEl.hidden = true;
@@ -523,45 +566,69 @@ export function renderEntryEditor(opts: {
     emitChange();
   });
   favLabel.append(favCheck, el("span", { text: t("favorite") }));
-  form.append(el("label", { text: `${t("title")} *` }), titleInput, favLabel);
+  titleInput.id = "entry-title";
+  const titleLabel = el("label", { text: t("title") });
+  titleLabel.htmlFor = titleInput.id;
+  const examples = { WebsiteLogin: "Личная почта", PaymentCard: "Для покупок", Password: "Домашний Wi-Fi",
+    Passport: "Мой загранпаспорт", Code: "Домофон", SimpleNote: "На выходные", SecureNote: "Инструкции" };
+  titleInput.placeholder = ru ? `Например, ${examples[kind]}` : t("title");
+  favLabel.dataset.icon = "star";
+  form.append(titleLabel, titleInput, favLabel);
+  const extras = el("details", { className: "editor-extras" });
+  const summary = el("summary", { text: ru ? "Дополнительно" : "More fields" });
+  summary.append(el("small", { text: kind === "WebsiteLogin" ? (ru ? "Контактная почта и заметка" : "Contact email and notes")
+    : kind === "PaymentCard" ? (ru ? "CVV/CVC, ПИН-код и заметка" : "CVV/CVC, PIN and notes")
+    : (ru ? "Кем выдан, код и место рождения" : "Authority, code and birthplace") }));
+  extras.append(summary);
+  let target: HTMLElement = form;
+  let fieldNumber = 0;
 
   const addTextField = (
     labelText: string,
     value: string,
     onChange: (v: string) => void,
-    fieldOpts?: { sensitive?: boolean; multiline?: boolean; withGenerator?: boolean; required?: boolean },
+    fieldOpts?: { sensitive?: boolean; multiline?: boolean; withGenerator?: boolean; required?: boolean; pair?: "left" | "right" },
   ): HTMLInputElement | HTMLTextAreaElement => {
-    form.append(el("label", { text: fieldOpts?.required ? `${labelText} *` : labelText }));
+    const label = el("label", { text: labelText });
+    label.htmlFor = `entry-field-${++fieldNumber}`;
+    if (fieldOpts?.pair) label.dataset.pair = fieldOpts.pair;
+    target.append(label);
     if (fieldOpts?.multiline) {
       const ta = track(document.createElement("textarea"));
-      ta.rows = 4;
+      ta.id = label.htmlFor;
+      ta.rows = kind.endsWith("Note") ? 11 : 4;
       ta.value = value;
       ta.addEventListener("input", () => {
         onChange(ta.value);
         emitChange();
       });
       if (!fieldOpts.sensitive) {
-        form.append(ta);
+        target.append(ta);
         return ta;
       }
       // Secure multiline text: masked until explicit Reveal (CSS hook class).
       const row = el("div", { className: "row" });
       const toggleBtn = track(el("button", { text: t("reveal") }));
       toggleBtn.type = "button";
+      toggleBtn.className = "icon-only field-eye";
+      toggleBtn.dataset.icon = "eye";
       const setMasked = (masked: boolean) => {
         ta.className = masked ? "secure-text-masked" : "";
         ta.style.setProperty?.("-webkit-text-security", masked ? "disc" : "none");
+        toggleBtn.dataset.icon = masked ? "eye" : "hide";
         toggleBtn.textContent = masked ? t("reveal") : t("hide");
       };
       setMasked(true);
       maskers.push(() => setMasked(true));
       toggleBtn.addEventListener("click", () => setMasked(!ta.className.includes("secure-text-masked")));
       row.append(ta, toggleBtn);
-      form.append(row);
+      target.append(row);
       return ta;
     }
     const row = el("div", { className: "row" });
     const inp = track(el("input", { type: fieldOpts?.sensitive ? "password" : "text", value }));
+    if (fieldOpts?.pair) row.dataset.pair = fieldOpts.pair;
+    inp.id = label.htmlFor;
     if (fieldOpts?.required) inp.required = true;
     inp.addEventListener("input", () => {
       onChange(inp.value);
@@ -572,14 +639,18 @@ export function renderEntryEditor(opts: {
       secretInputs.push(inp);
       const toggleBtn = track(el("button", { text: t("reveal") }));
       toggleBtn.type = "button";
+      toggleBtn.className = "icon-only field-eye";
+      toggleBtn.dataset.icon = "eye";
       toggleBtn.addEventListener("click", () => {
         const showing = inp.type === "text";
         inp.type = showing ? "password" : "text";
+        toggleBtn.dataset.icon = showing ? "eye" : "hide";
         toggleBtn.textContent = showing ? t("reveal") : t("hide");
         if (showing) for (const mask of maskers) mask();
       });
       maskers.push(() => {
         inp.type = "password";
+        toggleBtn.dataset.icon = "eye";
         toggleBtn.textContent = t("reveal");
       });
       row.append(toggleBtn);
@@ -587,6 +658,8 @@ export function renderEntryEditor(opts: {
     if (fieldOpts?.withGenerator) {
       activePasswordInput = inp;
       const genBtn = track(el("button", { text: t("generate") }));
+      genBtn.className = "generate-link";
+      genBtn.dataset.icon = "key";
       genBtn.type = "button";
       genBtn.addEventListener("click", () => {
         if (!saving) opts.onOpenPasswordGenerator();
@@ -598,7 +671,7 @@ export function renderEntryEditor(opts: {
         row.append(h.element);
       }
     }
-    form.append(row);
+    target.append(row);
     return inp;
   };
 
@@ -608,13 +681,31 @@ export function renderEntryEditor(opts: {
       const update = (patch: Partial<typeof w>) => {
         draft = { ...draft, entry: { ...draft.entry, website: { ...(draft.entry.website ?? w), ...patch } } };
       };
-      addTextField(t("url"), w.url, (url) => update({ url }));
+      const address = addTextField(t("url"), w.url, (url) => update({ url }));
+      address.placeholder = "https://";
+      const suggest = el("button", { className: "text-action domain-suggestion" });
+      suggest.hidden = true;
+      const updateSuggestion = () => {
+        let host = "";
+        try {
+          const parsed = new URL(address.value.includes("://") ? address.value : "https://" + address.value);
+          if (/^https?:$/.test(parsed.protocol)) host = parsed.hostname;
+        } catch { /* Wait for a complete address. */ }
+        suggest.hidden = !host || !!titleInput.value.trim();
+        suggest.textContent = (ru ? "Взять " : "Use ") + host;
+        suggest.onclick = () => { if (!saving && !suggest.hidden) { titleInput.value = host; titleInput.dispatchEvent(new Event("input")); } };
+      };
+      address.addEventListener("input", updateSuggestion);
+      titleInput.addEventListener("input", updateSuggestion);
+      updateSuggestion();
+      form.append(suggest);
       addTextField(t("username"), w.username, (username) => update({ username }));
-      addTextField(t("email"), w.email, (email) => update({ email }));
       addTextField(t("password"), w.password, (password) => update({ password }), {
         sensitive: true,
         withGenerator: true,
       });
+      target = extras;
+      addTextField(t("email"), w.email, (email) => update({ email }));
       addTextField(t("notes"), w.notes, (notes) => update({ notes }), { multiline: true });
       break;
     }
@@ -634,8 +725,10 @@ export function renderEntryEditor(opts: {
 
       // Offline card OCR (front/back photo or camera; CVV/PIN strictly manual)
       if (opts.onScanCardPhoto || opts.onScanCardCamera) {
-        const ocrBox = el("div", { className: "subcard" });
-        ocrBox.append(el("strong", { text: t("ocrTitle") }), el("p", { className: "muted", text: t("ocrNote") }));
+        const ocrBox = el("details", { className: "card-scan" });
+        const scan = el("summary", { text: t("ocrTitle") });
+        scan.dataset.icon = "scan";
+        ocrBox.append(scan, el("p", { className: "muted", text: t("ocrNote") }));
         const ocrRow = el("div", { className: "row" });
         const sideSelect = track(document.createElement("select"));
         sideSelect.ariaLabel = t("cardSide");
@@ -677,7 +770,9 @@ export function renderEntryEditor(opts: {
         form.append(ocrBox);
       }
 
-      form.append(el("label", { text: t("bank") }));
+      const bankLabel = el("label", { text: t("bank") });
+      bankLabel.htmlFor = "entry-bank";
+      bankLabel.dataset.pair = "right";
       const sel = track(document.createElement("select"));
       cardBankSelect = sel;
       const noneOpt = document.createElement("option");
@@ -702,14 +797,20 @@ export function renderEntryEditor(opts: {
         update({ bankId: sel.value || null });
         emitChange();
       });
-      form.append(sel);
-      cardHolderInput = addTextField(t("cardholder"), c.cardholder, (cardholder) => update({ cardholder })) as HTMLInputElement;
+      sel.id = "entry-bank";
+      sel.dataset.pair = "right";
       cardNumberInput = addTextField(t("cardNumber"), c.cardNumber, (cardNumber) => update({ cardNumber }), {
         sensitive: true,
       }) as HTMLInputElement;
-      cardExpirationInput = addTextField(t("expirationMmYy"), c.expiration, (expiration) =>
-        update({ expiration }),
-      ) as HTMLInputElement;
+      cardNumberInput.placeholder = ru ? "Номер или 4 цифры" : "Number or last 4 digits";
+      cardExpirationInput = addTextField(ru ? "Срок действия" : t("expirationMmYy"), c.expiration,
+        (expiration) => update({ expiration }), { pair: "left" }) as HTMLInputElement;
+      cardExpirationInput.placeholder = ru ? "ММ / ГГ" : "MM / YY";
+      form.append(bankLabel, sel);
+      cardHolderInput = addTextField(ru ? "Имя на карте" : t("cardholder"), c.cardholder,
+        (cardholder) => update({ cardholder })) as HTMLInputElement;
+      cardHolderInput.placeholder = ru ? "Как на карте" : "As printed on the card";
+      target = extras;
       addTextField(t("cvv"), c.cvv, (cvv) => update({ cvv }), { sensitive: true });
       addTextField(t("pin"), c.pin, (pin) => update({ pin }), { sensitive: true });
       addTextField(t("notes"), c.notes, (notes) => update({ notes }), { multiline: true });
@@ -720,12 +821,12 @@ export function renderEntryEditor(opts: {
       const update = (patch: Partial<typeof p>) => {
         draft = { ...draft, entry: { ...draft.entry, password: { ...(draft.entry.password ?? p), ...patch } } };
       };
-      addTextField(t("usernameOptional"), p.username, (username) => update({ username }));
       addTextField(t("password"), p.password, (password) => update({ password }), {
         sensitive: true,
         withGenerator: true,
         required: true,
       });
+      addTextField(t("usernameOptional"), p.username, (username) => update({ username }));
       addTextField(t("notes"), p.notes, (notes) => update({ notes }), { multiline: true });
       break;
     }
@@ -765,15 +866,16 @@ export function renderEntryEditor(opts: {
         draft = { ...draft, entry: { ...draft.entry, passport: { ...(draft.entry.passport ?? pp), ...patch } } };
       };
       // Stored in the existing `number` field unchanged (no migration).
-      addTextField(t("seriesNumber"), pp.number, (number) => update({ number }), { sensitive: true });
+      addTextField(t("seriesNumber"), pp.number, (number) => update({ number })).placeholder = ru ? "00 00 000000" : "";
       addTextField(t("passportType"), pp.passportType, (passportType) => update({ passportType }));
       addTextField(t("issuingCountry"), pp.issuingCountry, (issuingCountry) => update({ issuingCountry }));
+      addTextField(t("issueDate"), pp.issueDate, (issueDate) => update({ issueDate }), { pair: "left" });
+      addTextField(t("expirationDate"), pp.expirationDate, (expirationDate) => update({ expirationDate }), { pair: "right" });
+      target = extras;
       addTextField(t("issuingAuthority"), pp.issuingAuthority, (issuingAuthority) => update({ issuingAuthority }));
       addTextField(t("authorityCode"), pp.issuingAuthorityCode, (issuingAuthorityCode) =>
         update({ issuingAuthorityCode }),
       );
-      addTextField(t("issueDate"), pp.issueDate, (issueDate) => update({ issueDate }));
-      addTextField(t("expirationDate"), pp.expirationDate, (expirationDate) => update({ expirationDate }));
       addTextField(t("placeOfBirth"), pp.placeOfBirth, (placeOfBirth) => update({ placeOfBirth }));
       break;
     }
@@ -791,13 +893,16 @@ export function renderEntryEditor(opts: {
     }
   }
 
+  if (extras.children.length > 1) form.append(extras);
   wrap.append(form, errorEl);
 
-  const footer = el("div", { className: "row" });
+  const saveLabel = ru ? draft.targetEntryId ? "Сохранить изменения" : kind === "PaymentCard" ? "Сохранить карту"
+    : kind.endsWith("Note") ? "Сохранить заметку" : "Сохранить запись" : t("save");
+  const footer = el("div", { className: "editor-dock" });
   let saveBtn: HTMLButtonElement | null = null;
   // A26: NEVER offer normal overwrite Save when original entry was deleted!
   if (opts.conflict.kind !== "Deleted") {
-    saveBtn = track(el("button", { className: "primary", text: t("save") }));
+    saveBtn = track(el("button", { className: "primary", text: saveLabel }));
     saveBtn.addEventListener(
       "click",
       guarded(() => {
@@ -810,11 +915,29 @@ export function renderEntryEditor(opts: {
     );
     footer.append(saveBtn);
   }
-  const cancelBtn = track(el("button", { text: t("cancelEdit") }));
+  const cancelBtn = track(el("button", { className: "screen-back", text: ru ? "Назад" : t("cancelEdit") }));
+  cancelBtn.dataset.icon = "back";
+  const leave = document.createElement("dialog");
+  leave.className = "modal-dialog leave-draft";
+  leave.setAttribute("aria-labelledby", "leave-draft-title");
+  const prompt = el("h2", { text: ru ? "Оставить черновик?" : "Keep this draft?" });
+  prompt.id = "leave-draft-title";
+  const resume = el("button", { text: ru ? "Продолжить заполнение" : "Continue editing" });
+  const discard = el("button", { className: "danger", text: ru ? "Удалить черновик" : "Discard draft" });
+  leave.append(prompt, el("p", { text: ru
+    ? "Продолжить можно только на этом устройстве. Черновик не попадёт в синхронизацию и резервную копию."
+    : "Drafts stay on this device. They are not synced or backed up." }), keep, resume, discard);
+  resume.onclick = () => leave.close();
+  keep.onclick = () => { if (!saving && !keep.disabled) { leave.close(); opts.onKeepDraft?.(); } };
+  discard.onclick = () => { if (!saving) { leave.close(); opts.onDiscardCancel(draft.draftId); } };
   cancelBtn.addEventListener("click", () => {
-    if (!saving) { for (const mask of maskers) mask(); opts.onDiscardCancel(draft.draftId); }
+    if (saving) return;
+    for (const mask of maskers) mask();
+    if (edited && opts.onKeepDraft) leave.showModal();
+    else opts.onDiscardCancel(draft.draftId);
   });
-  footer.append(cancelBtn);
+  wrap.prepend(cancelBtn);
+  wrap.append(leave);
   wrap.append(footer);
 
   const renderOcrSuggestionBanner = (suggestion: card_ocr_CardOcrSuggestion | null, note?: string) => {
@@ -884,6 +1007,7 @@ export function renderEntryEditor(opts: {
 
   return {
     element: wrap,
+    setDraftStatus,
     maskAllSecrets() {
       for (const m of maskers) m();
       renderOcrSuggestionBanner(null);
@@ -905,7 +1029,7 @@ export function renderEntryEditor(opts: {
       saving = busy;
       for (const c of controls) c.disabled = busy;
       wrap.setAttribute("aria-busy", busy ? "true" : "false");
-      if (saveBtn) saveBtn.textContent = t(busy ? "saving" : retry ? "retrySave" : "save");
+      if (saveBtn) saveBtn.textContent = busy ? t("saving") : retry ? t("retrySave") : saveLabel;
     },
   };
 }
@@ -918,12 +1042,14 @@ export interface PasswordGeneratorDialogHandle {
 }
 
 export function createPasswordGeneratorDialog(opts: {
+  readonly i18n?: EntryLocaleSource;
   readonly onGenerate: (options: crypto_format_PasswordGenOptions) => void;
   readonly onUse: (password: string) => void;
   readonly onClearPreview: () => void;
 }): PasswordGeneratorDialogHandle {
   const dialog = document.createElement("dialog");
-  dialog.className = "modal-dialog";
+  dialog.className = "modal-dialog generator";
+  const ru = () => opts.i18n?.getLocale() === "ru";
 
   const title = el("h3", { text: "Offline Password Generator" });
   const candidateEl = el("code", { className: "gen-candidate", text: "" });
@@ -976,16 +1102,19 @@ export function createPasswordGeneratorDialog(opts: {
     excludeLookalikes: lookT.chk.checked,
   });
 
-  const triggerGen = () => opts.onGenerate(currentOptions());
+  const triggerGen = () => {
+    useBtn.disabled = true;
+    opts.onGenerate(currentOptions());
+  };
 
   lenRange.addEventListener("input", () => {
     lenNum.value = lenRange.value;
-    lenLabel.textContent = `Length: ${lenNum.value}`;
+    lenLabel.textContent = ru() ? "Длина" : "Length";
     triggerGen();
   });
   lenNum.addEventListener("input", () => {
     lenRange.value = String(Math.min(64, Math.max(4, Number(lenNum.value) || 15)));
-    lenLabel.textContent = `Length: ${lenNum.value}`;
+    lenLabel.textContent = ru() ? "Длина" : "Length";
     triggerGen();
   });
   for (const t of [lowerT, upperT, digitT, symT, lookT]) {
@@ -1005,11 +1134,28 @@ export function createPasswordGeneratorDialog(opts: {
     }
   });
   cancelBtn.addEventListener("click", () => handle.closeAndDiscard());
-  btnRow.append(genBtn, useBtn, cancelBtn);
+  const toggle = el("button", { className: "icon-only" });
+  genBtn.className = "icon-only";
+  genBtn.dataset.icon = "sync";
+  let visible = false;
+  function updatePreview() {
+    candidateEl.textContent = visible ? currentCandidate : currentCandidate ? MASK : "";
+    toggle.dataset.icon = visible ? "hide" : "eye";
+    toggle.ariaLabel = visible ? (ru() ? "Скрыть" : "Hide") : (ru() ? "Показать" : "Reveal");
+  }
+  toggle.onclick = () => { visible = !visible; updatePreview(); };
+  const preview = el("div", { className: "gen-preview" });
+  preview.append(candidateEl, toggle, genBtn);
+  const note = el("p", { className: "muted" });
+  const tip = el("p", { className: "muted" });
+  btnRow.append(useBtn);
+  dialog.addEventListener("cancel", (event) => { event.preventDefault(); handle.closeAndDiscard(); });
 
   dialog.append(
+    cancelBtn,
     title,
-    candidateEl,
+    tip,
+    preview,
     meterWrap,
     ratingEl,
     errEl,
@@ -1019,13 +1165,27 @@ export function createPasswordGeneratorDialog(opts: {
     digitT.lbl,
     symT.lbl,
     lookT.lbl,
+    note,
     btnRow,
   );
 
   const handle: PasswordGeneratorDialogHandle = {
     dialog,
     open() {
+      title.textContent = ru() ? "Генератор паролей" : "Password generator";
+      lenLabel.textContent = ru() ? "Длина" : "Length";
+      lenRange.ariaLabel = lenNum.ariaLabel = lenLabel.textContent;
+      cancelBtn.textContent = ru() ? "Отмена" : "Cancel";
+      useBtn.textContent = ru() ? "Использовать" : "Use";
+      genBtn.ariaLabel = ru() ? "Сгенерировать другой" : "Generate another";
+      note.textContent = ru() ? "Пароль появится в поле записи. Сохраните запись, чтобы оставить его." : "This fills the password field. Save the entry to keep it.";
+      tip.textContent = ru() ? "Только здесь · Интернет не нужен" : "On this device · Works offline";
+      const labels = ru() ? ["Строчные буквы · a–z", "Заглавные буквы · A–Z", "Цифры · 0–9", "Спецсимволы · !@#", "Без похожих знаков"]
+        : ["Lowercase · a–z", "Uppercase · A–Z", "Digits · 0–9", "Symbols · !@#", "Exclude lookalikes"];
+      [lowerT, upperT, digitT, symT, lookT].forEach((item, index) => { item.lbl.children[1].textContent = labels[index]; });
+      visible = false;
       currentCandidate = "";
+      updatePreview();
       candidateEl.textContent = "";
       errEl.textContent = "";
       useBtn.hidden = true;
@@ -1046,7 +1206,7 @@ export function createPasswordGeneratorDialog(opts: {
       if (!res.ok || !res.generated) {
         currentCandidate = "";
         candidateEl.textContent = "";
-        errEl.textContent = `Invalid generator settings: ${res.code ?? "error"}`;
+        errEl.textContent = ru() ? "Проверьте длину и набор символов." : "Check length and character sets.";
         ratingEl.textContent = "";
         for (const s of segments) s.dataset.active = "false";
         useBtn.hidden = true;
@@ -1055,8 +1215,11 @@ export function createPasswordGeneratorDialog(opts: {
       errEl.textContent = "";
       useBtn.hidden = false;
       currentCandidate = res.generated.password;
-      candidateEl.textContent = res.generated.password;
-      ratingEl.textContent = `${res.generated.strengthRating.replace("_", " ")} (${res.generated.entropyBits} bits)`;
+      visible = false;
+      updatePreview();
+      useBtn.disabled = false;
+      ratingEl.textContent = ru() ? ["Слабый", "Слабый", "Средний", "Хороший", "Надёжный", "Очень надёжный"][res.generated.strengthScore] ?? ""
+        : res.generated.strengthRating.replaceAll("_", " ");
       for (let i = 0; i < 5; i++) {
         segments[i].dataset.active = i < res.generated.strengthScore ? "true" : "false";
       }
@@ -1074,13 +1237,14 @@ export function renderBankManagerPanel(opts: {
   readonly i18n?: EntryLocaleSource;
 }): HTMLElement {
   const t = entryTranslator(opts.i18n);
-  const wrap = el("section", { className: "card" });
+  const wrap = el("section", { className: "card bank-directory" });
   const top = el("div", { className: "row space-between" });
   top.append(el("h2", { text: t("banksTitle") }));
   const closeBtn = el("button", { text: t("close") });
   closeBtn.addEventListener("click", opts.onClose);
-  top.append(closeBtn);
-  wrap.append(top);
+  closeBtn.className = "screen-back";
+  closeBtn.dataset.icon = "back";
+  wrap.append(closeBtn, top);
 
   if (!opts.readOnly) {
     const addRow = el("div", { className: "row" });
@@ -1108,11 +1272,13 @@ export function renderBankManagerPanel(opts: {
         if (!nameInput.value.trim()) return;
         opts.onSaveBank(b.bankId, nameInput.value.trim(), b.payload.archived);
       });
+      renameBtn.dataset.icon = "edit";
       controls.append(renameBtn);
       if (opts.onDeleteBank) {
         const warning = el("div", { className: "bank-delete-warning" });
         warning.hidden = true;
         const del = el("button", { className: "bank-delete", text: t("delete") });
+        del.dataset.icon = "trash";
         del.type = "button";
         del.addEventListener("click", () => { warning.hidden = false; });
         const confirm = el("button", { className: "bank-delete-confirm danger", text: t("bankDeleteConfirm") });

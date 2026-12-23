@@ -105,7 +105,8 @@ export function renderBackupRestorePanel(opts: {
 
   const wrap = el("section", { className: "card backup-panel" });
   const top = el("div", { className: "row space-between backup-top" });
-  top.append(el("h2", { text: i18n.t("backupPanelTitle") }));
+  const heading = el("h2");
+  top.append(heading);
   const closeBtn = btn("close", i18n.t("closeBtn"));
   closeBtn.addEventListener("click", () => { if (!disposed) opts.onClose(); });
   top.append(closeBtn);
@@ -136,11 +137,16 @@ export function renderBackupRestorePanel(opts: {
 
   // ---------------- HOME ----------------
   const home = stepBox("home");
-  const createBtn = btn("create", t("Create backup", "Создать резервную копию"), "primary");
-  const openVerifyBtn = btn("open-verify", t("Check or restore a file", "Проверить или восстановить файл"));
+  const createBtn = btn("create", t("Create backup", "Создать копию"), "primary");
+  const openVerifyBtn = btn("open-verify", t("Check a file", "Проверить копию"));
+  const openRestoreBtn = btn("open-restore", t("Restore from a file", "Восстановить из копии"));
+  openVerifyBtn.dataset.icon = "SimpleNote";
+  openRestoreBtn.dataset.icon = "clock";
+  openVerifyBtn.append(el("small", { text: t("Leaves your vault unchanged", "Не меняет записи") }));
+  openRestoreBtn.append(el("small", { text: t("Replaces entries and banks", "Заменит записи и банки") }));
   const homeNote = note("home-note", "banner-warn");
   const homeActions = el("div", { className: "backup-actions" });
-  homeActions.append(createBtn, openVerifyBtn);
+  homeActions.append(createBtn, openVerifyBtn, openRestoreBtn);
   home.append(el("p", { className: "muted", text: i18n.t("exportOtherDeviceNote") }), homeActions, homeNote);
 
   // ---------------- FORMAT ----------------
@@ -148,6 +154,10 @@ export function renderBackupRestorePanel(opts: {
   format.append(el("h3", { text: t("Choose the file format", "Выберите формат файла") }));
   const encChoice = btn("format-encrypted", t("With password", "С паролем"), "backup-choice");
   const plainChoice = btn("format-plaintext", t("Without password", "Без пароля"), "backup-choice");
+  encChoice.dataset.icon = "lock";
+  plainChoice.dataset.icon = "warn";
+  encChoice.append(el("small", { text: t("Recommended for storage", "Рекомендуется для хранения") }));
+  plainChoice.append(el("small", { text: t("Anyone with the file can read it", "Все данные будут видны в файле") }));
   const formatBack = btn("format-back", t("Back", "Назад"));
   const formatActions = el("div", { className: "backup-actions" });
   formatActions.append(encChoice, plainChoice);
@@ -174,7 +184,14 @@ export function renderBackupRestorePanel(opts: {
     meterWrap.append(s);
   }
   const policyMsg = tag(el("p", { className: "muted", text: "" }), "policy");
-  encFields.append(filePw1, filePw2, meterWrap, policyMsg);
+  const withLabel = (input: HTMLInputElement, label: string) => {
+    const group = el("label", { className: "backup-field", text: label });
+    input.placeholder = "";
+    group.append(input);
+    return group;
+  };
+  encFields.append(withLabel(filePw1, t("File password", "Пароль для файла")), meterWrap, policyMsg,
+    withLabel(filePw2, t("Repeat file password", "Повторите пароль для файла")));
   const plainWarning = tag(el("p", { className: "banner-warn", text: t(
     "An open file stores every password and secret without encryption. Anyone who gets the file can read it.",
     "Открытый файл хранит все пароли и секреты без шифрования. Любой, кто получит файл, сможет их прочитать.",
@@ -191,7 +208,8 @@ export function renderBackupRestorePanel(opts: {
   const detailsBack = btn("details-back", t("Back", "Назад"));
   const detailsActions = el("div", { className: "backup-actions" });
   detailsActions.append(submitMaster, submitDevice);
-  details.append(detailsTitle, encFields, plainWarning, authTitle, masterPw, detailsActions, exportError, detailsBack);
+  details.append(detailsTitle, encFields, plainWarning, authTitle,
+    withLabel(masterPw, t("Current master password", "Текущий мастер-пароль")), detailsActions, exportError, detailsBack);
 
   // ---------------- EXPORTING ----------------
   const exporting = stepBox("exporting");
@@ -236,6 +254,12 @@ export function renderBackupRestorePanel(opts: {
   const fileInput = tag(el("input", { type: "file" }), "file");
   fileInput.setAttribute("aria-label", i18n.t("chooseBackupFile"));
   fileInput.accept = ".json,application/json";
+  const filePicker = el("label", { className: "backup-picker" });
+  const fileCaption = tag(el("span", { text: t("Choose file", "Выбрать файл") }), "file-caption");
+  fileCaption.dataset.icon = "SimpleNote";
+  const fileName = el("span", { className: "muted" });
+  fileName.setAttribute("role", "status");
+  filePicker.append(fileCaption, fileName, fileInput);
   const decryptPw = pw("decrypt-pw", i18n.t("backupDecryptPasswordLabel"));
   decryptPw.hidden = true;
   const verifyBtn = btn("verify", i18n.t("validateOfflineBtn"), "primary");
@@ -248,7 +272,7 @@ export function renderBackupRestorePanel(opts: {
   const toRestore = btn("to-restore", t("Restore from this file…", "Восстановить из этого файла…"), "danger");
   toRestore.hidden = true;
   const verifyBack = btn("verify-back", t("Back", "Назад"));
-  verify.append(fileInput, decryptPw, verifyBtn, verifyBusy, verifyCancel, verifyError, verifySummary, toRestore, verifyBack);
+  verify.append(filePicker, decryptPw, verifyBtn, verifyBusy, verifyCancel, verifyError, verifySummary, toRestore, verifyBack);
 
   // ---------------- RESTORE (online only) ----------------
   const restore = stepBox("restore");
@@ -277,12 +301,23 @@ export function renderBackupRestorePanel(opts: {
   const restoreStatus = note("restore-status");
   const restoreError = note("restore-error", "banner-warn");
   const restoreBack = btn("restore-back", t("Back", "Назад"));
-  restore.append(restoreCompare, restoreWarn, lossLabel, restorePw, restoreSubmit, restoreOffline, a18Box,
+  restore.append(restoreCompare, restoreWarn, withLabel(restorePw, t("Current master password", "Текущий мастер-пароль")),
+    lossLabel, restoreSubmit, restoreOffline, a18Box,
     restoreBusy, restoreStatus, restoreError, restoreBack);
 
   wrap.append(home, format, details, exporting, saved, verify, restore);
   const boxes: Record<Step, HTMLElement> = { home, format, details, exporting, saved, verify, restore };
+  let restoring = false;
   const go = (next: Step) => {
+    heading.textContent = ({
+      home: t("Backups", "Резервные копии"), format: t("Create backup", "Создать копию"),
+      details: t("Create backup", "Создать копию"), exporting: t("Creating backup", "Создаём копию"),
+      saved: t("Did you save the file?", "Файл сохранился?"),
+      verify: restoring ? t("Choose a backup", "Выбор копии") : t("Check a backup", "Проверить копию"),
+      restore: t("Replace your vault?", "Заменить хранилище?"),
+    })[next];
+    metaBox.hidden = next !== "home";
+    if (wrap.isConnected) window.scrollTo(0, 0);
     step = next;
     wrap.dataset.step = next;
     for (const [name, box] of Object.entries(boxes)) box.hidden = name !== next;
@@ -482,7 +517,14 @@ export function renderBackupRestorePanel(opts: {
     say(restoreStatus, ""); say(restoreError, "");
     resetConsent();
   };
-  openVerifyBtn.addEventListener("click", () => { if (!disposed) { say(homeNote, ""); go("verify"); } });
+  const startVerification = (replace: boolean) => {
+    if (disposed || step !== "home") return;
+    restoring = replace;
+    say(homeNote, "");
+    go("verify");
+  };
+  openVerifyBtn.addEventListener("click", () => startVerification(false));
+  openRestoreBtn.addEventListener("click", () => startVerification(true));
   verifyBack.addEventListener("click", () => { if (!disposed) go("home"); });
 
   fileInput.addEventListener("change", async () => {
@@ -493,6 +535,7 @@ export function renderBackupRestorePanel(opts: {
     resetVerify();
     if (validationPending !== null) { validationAbandoned = true; verifyCancel.hidden = true; stopTimer(verifySlowTimer); }
     const f = fileInput.files?.[0];
+    fileName.textContent = f?.name ?? "";
     if (!f) return;
     try {
       const text = await f.text();
@@ -608,6 +651,7 @@ export function renderBackupRestorePanel(opts: {
     pendingDownload = null;
     loadedFileJson = "";
     fileInput.value = "";
+    fileName.textContent = "";
     fileGeneration++;
     if (validationPending !== null) validationAbandoned = true;
     verifyCancel.hidden = true;

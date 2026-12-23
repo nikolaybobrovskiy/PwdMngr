@@ -1,15 +1,150 @@
-.family-panel { display: grid; gap: 1rem; width: 100%; max-width: 42rem; min-width: 0; margin: auto; color: var(--text); overflow-wrap: anywhere; }
-.family-panel [hidden] { display: none !important; }
-.family-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; }
-.family-section, .family-dialog { display: grid; gap: .75rem; min-width: 0; padding: 1rem; border: 1px solid var(--border); border-radius: .8rem; background: var(--surface); }
-.family-dialog { border-color: var(--accent); }
-.family-member, .family-invite { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; min-width: 0; padding: .75rem; border: 1px solid var(--line); border-radius: .6rem; }
-.family-member h3, .family-member p, .family-invite p { flex: 1 1 100%; margin: 0; }
-.family-panel label { display: grid; gap: .35rem; }
-.family-panel input { width: 100%; min-width: 0; font: inherit; color: var(--text); background: var(--bg); }
-.family-panel button { min-height: 44px; max-width: 100%; font: inherit; cursor: pointer; }
-.family-panel button:disabled { opacity: .55; cursor: not-allowed; }
-.family-panel :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
-.family-confirm-delete { color: var(--danger); border-color: var(--danger); }
-.family-notice { color: var(--text); background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: .6rem; padding: .75rem; }
-@media (max-width: 390px) { .family-panel { gap: .75rem; } .family-section, .family-dialog { padding: .75rem; } .family-member button, .family-invite button { width: 100%; } }
+/* B22. Dialog replaces the list, instead of appearing below every family member. */
+.family-panel,
+.family-section,
+.family-dialog {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+.family-panel {
+  min-height: var(--panel-height);
+}
+.family-header {
+  order: -3;
+}
+.family-header p {
+  margin-top: 10px;
+}
+.family-section h2 {
+  font-size: 18px;
+  margin-top: 24px;
+}
+.family-invites {
+  display: contents;
+}
+.family-create {
+  order: -1;
+  margin-top: 14px;
+}
+.family-notice {
+  order: -2;
+  background: var(--warn-bg);
+  padding: 16px;
+  border-radius: 14px;
+}
+.family-member,
+.family-invite {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  padding: 12px 0 16px 54px;
+  border-bottom: 1px solid var(--line);
+}
+.family-member::before,
+.family-invite::before {
+  position: absolute;
+  left: 8px;
+  top: 20px;
+  color: var(--accent);
+}
+.family-invite::before {
+  content: "";
+  width: 22px;
+  height: 22px;
+  background: var(--accent);
+  mask: var(--i-mail) center/contain no-repeat;
+}
+.family-member::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 12px;
+  z-index: -1;
+  background: var(--tint);
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+}
+.family-member h3 {
+  font-size: 17px;
+  flex-basis: 100%;
+}
+.family-member p,
+.family-invite p {
+  flex-basis: 100%;
+  font-size: 14px;
+  color: var(--muted);
+}
+.family-member button,
+.family-invite button,
+.family-refresh,
+.family-dialog-close {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  padding-inline: 0;
+}
+.family-refresh {
+  order: 1;
+}
+.family-note {
+  margin-top: auto;
+  font-size: 15px;
+  color: var(--muted);
+  order: 2;
+}
+.family-dialog {
+  flex: 1;
+  gap: 22px;
+  align-items: stretch;
+}
+.family-dialog p {
+  line-height: 1.45;
+}
+.family-dialog p:first-of-type {
+  padding: 18px;
+  border-radius: 16px;
+  background: var(--tint);
+}
+.family-panel
+  :is(
+    .family-issue,
+    .family-create,
+    .family-share,
+    .family-confirm-toggle,
+    .family-confirm-delete,
+    .family-confirm-cancel
+  ) {
+  min-height: 56px;
+  background: var(--accent);
+  color: var(--accent-text);
+  border: 0;
+  font-size: 17px;
+}
+.family-dialog .family-issue,
+.family-dialog .family-confirm-delete,
+.family-dialog .family-confirm-toggle,
+.family-dialog .family-confirm-cancel {
+  margin-top: auto;
+}
+.family-dialog :is(.family-confirm-delete, .family-confirm-cancel) {
+  background: #a43027;
+  color: white;
+}
+.family-panel .family-remove {
+  color: var(--danger);
+}
+.family-dialog label {
+  display: grid;
+  gap: 9px;
+  font-size: 15px;
+}
+.family-dialog input {
+  width: 100%;
+  flex: none;
+  min-width: 0;
+}

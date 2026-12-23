@@ -1,4 +1,8 @@
+import "./assets/onest/onest.css";
+import "./ui/icons.css";
 import "./styles.css";
+import "./ui/shell.css";
+import "./ui/entries.css";
 import "./ui/authScreens.css";
 import "./ui/accountPanels.css";
 import "./ui/familyPanel.css";
@@ -64,6 +68,8 @@ const themeCtrl = new ThemeController();
 if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
     themeCtrl.apply();
+    renderSettingsChoices();
+    renderNavigation();
   });
 }
 
@@ -156,6 +162,7 @@ document.body.append(privacyCurtain);
 
 // Password Generator modal (offline CSPRNG, zero history, discarded on lock/hide)
 const pwGenDialog = createPasswordGeneratorDialog({
+  i18n,
   onGenerate: (options) => send({ type: "generate_password", options }),
   onUse: (password) => activeEditorHandle?.applyGeneratedPassword(password),
   onClearPreview: () => { if (workerInitialized) send({ type: "clear_password_preview" }); },
@@ -213,6 +220,10 @@ const statusLine = el("p", { className: "status-message" });
 const bannerEl = el("div", { className: "operation-feedback" });
 bannerEl.setAttribute("role", "status");
 header.append(headerTop, statusLine);
+const languageBadge = el("span", { className: "language-badge" });
+languageBadge.setAttribute("aria-hidden", "true");
+langField.append(languageBadge);
+themeField.dataset.icon = "moon";
 
 // Connection / Lock bar
 
@@ -243,14 +254,14 @@ const settingsBtn = el("button", { text: i18n.t("timersBtn") });
 const diagBtn = el("button", { text: i18n.t("diagnosticsBtn") });
 const signOutBtn = el("button", { className: "danger", text: i18n.t("signOutBtn") });
 
-const authUserInput = el("input", { placeholder: i18n.t("usernamePlaceholder") });
-const authInviteInput = el("input", { placeholder: i18n.t("inviteTokenPlaceholder") });
+const authUserInput = el("input");
+const authInviteInput = el("input");
 const onlineSignInBtn = el("button", { text: i18n.t("onlineSignInBtn") });
 const registerInviteBtn = el("button", { text: i18n.t("registerInviteBtn") });
 authUserInput.name = "username";
 authInviteInput.name = "invite";
 passInput.name = "master";
-const auth = createAuthScreens({ i18n, passInput, authUserInput, authInviteInput, bootstrapBtn,
+const auth = createAuthScreens({ i18n, preview: previewInvitation, passInput, authUserInput, authInviteInput, bootstrapBtn,
   unlockBtn, unlockDeviceAuthBtn, onlineSignInBtn, registerInviteBtn });
 auth.element.addEventListener("click", (event) => {
   if ((event.target as Element).closest(".auth-back, .auth-choices")) bannerEl.replaceChildren();
@@ -349,7 +360,53 @@ const checkAccessBtn = el("button");
 checkAccessBtn.hidden = true;
 checkAccessBtn.onclick = () => { if (isOnline && workerInitialized) send({ type: "sync_now" }); };
 header.append(checkAccessBtn);
-const searchCard = el("section", { className: "vault-home" });
+const searchCard = el("section", { className: "search-tools" });
+const searchLine = el("div", { className: "search-line" });
+searchLine.dataset.icon = "glass";
+const filterButton = el("button", { className: "filter-button icon-only" });
+filterButton.dataset.icon = "sliders";
+const chip = el("button", { className: "filter-chip" });
+const filterSheet = document.createElement("dialog");
+filterSheet.className = "modal-dialog filter-sheet";
+document.body.append(filterSheet);
+const filterTitle = el("h2");
+const emptyIntro = el("div", { className: "empty-intro" });
+const safeArt = el("div", { className: "safe-art" });
+safeArt.ariaHidden = "true";
+const emptyHint = el("p", { className: "muted" });
+const settingsChoices = el("div", { className: "setting-choices" });
+const tr = (en: string, ru: string) => i18n.getLocale() === "ru" ? ru : en;
+function menuItem(btn: HTMLButtonElement, icon: string, title: string, hint: string) {
+  btn.dataset.icon = icon;
+  const text = el("span", { className: "menu-copy" });
+  text.append(el("strong", { text: title }), el("small", { text: hint }));
+  btn.replaceChildren(text);
+}
+function showFilter() {
+  const close = el("button", { className: "icon-only" });
+  close.dataset.icon = "xmark";
+  close.ariaLabel = i18n.t("closeBtn");
+  close.onclick = () => filterSheet.close();
+  filterTitle.textContent = tr("Entry type", "Тип записи");
+  const bar = el("div", { className: "row space-between" });
+  bar.append(filterTitle, close);
+  filterSheet.replaceChildren(bar);
+  for (const opt of Array.from(typeSelect.options)) {
+    const row = el("button", { text: opt.textContent ?? "" });
+    row.dataset.icon = opt.value || "SimpleNote";
+    row.setAttribute("aria-pressed", String(typeSelect.value === opt.value));
+    row.onclick = () => {
+      typeSelect.value = opt.value;
+      filterSheet.close();
+      typeSelect.dispatchEvent(new Event("change"));
+    };
+    filterSheet.append(row);
+  }
+  filterButton.setAttribute("aria-expanded", "true");
+  filterSheet.showModal();
+}
+filterButton.onclick = showFilter;
+chip.onclick = () => { typeSelect.value = ""; typeSelect.dispatchEvent(new Event("change")); };
 const searchInput = el("input", { type: "search" });
 const filterRow = el("div", { className: "row space-between" });
 const typeSelect = document.createElement("select");
@@ -371,9 +428,12 @@ const restoreBtn = el("button", { className: "text-action" });
 const emptyMessage = el("p", { className: "vault-empty" });
 const expandBtn = el("button", { className: "text-action" });
 const actions = el("div", { className: "sticky-actions" });
-actions.append(newEntryBtn, restoreBtn, inviteBtn);
-filterRow.append(typeSelect, draftsBtn);
-searchCard.append(searchInput, tabs, filterRow);
+newEntryBtn.dataset.icon = "plus";
+actions.append(draftsBtn, newEntryBtn, restoreBtn, inviteBtn);
+typeSelect.hidden = true;
+filterRow.append(chip);
+searchLine.append(searchInput, filterButton);
+searchCard.append(searchLine, typeSelect, tabs, filterRow);
 for (const tab of Object.keys(tabButtons) as VaultTab[]) {
   const btn = tabButtons[tab];
   btn.dataset.tab = tab;
@@ -388,7 +448,7 @@ expandBtn.addEventListener("click", () => {
 });
 const entryList = el("ul", { className: "list" });
 const workspaceSlot = el("div", { className: "workspace" });
-home.append(syncNotice, reminderBanner, searchCard, emptyMessage, expandBtn, entryList, actions);
+home.append(emptyIntro, searchCard, syncNotice, reminderBanner, safeArt, emptyMessage, emptyHint, expandBtn, entryList, actions);
 vaultShell.append(a17Banner, home, profilePage, draftsCard, workspaceSlot);
 headerTop.append(profileBtn, backBtn, h1, lockBtn);
 header.append(prefBar);
@@ -489,10 +549,26 @@ function renderHome(): void {
     tabButtons[key].setAttribute("aria-pressed", String(currentTab === key));
   }
   searchCard.hidden = !loaded || (empty && !latestDraftStatuses.length);
+  const first = empty && latestDraftStatuses.length === 0;
+  home.dataset.empty = String(first);
+  safeArt.hidden = emptyHint.hidden = emptyIntro.hidden = !first;
+  emptyIntro.textContent = tr("My vault", "Моё хранилище");
+  emptyHint.textContent = isOnline ? tr("Save your first password, card or note. Only you can see your entries.", "Сохраните первый пароль, карту или заметку. Записи видны только вам.")
+    : tr("Add entries offline. They will sync when you reconnect.", "Добавляйте записи без интернета. Когда сеть появится, они синхронизируются.");
+  filterButton.ariaLabel = tr("Filter by type", "Фильтр по типу");
+  filterButton.setAttribute("aria-haspopup", "dialog");
+  filterButton.dataset.active = String(!!typeSelect.value);
+  filterRow.hidden = !typeSelect.value;
+  chip.textContent = typeSelect.selectedOptions[0]?.textContent ?? "";
+  chip.ariaLabel = tr("Remove filter: ", "Снять фильтр: ") + chip.textContent;
   draftsBtn.hidden = !latestDraftStatuses.length;
+  actions.dataset.drafts = String(!draftsBtn.hidden);
+  newEntryBtn.textContent = !draftsBtn.hidden ? tr("Add entry", "Добавить") : i18n.t("addEntry");
   draftsBtn.textContent = i18n.t("draftsHeading", { count: latestDraftStatuses.length });
   restoreBtn.hidden = !empty || currentMode !== "Unlocked" || latestBackupMeta.loadingRestoreCount != null;
   inviteBtn.hidden = !empty || !adminRole || currentMode !== "Unlocked";
+  inviteBtn.disabled = !isOnline;
+  menuItem(inviteBtn, "addUser", i18n.t("inviteMember"), isOnline ? tr("They will have their own vault.", "У него будет своё хранилище.") : tr("Connect to invite someone.", "Для приглашения нужен интернет."));
   newEntryBtn.hidden = !loaded || currentMode !== "Unlocked" || latestBackupMeta.loadingRestoreCount != null;
   emptyMessage.hidden = rows.length > 0;
   emptyMessage.textContent = i18n.t(!loaded ? "vaultLoading" : empty ? "emptyVault" : filtered ? "noMatches"
@@ -503,16 +579,36 @@ function renderHome(): void {
 
 function renderNavigation(): void {
   const panel = workspaceSlot.childElementCount > 0;
+  rootEl.dataset.screen = !isUnlocked ? "access" : panel ? "panel" : page;
+  if (isUnlocked) delete h1.dataset.icon;
+  else h1.dataset.icon = "key";
   home.hidden = panel || page !== "vault";
   profilePage.hidden = panel || page === "vault" || page === "drafts";
   draftsCard.hidden = panel || page !== "drafts";
+  h1.hidden = isUnlocked && panel;
   profileBtn.hidden = !isUnlocked || home.hidden;
   backBtn.hidden = !isUnlocked || panel || page === "vault";
   lockBtn.hidden = !isUnlocked;
-  h1.textContent = !isUnlocked ? "PwdMngr" : page === "drafts" ? draftsBtn.textContent : i18n.t(page);
+  h1.textContent = !isUnlocked ? "PwdMngr" : panel ? "" : page === "drafts" ? tr("Drafts", "Черновики") : i18n.t(page);
   prefBar.hidden = isUnlocked && (page !== "languageTheme" || panel);
   if (!isUnlocked && prefBar.parentElement !== header) header.append(prefBar);
   if (!isUnlocked) return;
+  const sub = !panel && page !== "vault";
+  if (sub) {
+    backBtn.replaceChildren(document.createTextNode(i18n.t(page === "drafts" || page === "profile" ? "vault" : "profile")));
+    backBtn.dataset.icon = "back";
+  }
+  if (page === "profile" && !panel) {
+    const user = profileGuard.getActiveProfile()?.username ?? "";
+    menuItem(accountBtn, "person", i18n.t("account"), [user, roleLabel.textContent].filter(Boolean).join(" · "));
+    menuItem(backupBtn, "SimpleNote", i18n.t("backupBtn"), tr("Create and restore", "Создание и восстановление"));
+    menuItem(banksBtn, "PaymentCard", i18n.t("banksBtn"), tr("Personal list", "Личный справочник"));
+    menuItem(settingsBtn, "lock", i18n.t("timersBtn"), tr("Timers and unlock", "Таймеры и разблокировка"));
+    menuItem(devicesBtn, "key", i18n.t("devices"), tr("Signed-in devices", "Подключения к аккаунту"));
+    menuItem(familyBtn, "family", i18n.t("family"), tr("Members and invitations", "Участники и приглашения"));
+    menuItem(preferencesBtn, "clock", i18n.t("languageTheme"), `${i18n.getLocale() === "ru" ? "Русский" : "English"} · ${i18n.t(themeCtrl.getResolvedTheme() === "dark" ? "themeDark" : "themeLight")}`);
+    menuItem(aboutBtn, "info", i18n.t("about"), tr("Version and updates", "Версия и обновления"));
+  }
   const loadingRestore = latestBackupMeta.loadingRestoreCount != null;
   const loadNotice = i18n.getLocale() === "ru"
     ? "Сервер подтвердил замену. Повторите синхронизацию, чтобы загрузить записи."
@@ -525,7 +621,8 @@ function renderNavigation(): void {
   syncBtn.disabled = !isOnline || syncBusy || updateRequired || currentMode !== "Unlocked";
   syncBtn.textContent = i18n.t(syncBusy ? "syncBusy" : "syncNow");
   const last = lastSync ? new Date(lastSync).toLocaleString(i18n.getLocale()) : "—";
-  syncPageBtn.replaceChildren(i18n.t("syncTitle"), el("span", { className: "muted", text: last }));
+  menuItem(syncPageBtn, "sync", i18n.t("syncTitle"), notices.join(" · ") || (lastSync ? i18n.t("lastSuccess", { time: last }) : tr("Not yet synced", "Синхронизации ещё не было")));
+  syncPageBtn.dataset.attention = String(notices.length > 0);
   const ru = i18n.getLocale() === "ru";
   const readOnly = currentMode === "RestoreReadOnly";
   const summary = readOnly ? i18n.t("restoreReadOnlyNotice")
@@ -559,7 +656,10 @@ function navigate(next: Page): void {
       el("p", { className: "muted", text: i18n.t("immutableName") }));
     updateAccountActions();
     profilePage.append(identity, passwordBtn, signOutBtn);
-  } else if (page === "languageTheme") profilePage.append(prefBar, prefsNote);
+  } else if (page === "languageTheme") {
+    profilePage.append(prefBar, settingsChoices, prefsNote);
+    renderSettingsChoices();
+  }
   else if (page === "syncTitle") profilePage.append(syncDetails, syncBtn, syncUpdateBtn, syncHint, diagBtn);
   renderNavigation();
   window.scrollTo(0, next === "vault" ? savedScroll : 0);
@@ -651,8 +751,36 @@ function setHeaderIcon(button: HTMLButtonElement, label: string, pathData: strin
   button.replaceChildren(icon);
 }
 
+function renderSettingsChoices(): void {
+  if (page !== "languageTheme") return;
+  settingsChoices.replaceChildren();
+  for (const [select, title] of [[langSelect, langLabelSpan], [themeSelect, themeLabelSpan]] as const) {
+    const group = el("section", { className: "setting-group" });
+    group.append(el("h2", { text: title.textContent || "" }));
+    for (const option of Array.from(select.options)) {
+      const button = el("button");
+      const system = select === langSelect ? (detectDeviceLocale(navigator.language) === "ru" ? "Русский" : "English")
+        : i18n.t(matchMedia("(prefers-color-scheme: dark)").matches ? "themeDark" : "themeLight");
+      const automatic = option.value === "system";
+      button.textContent = automatic ? tr(select === langSelect ? "Use device language" : "Use device theme", "Как на устройстве") : option.textContent;
+      if (automatic) button.append(el("small", { text: system }));
+      button.setAttribute("aria-pressed", String(option.selected));
+      button.onclick = () => {
+        const index = option.index;
+        select.value = option.value;
+        select.dispatchEvent(new Event("change"));
+        const nextGroup = settingsChoices.children[select === langSelect ? 0 : 1];
+        nextGroup?.querySelectorAll("button")[index]?.focus({ preventScroll: true });
+      };
+      group.append(button);
+    }
+    settingsChoices.append(group);
+  }
+}
+
 function populateLocalizedChrome(): void {
   document.documentElement.lang = i18n.getLocale();
+  languageBadge.textContent = i18n.getLocale().toUpperCase();
   document.title = i18n.t("appTitle");
   setHeaderIcon(profileBtn, i18n.t("profile"), "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21a8 6 0 0 1 16 0");
   accountBtn.textContent = i18n.t("account");
@@ -675,7 +803,7 @@ function populateLocalizedChrome(): void {
   syncUpdateBtn.textContent = aboutBtn.textContent;
   renderPreferenceWarning();
   signOutBtn.textContent = i18n.t("signOutLocal");
-  searchInput.placeholder = i18n.t("searchPlaceholder");
+  searchInput.placeholder = tr("Search", "Поиск");
   searchInput.ariaLabel = searchInput.placeholder;
   typeSelect.ariaLabel = i18n.t("allTypes");
   tabButtons.all.textContent = i18n.t("allTab");
@@ -719,6 +847,7 @@ function populateLocalizedChrome(): void {
     themeSelect.append(o);
   }
   themeSelect.value = prevTheme;
+  renderSettingsChoices();
 
   const prevType = typeSelect.value;
   typeSelect.replaceChildren();
@@ -734,10 +863,21 @@ function populateLocalizedChrome(): void {
   }
   typeSelect.value = prevType;
 
+  const pickerNotes: Record<vault_domain_EntryType, string> = {
+    WebsiteLogin: tr("Site, login and password", "Адрес сайта, логин и пароль"),
+    PaymentCard: tr("Bank, number and expiration", "Банк, номер и срок действия"),
+    Password: tr("For Wi-Fi or a service without a site", "Для Wi-Fi или сервиса без сайта"),
+    Code: tr("Door, locker or access code", "Для домофона, двери или сейфа"),
+    Passport: tr("Document details and dates", "Серия, номер и даты"),
+    SecureNote: tr("Text stays hidden until you reveal it", "Текст скрыт до нажатия «Показать»"),
+    SimpleNote: tr("Search by title or text", "Поиск по названию и тексту"),
+  };
   picker.replaceChildren(el("h2", { text: i18n.t("chooseType") }));
   for (const t of ENTRY_TYPES) {
     const btn = el("button", { text: i18n.entryTypeLabel(t.id) });
     btn.dataset.entryType = t.id;
+    btn.className = "chevron";
+    menuItem(btn, t.id, i18n.entryTypeLabel(t.id), pickerNotes[t.id]);
     btn.onclick = () => {
       picker.close();
       if (!isUnlocked || currentMode !== "Unlocked" || pendingNewEntryType) return;
@@ -747,6 +887,7 @@ function populateLocalizedChrome(): void {
     picker.append(btn);
   }
   const cancel = el("button", { text: i18n.t("cancelBtn") });
+  cancel.dataset.icon = "back";
   cancel.onclick = () => picker.close();
   picker.append(cancel);
   renderHome();
@@ -765,6 +906,7 @@ langSelect.addEventListener("change", () => {
 
 themeSelect.addEventListener("change", () => {
   themeCtrl.setPreference(themeSelect.value as ThemePreference);
+  renderSettingsChoices();
   renderPreferenceWarning();
 });
 window.addEventListener("languagechange", () => {
@@ -806,6 +948,7 @@ let queuedSave: Extract<WorkerCommand, { type: "save_draft_entry" }> | null = nu
 function persistDraft(draft: vault_domain_DraftPayload): void {
   if (!isUnlocked || !activeEditorHandle || saveRequest !== null) return;
   draftConfirmed = false;
+  activeEditorHandle.setDraftStatus("pending");
   draftRequest = ++nextRequest;
   bannerEl.replaceChildren();
   send({ type: "save_draft", draft, requestId: draftRequest });
@@ -867,6 +1010,7 @@ function resetLockedView(): void {
   signOutBtn.disabled = false;
   signOutBody.replaceChildren();
   picker.close();
+  filterSheet.close();
   pwGenDialog.closeAndDiscard();
   cameraGuard.stopAll();
   pendingNewEntryType = null;
@@ -888,6 +1032,7 @@ function resetLockedView(): void {
 }
 
 function maskVisibleSecretsOnly(): void {
+  auth.mask();
   activeBackupHandle?.mask();
   if (pendingDeviceAuthExportArgs || (activeBackupHandle && activeDeviceAuthAbort)) {
     pendingDeviceAuthExportArgs = null;
@@ -974,7 +1119,8 @@ window.addEventListener("offline", () => {
 });
 
 searchInput.addEventListener("input", sendSearch);
-typeSelect.addEventListener("change", sendSearch);
+typeSelect.addEventListener("change", () => { renderHome(); sendSearch(); });
+filterSheet.addEventListener("close", () => filterButton.setAttribute("aria-expanded", "false"));
 
 newEntryBtn.addEventListener("click", () => {
   if (currentMode !== "Unlocked") {
@@ -1176,6 +1322,7 @@ function syncControlVisibility(): void {
   auth.update({ mode, busy: authInFlight, online: isOnline, allowTestBootstrap,
     username: mode === "reauth" ? profileGuard.getActiveProfile()?.username : undefined,
     deviceAuth: deviceAuthEnrolled && deviceAuthProbe.verified });
+  statusLine.dataset.loading = String(!isUnlocked && (initializingProfile || authInFlight));
   statusLine.textContent = restarting ? (i18n.getLocale() === "ru" ? "Применяем обновление…" : "Applying update…")
     : profileGuard.readBlocked && !isUnlocked
     ? (i18n.getLocale() === "ru" ? "Не удалось прочитать локальный профиль. Проверьте доступ браузера к данным сайта и откройте приложение снова. Не очищайте данные сайта."
@@ -1194,8 +1341,8 @@ function renderDeviceAuthPanel(): void {
   top.append(el("h2", { text: i18n.t("deviceAuthTitle") }));
   const closeBtn = el("button", { text: i18n.t("closeBtn") });
   closeBtn.addEventListener("click", clearWorkspace);
-  top.append(closeBtn);
-  card.append(top);
+  closeBtn.className = "panel-back";
+  card.append(closeBtn, top);
 
   const statusText = deviceAuthEnrolled
     ? i18n.t("deviceAuthStatusEnrolled", { platform: deviceAuthProbe.platform })
@@ -1306,8 +1453,9 @@ function renderTimerSettingsPanel(): void {
   };
   const close = el("button", { text: i18n.t("closeBtn") });
   close.onclick = clearWorkspace;
-  row.append(save, close);
-  card.append(row, deviceAuthBtn, el("p", { className: "muted", text: i18n.t("autoUnlockHint") }));
+  close.className = "panel-back";
+  row.append(save);
+  card.append(close, row, deviceAuthBtn, el("p", { className: "muted", text: i18n.t("autoUnlockHint") }));
   workspaceSlot.replaceChildren(card);
 }
 
@@ -1322,10 +1470,12 @@ function renderEntryListRows(
     const type = i18n.entryTypeLabel(item.entryType);
     const label = el("span");
     const subtitle = item.entryType === "SimpleNote" ? "" : item.subtitle;
-    label.append(el("strong", { text: `${item.favorite ? "★ " : ""}${item.title}` }),
-      el("span", { className: "muted", text: subtitle ? `${type} · ${subtitle}` : type }));
-    if (item.hasDraft) label.append(el("span", { className: "muted", text: i18n.t("resumeDraftBtn") }));
-    const icon = el("span", { className: "item-icon", text: (item.title.trim() || type).slice(0, 1).toUpperCase() });
+    label.append(el("strong", { text: item.title }), el("span", { className: "muted", text: subtitle || type }));
+    if (item.hasDraft) label.append(el("small", { className: "draft-tag", text: tr("Draft", "Черновик") }));
+    openBtn.dataset.favorite = String(item.favorite);
+    if (item.favorite) openBtn.ariaDescription = i18n.t("favoritesTab");
+    const icon = el("span", { className: "item-icon" });
+    icon.dataset.icon = item.entryType;
     icon.setAttribute("aria-hidden", "true");
     openBtn.append(icon, label);
     openBtn.addEventListener("click", () => send({ type: "open_entry", entryId: item.entryId }));
@@ -1340,7 +1490,15 @@ function openEditor(
   selectableBanks: readonly { readonly bankId: string; readonly name: string; readonly archived: boolean; readonly selectable: boolean }[],
 ): void {
   clearWorkspace();
+  const hadDraft = latestDraftStatuses.some(d => d.draftId === draft.draftId);
   activeEditorHandle = renderEntryEditor({
+    hasDraft: hadDraft,
+    onKeepDraft: () => {
+      if (draftRequest !== null || saveRequest !== null || !activeEditorHandle) return;
+      if (!draftConfirmed && !hadDraft) return;
+      send({ type: "card_ocr_cancel" });
+      clearWorkspace();
+    },
     initialDraft: draft,
     conflict,
     selectableBanks,
@@ -1813,6 +1971,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     if (!activeEditorHandle || draftRequest !== msg.requestId) return;
     draftRequest = null;
     draftConfirmed = !msg.error;
+    activeEditorHandle.setDraftStatus(msg.error ? "failed" : "saved");
     const waiting = queuedSave;
     queuedSave = null;
     if (msg.error) {
@@ -2007,23 +2166,24 @@ async function openInvitationLink(): Promise<void> {
     bannerEl.textContent = i18n.t("err_invite_not_found");
     return;
   }
-  auth.openInvitation(code);
-  if (!isOnline) return;
-  let notice = i18n.t("inviteCheckFailed");
-  try {
-    const response = await fetch(`${apiBaseUrl}/api/invites/preview`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: code }),
-      redirect: "error", cache: "no-store", signal: AbortSignal.timeout(12_000),
-    });
-    if (response.ok) {
-      const preview = await response.json();
-      if (preview.valid === true) notice = i18n.t("inviteAccepted");
-      else if (preview.valid === false) notice = i18n.t(preview.status === "Expired" ? "err_invite_expired"
-        : preview.status === "AlreadyRedeemed" ? "err_invite_already_used"
-        : preview.status === "Cancelled" ? "err_invite_cancelled" : "err_invite_not_found");
-    }
-  } catch { /* The user can retry registration with the original code. */ }
-  if (!isUnlocked && !authInFlight && authInviteInput.value === code) bannerEl.textContent = notice;
+  await auth.openInvitation(code);
+}
+
+async function previewInvitation(value: string) {
+  const code = invitationCode(value, location.href);
+  if (!code) return { valid: false, error: i18n.t("err_invite_not_found") };
+  const response = await fetch(`${apiBaseUrl}/api/invites/preview`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: code }),
+    redirect: "error", cache: "no-store", signal: AbortSignal.timeout(12_000),
+  });
+  if (!response.ok) return { valid: false, error: i18n.t("inviteCheckFailed") };
+  const preview = await response.json();
+  if (preview.valid === true && (preview.role === "Admin" || preview.role === "Member")) {
+    return { valid: true, admin: preview.role === "Admin", expiresAt: preview.expiresAt };
+  }
+  return { valid: false, error: i18n.t(preview.status === "Expired" ? "err_invite_expired"
+    : preview.status === "AlreadyRedeemed" ? "err_invite_already_used"
+    : preview.status === "Cancelled" ? "err_invite_cancelled" : "err_invite_not_found") };
 }
 window.addEventListener("hashchange", () => void openInvitationLink());
 void openInvitationLink();

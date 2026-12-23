@@ -174,6 +174,7 @@ export function renderFamilyPanel(opts: AccessPanelOptions): AccessPanel {
     root.replaceChildren();
     const header = el("header", "", "family-header");
     header.append(el("h1", t("Family", "Семья")));
+    if (!dialog) header.append(el("p", t("Everyone has a private vault.", "У каждого своё личное хранилище."), "muted"));
     addButton(
       header,
       t("Close", "Закрыть"),
@@ -198,6 +199,7 @@ export function renderFamilyPanel(opts: AccessPanelOptions): AccessPanel {
     for (const m of members) {
       const card = el("article", "", "family-member");
       card.append(el("h3", m.username));
+      card.dataset.icon = "person";
       card.append(
         el(
           "p",
@@ -237,7 +239,7 @@ export function renderFamilyPanel(opts: AccessPanelOptions): AccessPanel {
     list.append(el("h2", t("My invitations", "Мои приглашения")));
     addButton(
       list,
-      t("Create invitation", "Создать приглашение"),
+      t("Create invitation", "Пригласить участника"),
       () => {
         dialog = "invite";
         notice = "";
@@ -287,7 +289,10 @@ export function renderFamilyPanel(opts: AccessPanelOptions): AccessPanel {
       list.append(card);
     }
     root.append(list);
-    if (!dialog) return;
+    if (!dialog) {
+      root.append(el("p", t("You manage access but cannot read other members’ entries.", "Вы управляете доступом, но не видите записи других участников."), "family-note"));
+      return;
+    }
     const box = el("section", "", "family-dialog");
     box.setAttribute("role", "dialog");
     box.setAttribute("aria-label", t("Confirmation", "Подтверждение"));
@@ -485,7 +490,10 @@ export function renderFamilyPanel(opts: AccessPanelOptions): AccessPanel {
       "family-dialog-close",
       busy,
     );
+    section.hidden = list.hidden = true;
+    header.hidden = true;
     root.append(box);
+    if (root.isConnected) window.scrollTo(0, 0);
   }
   render();
   void load();

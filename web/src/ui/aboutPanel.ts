@@ -18,8 +18,12 @@ export function renderAboutPanel(opts: {
     return node;
   }
   const back = add("button", t("Close", "Закрыть"), "about-close");
-  add("h2", "PwdMngr");
+  add("h2", t("About", "О приложении"));
+  add("strong", "PwdMngr", "about-brand");
   add("p", `${t("Running build", "Текущая сборка")}: ${runningVersion()}`, "muted about-version");
+  add("p", t("A private vault for passwords, cards and notes. Saved entries are available offline.",
+    "Личное хранилище паролей, карт и заметок. Сохранённые записи доступны и без интернета."), "muted");
+  add("h3", t("Updates", "Обновления"));
   const status = add("p", "", "about-status");
   status.setAttribute("role", "status");
   const check = add("button", t("Check for updates", "Проверить обновления"), "primary about-check");

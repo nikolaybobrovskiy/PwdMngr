@@ -52,6 +52,19 @@ function setup(over: any = {}, i18n = ru) {
   const names = () => calls.map(c => c.name);
   return { handle, root, q, vis, text, calls, names };
 }
+test("B23/B24 separate entry points, one non-destructive file verification gate", () => {
+  const p = setup();
+  assert.ok(p.vis("open-verify") && p.vis("open-restore"));
+  p.q("open-restore").click();
+  assert.ok(p.vis("file") && !p.vis("restore-submit") && !p.vis("meta"));
+  assert.equal(p.q("file-caption").textContent, "Выбрать файл");
+  const english = setup({}, en);
+  english.q("open-verify").click();
+  assert.equal(english.q("file-caption").textContent, "Choose file");
+  assert.deepEqual(p.names(), []);
+  p.q("verify-back").click();
+  assert.ok(p.vis("meta") && p.vis("open-verify"));
+});
 async function pickFile(p: ReturnType<typeof setup>, body = "synthetic-file") {
   const f = p.q("file"); f.files = [{ text: async () => body }]; f.fire("change"); await Promise.resolve(); await Promise.resolve();
 }

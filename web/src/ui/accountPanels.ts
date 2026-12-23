@@ -15,6 +15,7 @@ function node<K extends keyof HTMLElementTagNameMap>(
 function action(label: string, handler: () => void): HTMLButtonElement {
   const b = node("button", label);
   b.type = "button";
+  if (label === "Back" || label === "Назад") b.className = "panel-back";
   b.addEventListener("click", handler);
   return b;
 }
@@ -131,7 +132,9 @@ export function renderDevicesPanel(opts: AccessPanelOptions): AccessPanel {
     clearSecret();
     const view = ++generation;
     const valid = () => !disposed && generation === view && !busy;
-    root.replaceChildren(node("h2", t("Browser connections", "Подключения браузеров")));
+    root.dataset.view = selected ? "connection" : "devices";
+    root.replaceChildren(node("h2", t("My devices", "Мои устройства")));
+    if (!selected) root.append(node("p", t("Signed-in browsers for this account", "Здесь открыт ваш аккаунт"), "muted"));
     root.append(
       action(t("Back", "Назад"), () => {
         if (valid()) opts.onClose();
@@ -188,8 +191,14 @@ export function renderDevicesPanel(opts: AccessPanelOptions): AccessPanel {
     } else {
       if (!devices.length && !busy)
         root.append(node("p", t("No connections to show.", "Нет подключений для отображения.")));
+      let others = false;
       for (const d of [...devices].sort((a, b) => Number(b.isCurrentDevice) - Number(a.isCurrentDevice))) {
+        if (d.isCurrentDevice || !others) {
+          root.append(node("h3", d.isCurrentDevice ? t("This device", "Это устройство") : t("Other devices", "Другие устройства")));
+          others = !d.isCurrentDevice;
+        }
         const row = node("div", "", "access-device");
+        row.dataset.icon = d.isCurrentDevice ? "phone" : "device";
         row.append(
           node("strong", deviceName(d.deviceLabel)),
           node(
@@ -204,6 +213,7 @@ export function renderDevicesPanel(opts: AccessPanelOptions): AccessPanel {
             render();
           }
         });
+        details.setAttribute("aria-label", `${t("Details", "Подробнее")}: ${deviceName(d.deviceLabel)}, ${dateLabel(d.createdAt, opts.locale)}`);
         details.disabled = busy;
         row.append(details);
         root.append(row);
@@ -347,9 +357,10 @@ export function renderPasswordPanel(opts: {
     clear();
     const view = ++generation;
     const valid = () => !disposed && view === generation && !busy;
-    root.replaceChildren(node("h2", t("Change master password", "Смена мастер-пароля")));
+    root.dataset.view = done ? "success" : "change";
+    root.replaceChildren(node("h2", done ? t("Master password changed.", "Мастер-пароль изменён") : t("Change master password", "Смена мастер-пароля")));
     if (done) {
-      root.append(node("p", t("Master password changed.", "Мастер-пароль изменён.")));
+      root.append(node("p", t("Sign in again on your other devices with your new master password.", "На остальных устройствах войдите снова с новым мастер-паролем.")));
       if (quick)
         root.append(
           node(
@@ -400,10 +411,27 @@ export function renderPasswordPanel(opts: {
         password(t("New master password", "Новый мастер-пароль"), "new-password"),
         password(t("Confirm new password", "Повторите новый пароль"), "new-password"),
       ];
-      root.append(...inputs);
+      inputs.forEach((input, index) => {
+        const label = node("label", input.placeholder, "change-field");
+        input.id = `change-password-${index}`;
+        label.htmlFor = input.id;
+        input.placeholder = "";
+        const line = node("div", "", "auth-line");
+        const toggle = action(t("Show", "Показать"), () => {
+          if (!valid()) return;
+          input.type = input.type === "password" ? "text" : "password";
+          toggle.dataset.icon = input.type === "password" ? "eye" : "hide";
+          toggle.textContent = input.type === "password" ? t("Show", "Показать") : t("Hide", "Скрыть");
+        });
+        toggle.className = "icon-only";
+        toggle.dataset.icon = "eye";
+        line.append(input, toggle);
+        root.append(label, line);
+      });
       const submit = action(t("Change password", "Сменить пароль"), () => {
         if (valid()) void change(view, feedback);
       });
+      submit.className = "primary";
       submit.disabled = busy || !online;
       root.append(submit);
     }
@@ -468,7 +496,11 @@ export function renderPasswordPanel(opts: {
       root.replaceChildren();
     },
     mask() {
-      for (const i of inputs) i.type = "password";
+      for (const i of inputs) {
+        i.type = "password";
+        const button = i.nextElementSibling as HTMLButtonElement | null;
+        if (button) { button.dataset.icon = "eye"; button.textContent = t("Show", "Показать"); }
+      }
     },
     setOnline(value) {
       online = value;

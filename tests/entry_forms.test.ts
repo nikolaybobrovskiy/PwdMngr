@@ -201,11 +201,22 @@ test("detail: RU localization, no seq, one deletion warning before onDelete", ()
 
 test("detail: passport shows combined series/number formatted, copies raw", () => {
   const d = detail(payload("Passport", { passport: { ...forms.createEmptyPayload("Passport").passport!, number: "4510123456" } }));
-  btn(d.root, "Reveal").click();
+  assert.equal(byText(d.root, "Reveal").length, 0, "B14 uses a single visible field");
   assert.ok(allText(d.root).includes("4510 123456"));
   assert.ok(allText(d.root).includes("Series and number"));
   btn(d.root, "Copy").click();
   assert.equal(d.copies[0][0], "4510123456");
+});
+
+test("B5–B16: all seven forms share the editor header, title and save dock", () => {
+  for (const { id } of forms.ENTRY_TYPES) {
+    const e = editor(payload(id, { title: "Sample" }));
+    assert.equal(e.root.dataset.entryType, id);
+    assert.ok(e.root.all().some(n => n.className === "editor-status"));
+    assert.ok(e.root.all().some(n => n.className.includes("editor-dock")));
+    assert.equal(e.root.all().filter(n => n.id === "entry-title").length, 1);
+    if (id === "Passport") assert.ok(!e.root.all().some(n => n.type === "password"));
+  }
 });
 
 test("detail: simple note visible, secure note masked; safe text only", () => {
@@ -264,7 +275,7 @@ test("editor: secure note masked w/ reveal, simple note visible; generator + RU"
   assert.ok(allText(w.root).includes("Сохранить"));
   assert.ok(!/A16|\(manual\)/.test(allText(w.root)));
   w.h.applyGeneratedPassword("gen-pw");
-  btn(w.root, "Сохранить").click();
+  btn(w.root, "Сохранить запись").click();
   assert.equal(w.saved[0].entry.website?.password, "gen-pw");
 });
 

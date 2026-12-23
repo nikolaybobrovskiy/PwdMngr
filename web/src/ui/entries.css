@@ -1,0 +1,524 @@
+/* Records use the same flow as the list; headers and actions belong to their screen. */
+.workspace .entry-editor,
+.workspace .entry-detail {
+  gap: 0;
+}
+.entry-editor > h2,
+.entry-detail h2 {
+  font-size: clamp(24px, 7.7vw, 30px);
+}
+.editor-status,
+.entry-detail h2 + p {
+  margin: 8px 0 23px;
+  color: var(--muted);
+  font-size: 15px;
+}
+.editor-status[data-state="failed"] {
+  color: var(--danger);
+}
+.form-grid,
+.editor-extras[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+}
+.entry-editor .form-grid > :is(label, .row, textarea, select, input),
+.editor-extras > * {
+  min-width: 0;
+  width: 100%;
+  margin: 0;
+}
+.entry-editor .form-grid label:not(.checkbox-row) {
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 20px;
+}
+.entry-editor .form-grid :is(.row, textarea, select, input) + label:not(.checkbox-row),
+.form-grid .checkbox-row + label {
+  margin-top: 10px;
+}
+.entry-editor .form-grid :is(input:not([type="checkbox"], [type="range"]), select, textarea) {
+  width: 100%;
+  min-height: 50px;
+  border-radius: 12px;
+  padding: 12px 14px;
+  min-width: 0;
+  font: inherit;
+  font-size: 16px;
+}
+.entry-editor .form-grid .row:not(.card-scan *) {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+}
+.form-grid .row:has(.field-eye) :is(input:not([type="checkbox"]), textarea) {
+  padding-right: 52px;
+}
+.form-grid .row:has(.password-history) input:not([type="checkbox"]) {
+  padding-right: 95px;
+}
+.form-grid .row .field-eye,
+.form-grid .password-history-open {
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  height: 44px;
+  width: 44px;
+  color: var(--muted);
+}
+.form-grid .password-history-open {
+  right: 48px;
+}
+.entry-editor .form-grid .checkbox-row {
+  width: 46px;
+  height: 46px;
+  position: absolute;
+  top: var(--top);
+  right: max(calc(var(--side) + 52px), calc((100% - 34rem) / 2 + var(--side) + 52px));
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  cursor: pointer;
+}
+.form-grid .checkbox-row input {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.form-grid .checkbox-row span {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+.form-grid .checkbox-row:focus-within {
+  outline: 2px solid currentColor;
+  border-radius: 12px;
+}
+.form-grid .checkbox-row:has(:checked) {
+  background: var(--warn-bg);
+  color: var(--warn-border);
+  border-radius: 14px;
+}
+.generate-link,
+.domain-suggestion {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  color: var(--accent);
+  border: 0;
+  justify-self: start;
+  padding: 0;
+  min-height: 44px;
+  font-size: 15px;
+  order: 2;
+}
+.entry-editor .editor-extras {
+  border-top: 1px solid var(--line);
+  margin: 14px 0 20px;
+  min-width: 0;
+}
+.editor-extras > summary,
+.card-scan > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 14px 28px 14px 0;
+  font-weight: 600;
+  position: relative;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+.editor-extras > summary small {
+  display: block;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 400;
+  margin-top: 6px;
+}
+.editor-extras > summary::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: calc(50% - 11px);
+  background: var(--muted);
+  mask: var(--i-right) center/contain no-repeat;
+  width: 22px;
+  height: 22px;
+}
+.editor-extras[open] > summary::after {
+  transform: rotate(90deg);
+}
+.entry-editor .form-error {
+  margin-top: 16px;
+}
+.entry-editor .card-scan {
+  order: -1;
+  min-width: 0;
+  margin-bottom: 12px;
+}
+.card-scan > summary {
+  background: var(--choice);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  border-radius: 13px;
+  padding: 12px;
+  min-height: 50px;
+}
+.card-scan[open] > * + * {
+  margin-top: 14px;
+}
+.card-scan .row > :is(select, input, button) {
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
+}
+.card-scan .ocr-suggestion-banner:empty {
+  display: none;
+}
+.entry-editor .editor-dock,
+.entry-detail .entry-actions {
+  padding-top: 18px;
+}
+.entry-editor .editor-dock:empty {
+  display: none;
+}
+.entry-detail .entry-actions > button[data-icon],
+.bank-directory li button[data-icon] {
+  display: grid;
+  place-items: center;
+  font-size: 0;
+  background: transparent;
+  padding: 0;
+  border: 0;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  color: var(--accent);
+}
+.entry-detail .entry-actions > button[data-icon="trash"],
+.bank-directory li button[data-icon="trash"] {
+  color: var(--danger);
+}
+.entry-detail .entry-actions .primary {
+  order: -1;
+}
+.card-preview {
+  display: grid;
+  min-height: 110px;
+  border-radius: 16px;
+  padding: 18px;
+  background: var(--accent);
+  color: var(--accent-text);
+  gap: 14px;
+  margin-bottom: 14px;
+}
+.card-preview span {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+}
+.card-preview strong {
+  font-size: 23px;
+}
+.entry-detail .detail-grid {
+  display: grid;
+  gap: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.entry-detail .detail-row {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  gap: 5px 8px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--line);
+  align-items: center;
+}
+.entry-detail .detail-label {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 14px;
+}
+.entry-detail .detail-val {
+  font: inherit;
+  font-weight: 500;
+  grid-column: 1;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  min-width: 0;
+  user-select: none;
+}
+.detail-row .detail-tools {
+  grid-area: 1/2/3/3;
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+.entry-detail .detail-row.highlighted {
+  background: var(--choice);
+  border-radius: 14px;
+  padding: 17px 10px 17px 16px;
+  margin-block: 8px;
+  border: 0;
+}
+.entry-detail .detail-row.multiline {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 10px 12px 18px 16px;
+  margin-top: 16px;
+}
+.entry-detail .multiline .detail-tools {
+  grid-row: 1;
+}
+.entry-detail .multiline .detail-val {
+  grid-column: 1/-1;
+}
+.entry-detail[data-entry-type$="Note"] .multiline {
+  min-height: 340px;
+  grid-template-rows: min-content auto;
+  align-content: start;
+  align-items: start;
+}
+.entry-detail .detail-tools button[data-icon],
+.workspace .password-history-open {
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: none;
+  border: 0;
+  border-radius: 13px;
+  font-size: 0;
+  padding: 0;
+  flex: none;
+  width: 44px;
+  height: 44px;
+}
+.entry-detail .detail-row:not(.highlighted) button[data-icon="copy"] {
+  background: var(--tint);
+}
+.entry-detail button[data-icon="copy"]:focus-visible,
+.entry-detail button[data-icon="copy"]:active {
+  background: var(--accent);
+  color: var(--accent-text);
+}
+.entry-detail .detail-row:has(.password-history-panel:not([hidden])) {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+.entry-detail .detail-tools:has(.password-history-panel:not([hidden])) {
+  flex-wrap: wrap;
+  width: 100%;
+}
+.password-history-panel {
+  margin-top: 12px;
+}
+.entry-delete-warning {
+  background: var(--warn-bg);
+  border: none;
+  margin-bottom: 16px;
+  padding: 16px;
+  border-radius: 14px;
+}
+.entry-delete-warning .row button {
+  flex-basis: 100%;
+}
+.bank-directory .list {
+  gap: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.bank-directory .list li {
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 12px 0;
+  gap: 6px;
+}
+.bank-directory .list li input:not([type="checkbox"]) {
+  flex: 1;
+  min-width: 100px;
+  border: 0;
+  background: transparent;
+  padding-left: 0;
+  font-weight: 600;
+}
+.bank-directory .list li .muted {
+  font-size: 14px;
+}
+.bank-directory li > .row {
+  gap: 0;
+}
+.bank-directory li:has(.bank-delete-warning:not([hidden])) > .row {
+  flex-basis: 100%;
+}
+.bank-directory .bank-delete-warning {
+  background: var(--warn-bg);
+}
+.bank-directory > .row:has(input) {
+  order: 1;
+}
+.bank-directory > .row input {
+  flex: 1 1 145px;
+}
+.generator h3 {
+  margin-top: 16px;
+}
+.generator p.muted {
+  margin: 8px 0 22px;
+}
+.generator .gen-preview {
+  background: var(--choice);
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  padding: 12px;
+  border-radius: 16px;
+}
+.generator .gen-candidate {
+  flex: 1;
+  border: 0;
+  min-width: 0;
+  white-space: pre-wrap;
+  user-select: none;
+  background: none;
+  padding: 8px;
+  display: block;
+}
+.gen-preview .icon-only {
+  flex: none;
+}
+.gen-preview button:last-child {
+  background: var(--surface);
+}
+.generator .strength-meter {
+  margin: 18px 0 7px;
+}
+.generator .strength-seg {
+  height: 4px;
+}
+.generator > span {
+  text-align: right;
+}
+.generator > .row:has([type="range"]) {
+  margin-block: 14px 7px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 70px;
+  gap: 10px;
+  align-items: center;
+}
+.generator .row input {
+  min-width: 0;
+  width: 100%;
+}
+.generator .checkbox-row {
+  min-height: 54px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  justify-content: space-between;
+  font-size: 15px;
+  font-weight: 500;
+  gap: 10px;
+}
+.generator .checkbox-row input {
+  order: 1;
+  appearance: none;
+  width: 48px;
+  height: 28px;
+  border-radius: 24px;
+  padding: 3px;
+  background: var(--border);
+  cursor: pointer;
+}
+.generator .checkbox-row input::after {
+  content: "";
+  display: block;
+  border-radius: 50%;
+  width: 22px;
+  height: 22px;
+  background: var(--surface);
+}
+.generator .checkbox-row input:checked {
+  background: var(--accent);
+}
+.generator .checkbox-row input:checked::after {
+  margin-left: auto;
+}
+.generator .checkbox-row + p.muted {
+  margin-top: 20px;
+}
+@media (max-width: 359px) {
+  .detail-row:has(.password-history) .detail-tools {
+    gap: 0;
+  }
+  .entry-detail .detail-row.highlighted:has(.password-history) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .entry-detail .highlighted:has(.password-history) .detail-tools {
+    grid-area: 3/1;
+  }
+}
+.workspace .card.entry-editor,
+.workspace .card.entry-detail {
+  gap: 0;
+}
+.entry-editor .editor-status:empty {
+  display: none;
+}
+.entry-editor h2:has(+ .editor-status:empty) {
+  margin-bottom: 26px;
+}
+.entry-editor .form-grid:has(> [data-pair]) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 12px;
+  row-gap: 7px;
+  grid-auto-flow: row dense;
+}
+.form-grid:has(> [data-pair]) > :not([data-pair]) {
+  grid-column: 1/-1;
+}
+.form-grid > [data-pair="left"] {
+  grid-column: 1;
+}
+.form-grid > [data-pair="right"] {
+  grid-column: 2;
+}
+.entry-editor .form-grid > label[data-pair] {
+  margin-top: 10px;
+  font-size: 14px;
+  align-self: end;
+}
+.entry-editor .form-grid > .row[data-pair],
+.entry-editor .form-grid > select[data-pair] {
+  order: 0;
+}
+.entry-editor .form-grid:has([data-pair]) .editor-extras {
+  margin-bottom: 0;
+}
+.entry-editor .form-grid .card-scan {
+  margin-bottom: 4px;
+}
+.entry-editor .form-grid:has([data-pair]) textarea {
+  min-width: 0;
+}
+@media (max-width: 359px) {
+  .entry-editor .form-grid > label[data-pair] {
+    font-size: 13px;
+  }
+  .entry-editor .form-grid > select[data-pair] {
+    padding-inline: 6px;
+  }
+}
