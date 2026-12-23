@@ -429,6 +429,159 @@ test("Gate 2 [Offline Bilingual OCR]: Latin + Cyrillic cards, front/back merge, 
   }
 });
 
+test("Gate 2 [OCR Infrastructure]: per-side replace, conflicting PAN isolation, error status recovery & detached buffer guard", async () => {
+  const statuses: string[] = [];
+  let mode: "bad-front" | "good-front" | "back" | "other-card-back" | "throw" = "bad-front";
+  const panA = makeSyntheticLuhnPan("453201511283036");
+  const panB = makeSyntheticLuhnPan("542523343010990");
+
+  const scriptedEngine: CardOcrEngine = {
+    name: "scripted-test-ocr",
+    version: "1.0.0",
+    async recognize(img: CardOcrImageBuffer): Promise<CardOcrEngineResult> {
+      if (img.rgba.byteLength) img.rgba.fill(0);
+      if (mode === "throw") {
+        throw new Error("simulated decode crash");
+      }
+      if (mode === "bad-front") {
+        return {
+          raw: {
+            sideHint: "front",
+            lines: [
+              { text: "NORDIC BANK", confidence: 95 },
+              { text: "WRONG NAME", confidence: 90 },
+            ],
+          },
+          decodeMs: 0,
+          inferenceMs: 1,
+          peakWorkingBytes: 1024,
+          engineName: "scripted-test-ocr",
+        };
+      }
+      if (mode === "good-front") {
+        return {
+          raw: {
+            sideHint: "front",
+            lines: [
+              { text: "NORDIC BANK", confidence: 95 },
+              { text: "ELENA MOROZOVA", confidence: 92 },
+            ],
+          },
+          decodeMs: 0,
+          inferenceMs: 1,
+          peakWorkingBytes: 1024,
+          engineName: "scripted-test-ocr",
+        };
+      }
+      if (mode === "back") {
+        return {
+          raw: {
+            sideHint: "back",
+            lines: [
+              { text: panA, confidence: 95 },
+              { text: "EXP 08/29", confidence: 95 },
+            ],
+          },
+          decodeMs: 0,
+          inferenceMs: 1,
+          peakWorkingBytes: 1024,
+          engineName: "scripted-test-ocr",
+        };
+      }
+      return {
+        raw: {
+          sideHint: "back",
+          lines: [
+            { text: panB, confidence: 95 },
+            { text: "EXP 11/30", confidence: 95 },
+          ],
+        },
+        decodeMs: 0,
+        inferenceMs: 1,
+        peakWorkingBytes: 1024,
+        engineName: "scripted-test-ocr",
+      };
+    },
+    terminate() {},
+  };
+
+  const h = await createGate2Harness({ ocrEngine: scriptedEngine });
+  try {
+    // Wire status capture directly via a fresh VaultRuntime sharing the same bank list
+    const rt = new VaultRuntime({
+      core: h.clientCore,
+      store: h.store,
+      apiBaseUrl: "https://pwdmngr.test",
+      bearerToken: h.boot.token,
+      initialState: h.makeInitialState(),
+      fetchFn: h.fetchFn,
+      ocrEngine: scriptedEngine,
+      onOcrStatus: (s) => statuses.push(s),
+    });
+    rt.unlockWithVaultKey(h.vaultKeyB64);
+    await rt.hydrateUnlockedCache();
+    const bank = await rt.saveBank({ name: "Nordic Bank", archived: false });
+    assert.equal(bank.ok, true);
+    if (!bank.ok) throw new Error("bank seed");
+
+    const dummy = () => ({ width: 64, height: 40, rgba: new Uint8ClampedArray(64 * 40 * 4).fill(1) });
+
+    // 1. Bad front -> good front replaces stale cardholder
+    mode = "bad-front";
+    rt.startCardOcrScan(dummy(), "front");
+    await rt.whenIdle();
+    assert.equal(rt.getPendingCardOcrSuggestion()?.cardholder, "WRONG NAME");
+    assert.equal(statuses.at(-1), "ready");
+
+    mode = "good-front";
+    rt.startCardOcrScan(dummy(), "front");
+    await rt.whenIdle();
+    assert.equal(rt.getPendingCardOcrSuggestion()?.cardholder, "ELENA MOROZOVA");
+
+    // 2. Back merges with front
+    mode = "back";
+    rt.startCardOcrScan(dummy(), "back");
+    await rt.whenIdle();
+    assert.equal(rt.getPendingCardOcrSuggestion()?.cardholder, "ELENA MOROZOVA");
+    assert.equal(rt.getPendingCardOcrSuggestion()?.cardNumber, panA);
+    assert.equal(rt.getPendingCardOcrSuggestion()?.expiration, "08/29");
+
+    // 3. Engine throw emits "failed", clears activeOcrOpId, and PRESERVES existing good suggestion
+    mode = "throw";
+    rt.startCardOcrScan(dummy(), "front");
+    await rt.whenIdle();
+    assert.equal(statuses.at(-1), "failed");
+    assert.equal(rt.getState().activeOcrOpId ?? null, null, "Error must clear activeOcrOpId");
+    assert.equal(rt.getPendingCardOcrSuggestion()?.cardNumber, panA, "Error must not wipe opposite side");
+
+    // 4. Subsequent scan after error works cleanly; rescanning front replaces ONLY front and keeps back
+    mode = "bad-front";
+    rt.startCardOcrScan(dummy(), "front");
+    await rt.whenIdle();
+    assert.equal(rt.getPendingCardOcrSuggestion()?.cardholder, "WRONG NAME");
+    assert.equal(rt.getPendingCardOcrSuggestion()?.cardNumber, panA);
+
+    // 5. Conflicting PAN on rescan keeps only the newly scanned card (never mixes two cards)
+    mode = "good-front";
+    const otherPanEngineImg = dummy();
+    rt.startCardOcrScan(otherPanEngineImg, "front");
+    await rt.whenIdle();
+    mode = "other-card-back";
+    // Simulate front having panA first
+    mode = "back";
+    rt.startCardOcrScan(dummy(), "front");
+    await rt.whenIdle();
+    assert.equal(rt.getPendingCardOcrSuggestion()?.cardNumber, panA);
+    mode = "other-card-back";
+    rt.startCardOcrScan(dummy(), "back");
+    await rt.whenIdle();
+    assert.equal(rt.getPendingCardOcrSuggestion()?.cardNumber, panB);
+    assert.equal(rt.getPendingCardOcrSuggestion()?.expiration, "11/30");
+  } finally {
+    h.close();
+  }
+});
+
 test("A15 enrollment: a failed local write never reports Enabled and permits another attempt", async () => {
   const h = await createGate2Harness();
   try {

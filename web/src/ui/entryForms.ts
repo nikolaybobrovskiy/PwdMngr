@@ -431,6 +431,7 @@ export interface EntryEditorHandle {
   maskAllSecrets(): void;
   applyGeneratedPassword(password: string): void;
   showCardOcrSuggestion(suggestion: card_ocr_CardOcrSuggestion | null, note?: string): void;
+  showCardOcrStatus?(status: "idle" | "running" | "ready" | "empty" | "failed" | "cancelled"): void;
   getCurrentDraft(): vault_domain_DraftPayload;
   /** Disable editing/saving while a save is actually pending; call with false to allow retry. */
   setSaving(busy: boolean, retry?: boolean): void;
@@ -1035,7 +1036,32 @@ export function renderEntryEditor(opts: {
       }
     },
     showCardOcrSuggestion(suggestion, note) {
+      if (ocrBannerEl) ocrBannerEl.removeAttribute("role");
       renderOcrSuggestionBanner(suggestion, note);
+    },
+    showCardOcrStatus(status) {
+      if (!ocrBannerEl) return;
+      if (status === "running") {
+        ocrBannerEl.hidden = false;
+        ocrBannerEl.setAttribute("role", "status");
+        ocrBannerEl.replaceChildren(el("p", { className: "muted", text: t("ocrScanning") }));
+      } else if (status === "failed") {
+        // Keep any surviving opposite-side suggestion & its Apply button visible alongside the error.
+        if (latestOcrSuggestion) {
+          renderOcrSuggestionBanner(latestOcrSuggestion);
+        } else {
+          ocrBannerEl.replaceChildren();
+        }
+        ocrBannerEl.hidden = false;
+        ocrBannerEl.setAttribute("role", "alert");
+        const err = el("p", { className: "muted", text: t("ocrFailed") });
+        ocrBannerEl.prepend(err);
+      } else if (status === "cancelled" || status === "idle") {
+        ocrBannerEl.removeAttribute("role");
+        renderOcrSuggestionBanner(null);
+      } else {
+        ocrBannerEl.removeAttribute("role");
+      }
     },
     getCurrentDraft() {
       return draft;

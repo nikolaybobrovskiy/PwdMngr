@@ -66,7 +66,7 @@ export function openCardCamera(
     if (video.paused || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return fail();
     capture.disabled = true;
     try {
-      const { buffer } = await decodeImageSourceToTransientRgba(video);
+      const { buffer } = await decodeImageSourceToTransientRgba(video, 1280, 1_500_000);
       try {
         if (current()) submit(buffer);
       } finally {
@@ -79,7 +79,14 @@ export function openCardCamera(
 
   const start = async () => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "environment",
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
+        audio: false,
+      });
       guard.registerStream(stream);
       if (!current()) {
         guard.stopAll();

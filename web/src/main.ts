@@ -1597,13 +1597,19 @@ function openEditor(
     },
     onOpenPasswordGenerator: () => pwGenDialog.open(),
     onScanCardPhoto: async (file, sideHint) => {
+      const editor = activeEditorHandle;
       const startedEpoch = currentSessionEpoch;
       try {
-        const { buffer } = await decodeImageSourceToTransientRgba(file);
-        // B12: Accept selected photo ONLY if vault stayed unlocked across the exact same session epoch!
-        if (!cameraGuard.canAcceptSelectedPhoto(startedEpoch, currentSessionEpoch, isUnlocked)) {
-          buffer.rgba.fill(0);
-          bannerEl.textContent = i18n.t("err_ocr_photo_rejected_locked");
+        const { buffer } = await decodeImageSourceToTransientRgba(file, 1280, 1_500_000);
+        // B12: Accept selected photo ONLY if vault stayed unlocked on the same editor and session epoch!
+        if (
+          editor !== activeEditorHandle ||
+          !cameraGuard.canAcceptSelectedPhoto(startedEpoch, currentSessionEpoch, isUnlocked)
+        ) {
+          if (buffer.rgba.byteLength) buffer.rgba.fill(0);
+          if (editor === activeEditorHandle) {
+            bannerEl.textContent = i18n.t("err_ocr_photo_rejected_locked");
+          }
           return;
         }
         const transferCopy = new Uint8ClampedArray(buffer.rgba.length);
@@ -1621,7 +1627,9 @@ function openEditor(
           [transferBuf],
         );
       } catch {
-        bannerEl.textContent = i18n.t("ocrNoMatchNote");
+        if (editor === activeEditorHandle) {
+          activeEditorHandle?.showCardOcrStatus?.("failed");
+        }
       }
     },
     onScanCardCamera:
@@ -1815,6 +1823,11 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   if (msg.type === "card_ocr_suggestion") {
     const note = msg.metrics ? `${msg.metrics.inferenceMs}ms` : undefined;
     activeEditorHandle?.showCardOcrSuggestion(msg.suggestion, note);
+    return;
+  }
+
+  if (msg.type === "card_ocr_status") {
+    activeEditorHandle?.showCardOcrStatus?.(msg.status);
     return;
   }
 

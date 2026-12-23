@@ -29,6 +29,7 @@ import {
   type vault_domain_LockTimerPolicy,
   type vault_domain_SignOutCheckResult,
 } from "../../../generated/ak0/ClientCore/ClientCore.ts";
+import { DisposableWorkerCardOcrEngine } from "../adapters/cardOcr.ts";
 import { IdbAccountStore, type BackupReminderMeta, type UnlockProfile } from "../adapters/idb.ts";
 import { deriveArgon2idDisposable } from "../adapters/kdf.ts";
 import {
@@ -334,6 +335,10 @@ export type WorkerMessage =
       readonly type: "card_ocr_suggestion";
       readonly suggestion: card_ocr_CardOcrSuggestion | null;
       readonly metrics?: { readonly inferenceMs: number; readonly peakWorkingBytes: number; readonly engineName: string };
+    }
+  | {
+      readonly type: "card_ocr_status";
+      readonly status: "idle" | "running" | "ready" | "empty" | "failed" | "cancelled";
     }
   | {
       readonly type: "device_auth_enroll_challenge";
@@ -691,6 +696,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         apiBaseUrl,
         bearerToken: regBody.token,
         initialState,
+        ocrEngine: new DisposableWorkerCardOcrEngine(),
         onStateChange: () => postSnapshot(),
         onNotify: () => postSnapshot(),
         onOcrSuggestion: (suggestion, metrics) => {
@@ -699,6 +705,9 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
             suggestion,
             ...(metrics ? { metrics } : {}),
           } satisfies WorkerMessage);
+        },
+        onOcrStatus: (status) => {
+          self.postMessage({ type: "card_ocr_status", status } satisfies WorkerMessage);
         },
       });
       runtime.localKdfSaltB64 = saltRes.value;
@@ -874,6 +883,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         bearerToken: loginBody.token,
         initialState,
         initialPendingSignature: meta.pendingOp?.signature ?? null,
+        ocrEngine: new DisposableWorkerCardOcrEngine(),
         onStateChange: () => postSnapshot(),
         onNotify: () => postSnapshot(),
         onOcrSuggestion: (suggestion, metrics) => {
@@ -882,6 +892,9 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
             suggestion,
             ...(metrics ? { metrics } : {}),
           } satisfies WorkerMessage);
+        },
+        onOcrStatus: (status) => {
+          self.postMessage({ type: "card_ocr_status", status } satisfies WorkerMessage);
         },
       });
       // B1: gate BEFORE publishing the runtime so no intermediate state reaches the UI.
@@ -1006,6 +1019,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         bearerToken: cmd.bearerToken,
         initialState,
         initialPendingSignature: meta.pendingOp?.signature ?? null,
+        ocrEngine: new DisposableWorkerCardOcrEngine(),
         onStateChange: () => postSnapshot(),
         onNotify: () => postSnapshot(),
         onOcrSuggestion: (suggestion, metrics) => {
@@ -1014,6 +1028,9 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
             suggestion,
             ...(metrics ? { metrics } : {}),
           } satisfies WorkerMessage);
+        },
+        onOcrStatus: (status) => {
+          self.postMessage({ type: "card_ocr_status", status } satisfies WorkerMessage);
         },
       });
       runtime.setOnline(cmd.online ?? (self.navigator?.onLine !== false));
@@ -1541,7 +1558,6 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       case "card_ocr_scan": {
         const rgba = new Uint8ClampedArray(cmd.rgbaBuffer);
         runtime.startCardOcrScan({ width: cmd.width, height: cmd.height, rgba }, cmd.sideHint);
-        await runtime.whenIdle();
         return;
       }
 

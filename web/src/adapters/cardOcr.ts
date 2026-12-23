@@ -552,8 +552,8 @@ export function recognizeCardImageSync(
       engineName: "pwdmngr-offline-bilingual-ocr-v1",
     };
   } finally {
-    // B12 / Privacy: ALWAYS zeroize raw card pixels immediately after OCR or abort!
-    rgba.fill(0);
+    // B12 / Privacy: ALWAYS zeroize raw card pixels immediately after OCR or abort (guard detached buffers).
+    if (rgba.byteLength) rgba.fill(0);
   }
 }
 
@@ -582,82 +582,119 @@ export class InProcessOfflineCardOcrEngine implements CardOcrEngine {
  *   so zero OCR memory or card pixels remain resident!
  */
 export class DisposableWorkerCardOcrEngine implements CardOcrEngine {
-  public readonly name = "pwdmngr-offline-bilingual-ocr-worker";
-  public readonly version = "1.0.0";
+  public readonly name = "tesseract-7.0.0-eng+rus-wasm";
+  public readonly version = "7.0.0";
   private activeWorker: Worker | null = null;
+  private activeReject: ((reason?: unknown) => void) | null = null;
 
   async recognize(image: CardOcrImageBuffer, opts?: CardOcrEngineOptions): Promise<CardOcrEngineResult> {
     if (opts?.signal?.aborted) {
-      image.rgba.fill(0);
+      if (image.rgba.byteLength) image.rgba.fill(0);
       throw new DOMException("OCR aborted", "AbortError");
     }
     if (typeof Worker === "undefined") {
-      return recognizeCardImageSync(image, opts);
+      if (image.rgba.byteLength) image.rgba.fill(0);
+      throw new Error("Web Worker unavailable for offline OCR");
     }
 
     this.terminate();
-    const worker = new Worker(new URL("../worker/ocrWorker.ts", import.meta.url), {
-      type: "module",
-    });
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL("../worker/ocrWorker.ts", import.meta.url), {
+        type: "module",
+      });
+    } catch (err) {
+      if (image.rgba.byteLength) image.rgba.fill(0);
+      throw err instanceof Error ? err : new Error("Failed to start OCR worker");
+    }
     this.activeWorker = worker;
 
     return new Promise<CardOcrEngineResult>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        settleReject(new Error("OCR timed out"));
+      }, 30_000);
       const cleanup = () => {
+        clearTimeout(timer);
         opts?.signal?.removeEventListener("abort", onAbort);
         if (this.activeWorker === worker) {
           this.activeWorker = null;
+          this.activeReject = null;
         }
         worker.terminate();
       };
-      const onAbort = () => {
+      const settleReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        reject(new DOMException("OCR aborted", "AbortError"));
+        reject(err);
       };
+      const onAbort = () => {
+        settleReject(new DOMException("OCR aborted", "AbortError"));
+      };
+      this.activeReject = settleReject;
       opts?.signal?.addEventListener("abort", onAbort, { once: true });
 
       worker.onmessage = (ev: MessageEvent<{ ok: boolean; result?: CardOcrEngineResult; error?: string }>) => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        if (ev.data.ok && ev.data.result) {
+        if (ev.data?.ok && ev.data.result) {
           resolve(ev.data.result);
         } else {
-          reject(new Error(ev.data.error ?? "OCR worker failed"));
+          reject(new Error(ev.data?.error ?? "OCR worker failed"));
         }
       };
+      worker.onmessageerror = () => {
+        settleReject(new Error("OCR worker message error"));
+      };
       worker.onerror = (err) => {
-        cleanup();
-        reject(new Error(err.message || "OCR worker error"));
+        settleReject(new Error(err.message || "OCR worker error"));
       };
 
-      // Copy into an isolated transferable buffer and wipe caller's view immediately
-      const owned = new Uint8ClampedArray(image.rgba);
-      image.rgba.fill(0);
-      worker.postMessage(
-        {
-          width: image.width,
-          height: image.height,
-          rgbaBuffer: owned.buffer,
-          sideHint: opts?.sideHint,
-        },
-        [owned.buffer],
-      );
+      try {
+        // Copy into an isolated transferable buffer and wipe caller's view immediately
+        const owned = new Uint8ClampedArray(image.rgba);
+        if (image.rgba.byteLength) image.rgba.fill(0);
+        worker.postMessage(
+          {
+            width: image.width,
+            height: image.height,
+            rgbaBuffer: owned.buffer,
+            sideHint: opts?.sideHint,
+          },
+          [owned.buffer],
+        );
+      } catch (err) {
+        if (image.rgba.byteLength) image.rgba.fill(0);
+        settleReject(err instanceof Error ? err : new Error("Failed to send image to OCR worker"));
+      }
     });
   }
 
   terminate(): void {
+    const reject = this.activeReject;
+    this.activeReject = null;
     if (this.activeWorker) {
-      this.activeWorker.terminate();
+      const worker = this.activeWorker;
       this.activeWorker = null;
+      worker.terminate();
+    }
+    if (reject) {
+      reject(new DOMException("OCR terminated", "AbortError"));
     }
   }
 }
 
 /**
  * Decode a browser File/Blob or Video frame into a transient RGBA CardOcrImageBuffer
- * scaled to maxWidth <= 640px for bounded mobile RAM, then immediately releases the canvas.
+ * constrained by BOTH maxWidth and maxPixels (never upscaling small inputs),
+ * then immediately releases the canvas and ImageBitmap.
  */
 export async function decodeImageSourceToTransientRgba(
   source: Blob | HTMLVideoElement | HTMLCanvasElement,
-  maxWidth = 640,
+  maxWidth = 1280,
+  maxPixels = 1_500_000,
 ): Promise<{ readonly buffer: CardOcrImageBuffer; readonly decodeMs: number }> {
   const t0 = performance.now();
   let bitmap: ImageBitmap | null = null;
@@ -686,7 +723,10 @@ export async function decodeImageSourceToTransientRgba(
     drawable = bitmap;
   }
 
-  const scale = srcW > maxWidth ? maxWidth / srcW : 1;
+  const widthScale = srcW > maxWidth ? maxWidth / srcW : 1;
+  const area = srcW * srcH;
+  const areaScale = area > maxPixels ? Math.sqrt(maxPixels / area) : 1;
+  const scale = Math.min(1, widthScale, areaScale);
   const w = Math.max(32, Math.round(srcW * scale));
   const h = Math.max(20, Math.round(srcH * scale));
   const canvas = document.createElement("canvas");

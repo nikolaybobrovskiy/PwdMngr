@@ -1326,7 +1326,8 @@ async def run_e2e(
                 "Real browser offline OCR suggestion banner rendered",
                 """(() => {
                     const b = document.querySelector('.ocr-suggestion-banner');
-                    return (b && !b.hidden) ? b.textContent.trim() : '';
+                    const txt = (b && !b.hidden) ? b.textContent.trim() : '';
+                    return (txt && txt !== 'Recognizing card text…') ? txt : '';
                 })()""",
                 timeout_sec=15.0,
             )

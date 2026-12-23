@@ -125,8 +125,11 @@ export interface VaultRuntimeConfig {
     suggestion: card_ocr_CardOcrSuggestion | null,
     metrics?: { readonly inferenceMs: number; readonly peakWorkingBytes: number; readonly engineName: string },
   ) => void;
+  readonly onOcrStatus?: (status: CardOcrStatus) => void;
   readonly onDeviceAuthEnrollRequested?: (opId: number, epoch: number) => void;
 }
+
+export type CardOcrStatus = "idle" | "running" | "ready" | "empty" | "failed" | "cancelled";
 
 export interface RestoreStageInput {
   readonly entryId: string;
@@ -183,6 +186,7 @@ export class VaultRuntime {
     suggestion: card_ocr_CardOcrSuggestion | null,
     metrics?: { readonly inferenceMs: number; readonly peakWorkingBytes: number; readonly engineName: string },
   ) => void;
+  private readonly onOcrStatus?: (status: CardOcrStatus) => void;
   private readonly onDeviceAuthEnrollRequested?: (opId: number, epoch: number) => void;
 
   private state: ClientState;
@@ -244,7 +248,12 @@ export class VaultRuntime {
 
   // Gate 2 transient OCR state (strictly volatile in-memory; wiped on lock/hide/cancel/sign-out)
   private queuedOcrInput: { readonly image: CardOcrImageBuffer; readonly sideHint?: "front" | "back" } | null = null;
-  private readonly pendingRawOcrByOp = new Map<number, CardOcrEngineResult>();
+  private readonly pendingRawOcrByOp = new Map<number, { readonly result: CardOcrEngineResult; readonly side: "front" | "back" }>();
+  private readonly failedOcrOps = new Map<number, "front" | "back">();
+  private pendingOcrBySide: { front: card_ocr_CardOcrSuggestion | null; back: card_ocr_CardOcrSuggestion | null } = {
+    front: null,
+    back: null,
+  };
   private pendingCardOcrSuggestion: card_ocr_CardOcrSuggestion | null = null;
   private lastOcrMetrics: { readonly inferenceMs: number; readonly peakWorkingBytes: number; readonly engineName: string } | null = null;
   private pendingDeviceAuthEnrollOp: { readonly opId: number; readonly epoch: number } | null = null;
@@ -260,6 +269,7 @@ export class VaultRuntime {
     this.onNotify = config.onNotify;
     this.onStateChange = config.onStateChange;
     this.onOcrSuggestion = config.onOcrSuggestion;
+    this.onOcrStatus = config.onOcrStatus;
     this.onDeviceAuthEnrollRequested = config.onDeviceAuthEnrollRequested;
     // A persisted restore ticket survives restart, but an unlocked key never does.
     this.state = config.initialState.mode === "RestoreReadOnly"
@@ -285,10 +295,12 @@ export class VaultRuntime {
 
   private discardTransientOcrState(): void {
     if (this.queuedOcrInput) {
-      this.queuedOcrInput.image.rgba.fill(0);
+      if (this.queuedOcrInput.image.rgba.byteLength) this.queuedOcrInput.image.rgba.fill(0);
       this.queuedOcrInput = null;
     }
     this.pendingRawOcrByOp.clear();
+    this.failedOcrOps.clear();
+    this.pendingOcrBySide = { front: null, back: null };
     this.pendingCardOcrSuggestion = null;
     this.lastOcrMetrics = null;
     this.ocrEngine.terminate();
@@ -2229,13 +2241,13 @@ export class VaultRuntime {
   /** Submit a transient RGBA card image (front or back) for offline Latin+Cyrillic OCR via emit/receive. */
   startCardOcrScan(image: CardOcrImageBuffer, sideHint?: "front" | "back"): void {
     if (this.queuedOcrInput) {
-      this.queuedOcrInput.image.rgba.fill(0);
+      if (this.queuedOcrInput.image.rgba.byteLength) this.queuedOcrInput.image.rgba.fill(0);
     }
     this.queuedOcrInput = { image, sideHint };
     this.dispatch({ kind: "CardOcrRequested" });
     // If AK0 rejected the request (e.g. locked or read-only), wipe the transient image immediately!
     if (this.queuedOcrInput) {
-      this.queuedOcrInput.image.rgba.fill(0);
+      if (this.queuedOcrInput.image.rgba.byteLength) this.queuedOcrInput.image.rgba.fill(0);
       this.queuedOcrInput = null;
     }
   }
@@ -2243,13 +2255,16 @@ export class VaultRuntime {
   /** Cancel any in-flight OCR worker and discard unconfirmed suggestions immediately (B12/R7). */
   cancelCardOcrScan(): void {
     this.dispatch({ kind: "CardOcrCancelled" });
+    this.onOcrStatus?.("cancelled");
   }
 
   /** Discard unconfirmed OCR suggestions without cancelling vault edits. */
   clearCardOcrSuggestion(): void {
+    this.pendingOcrBySide = { front: null, back: null };
     this.pendingCardOcrSuggestion = null;
     this.lastOcrMetrics = null;
     this.onOcrSuggestion?.(null);
+    this.onOcrStatus?.("idle");
   }
 
   getPendingCardOcrSuggestion(): card_ocr_CardOcrSuggestion | null {
@@ -2609,57 +2624,111 @@ export class VaultRuntime {
           this.dispatch({ kind: "CardOcrCancelled" });
           return;
         }
+        const side: "front" | "back" = input.sideHint === "back" ? "back" : "front";
         const ac = new AbortController();
         this.activeOps.set(eff.opId, () => {
           ac.abort();
           this.ocrEngine.terminate();
-          input.image.rgba.fill(0);
+          if (input.image.rgba.byteLength) input.image.rgba.fill(0);
         });
+        this.onOcrStatus?.("running");
         this.track(
           (async () => {
+            let res: CardOcrEngineResult | null = null;
             try {
-              const res = await this.ocrEngine.recognize(input.image, {
+              res = await this.ocrEngine.recognize(input.image, {
                 sideHint: input.sideHint,
                 signal: ac.signal,
               });
+            } catch {
               this.activeOps.delete(eff.opId);
+              this.pendingRawOcrByOp.delete(eff.opId);
               if (ac.signal.aborted) return;
-              this.pendingRawOcrByOp.set(eff.opId, res);
+              // Free active_ocr_op_id in AK0, invalidate only the failed side, preserve opposite side.
+              this.failedOcrOps.set(eff.opId, side);
               this.dispatch({
                 kind: "CardOcrCompleted",
                 opId: eff.opId,
                 epoch: eff.epoch,
               });
-            } catch {
-              this.activeOps.delete(eff.opId);
-              this.pendingRawOcrByOp.delete(eff.opId);
+              return;
             } finally {
-              input.image.rgba.fill(0);
+              if (input.image.rgba.byteLength) input.image.rgba.fill(0);
             }
+            this.activeOps.delete(eff.opId);
+            if (ac.signal.aborted) return;
+            this.pendingRawOcrByOp.set(eff.opId, { result: res, side });
+            this.dispatch({
+              kind: "CardOcrCompleted",
+              opId: eff.opId,
+              epoch: eff.epoch,
+            });
           })(),
         );
         return;
       }
 
       case "AcceptCardOcrResult": {
-        const res = this.pendingRawOcrByOp.get(eff.opId);
+        const failedSide = this.failedOcrOps.get(eff.opId);
+        if (failedSide !== undefined) {
+          this.failedOcrOps.delete(eff.opId);
+          if (!this.vaultKeyB64) {
+            this.discardTransientOcrState();
+            this.onOcrSuggestion?.(null);
+            return;
+          }
+          // Invalidate ONLY the side that failed to rescan; keep opposite side if present.
+          this.pendingOcrBySide[failedSide] = null;
+          const remaining = this.pendingOcrBySide.front && this.pendingOcrBySide.back
+            ? this.core.mergeCardOcrSuggestions(this.pendingOcrBySide.front, this.pendingOcrBySide.back)
+            : (this.pendingOcrBySide.front ?? this.pendingOcrBySide.back ?? null);
+          this.pendingCardOcrSuggestion = remaining;
+          this.onOcrSuggestion?.(remaining, remaining ? (this.lastOcrMetrics ?? undefined) : undefined);
+          this.onOcrStatus?.("failed");
+          return;
+        }
+        const entry = this.pendingRawOcrByOp.get(eff.opId);
         this.pendingRawOcrByOp.delete(eff.opId);
-        if (!res || !this.vaultKeyB64) {
+        if (!entry || !this.vaultKeyB64) {
           this.discardTransientOcrState();
           this.onOcrSuggestion?.(null);
           return;
         }
+        const { result: res, side } = entry;
         const parsed = this.core.parseCardOcrSuggestions(res.raw, [...this.decryptedBanks.values()]);
-        const merged = this.pendingCardOcrSuggestion
-          ? this.core.mergeCardOcrSuggestions(this.pendingCardOcrSuggestion, parsed)
-          : parsed;
+        const otherSide: "front" | "back" = side === "front" ? "back" : "front";
+        const prevSame = this.pendingOcrBySide[side];
+        const other = this.pendingOcrBySide[otherSide];
+        // Replace ONLY the scanned side. If the PAN conflicts with either the previous same-side
+        // scan or the opposite side, drop the opposite side too so two cards are never mixed.
+        const panChanged = Boolean(
+          parsed.cardNumber &&
+            ((other?.cardNumber && parsed.cardNumber !== other.cardNumber) ||
+              (prevSame?.cardNumber && parsed.cardNumber !== prevSame.cardNumber)),
+        );
+        this.pendingOcrBySide[side] = parsed;
+        let merged: card_ocr_CardOcrSuggestion;
+        if (panChanged) {
+          this.pendingOcrBySide[otherSide] = null;
+          merged = parsed;
+        } else {
+          const front = this.pendingOcrBySide.front;
+          const back = this.pendingOcrBySide.back;
+          merged = front && back
+            ? this.core.mergeCardOcrSuggestions(front, back)
+            : (front ?? back ?? parsed);
+        }
         this.pendingCardOcrSuggestion = merged;
         this.lastOcrMetrics = {
           inferenceMs: res.inferenceMs,
           peakWorkingBytes: res.peakWorkingBytes,
           engineName: res.engineName,
         };
+        const hasAnyField = Boolean(
+          merged.bankId || merged.cardholder || merged.cardNumber || merged.expiration,
+        );
         this.onOcrSuggestion?.(merged, this.lastOcrMetrics);
+        this.onOcrStatus?.(hasAnyField ? "ready" : "empty");
         return;
       }
 
