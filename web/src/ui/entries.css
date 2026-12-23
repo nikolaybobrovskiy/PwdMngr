@@ -207,6 +207,41 @@ summary::-webkit-details-marker {
 .card-scan .ocr-suggestion-banner:empty {
   display: none;
 }
+.modal-dialog.card-camera[open] {
+  margin: auto;
+  width: min(100%, 34rem);
+  padding: var(--side);
+  border-radius: 24px;
+  max-height: calc(100dvh - var(--top) - var(--bottom));
+}
+.modal-dialog.card-camera[open]::before {
+  content: none;
+}
+.card-camera video {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  aspect-ratio: 640 / 404;
+  object-fit: cover;
+  border-radius: 14px;
+  background: #101413;
+}
+.card-camera [role="alert"] {
+  color: var(--danger);
+}
+@media (max-height: 520px) and (min-width: 540px) {
+  .modal-dialog.card-camera[open]:has(video) {
+    width: min(100%, 48rem);
+    max-width: 48rem;
+    grid-template-columns: minmax(0, 1fr) minmax(12rem, 0.65fr);
+    gap: 8px 16px;
+    padding-block: 12px;
+  }
+  .card-camera video {
+    grid-row: 1 / 5;
+    align-self: center;
+  }
+}
 .entry-editor .editor-dock,
 .entry-detail .entry-actions {
   padding-top: 18px;

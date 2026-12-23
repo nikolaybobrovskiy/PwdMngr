@@ -577,6 +577,8 @@ export async function decodeImageSourceToTransientRgba(
   let bitmap: ImageBitmap | null = null;
   let srcW = 0;
   let srcH = 0;
+  let left = 0;
+  let top = 0;
   let drawable: CanvasImageSource;
 
   if (typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement) {
@@ -584,8 +586,12 @@ export async function decodeImageSourceToTransientRgba(
     srcH = source.height;
     drawable = source;
   } else if (typeof HTMLVideoElement !== "undefined" && source instanceof HTMLVideoElement) {
-    srcW = source.videoWidth;
-    srcH = source.videoHeight;
+    // Match the centred object-fit: cover viewfinder, not the entire portrait feed.
+    const ratio = 640 / 404;
+    srcW = Math.min(source.videoWidth, source.videoHeight * ratio);
+    srcH = srcW / ratio;
+    left = (source.videoWidth - srcW) / 2;
+    top = (source.videoHeight - srcH) / 2;
     drawable = source;
   } else {
     bitmap = await createImageBitmap(source as Blob);
@@ -606,7 +612,7 @@ export async function decodeImageSourceToTransientRgba(
     throw new Error("Canvas 2D context unavailable");
   }
   try {
-    ctx.drawImage(drawable, 0, 0, w, h);
+    ctx.drawImage(drawable, left, top, srcW, srcH, 0, 0, w, h);
     const imgData = ctx.getImageData(0, 0, w, h);
     return {
       buffer: { width: w, height: h, rgba: imgData.data },

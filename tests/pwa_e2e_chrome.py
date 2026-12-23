@@ -461,6 +461,91 @@ async def check_ios_trial(cdp: CdpSession, unlock: Any) -> None:
     await reopen(False)
 
 
+async def check_card_camera(cdp: CdpSession) -> None:
+    # A portrait feed with the synthetic card centred in it. Never open a real camera.
+    await cdp.eval_js("""(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 640; canvas.height = 960;
+        const ctx = canvas.getContext('2d');
+        const draw = () => ctx.drawImage(window.syntheticCard, 0, 278);
+        draw();
+        const camera = window.testCamera = { scans: [], streams: [], clock: setInterval(draw, 50) };
+        const post = Worker.prototype.postMessage;
+        camera.restore = () => {
+            clearInterval(camera.clock);
+            camera.streams.forEach(s => s.getTracks().forEach(t => t.stop()));
+            Worker.prototype.postMessage = post;
+            delete navigator.mediaDevices.getUserMedia;
+            delete window.testCamera;
+        };
+        Worker.prototype.postMessage = function(cmd, ...args) {
+            if (cmd.type === 'card_ocr_scan') camera.scans.push([cmd.sideHint,cmd.width,cmd.height]);
+            return post.call(this, cmd, ...args);
+        };
+        Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {configurable:true, value:async opts => {
+            camera.videoOnly = opts.audio === false && opts.video.facingMode === 'environment';
+            if (camera.deny) throw new DOMException('private canary', 'NotAllowedError');
+            const stream = canvas.captureStream(20);
+            camera.streams.push(stream);
+            if (camera.hold) await new Promise(resolve => camera.release = resolve);
+            return stream;
+        }});
+        document.querySelector('.card-scan select').value = 'back';
+        press('Scan with camera');
+    })()""")
+    ready = """(() => {
+        const v = document.querySelector('dialog[open] video');
+        return visible(v) && v.srcObject === testCamera.streams.at(-1) && v.videoWidth === 640 &&
+            v.videoHeight === 960 && v.readyState >= 2 && !v.paused && v.playsInline && v.muted &&
+            !!document.querySelector('dialog[open] button.primary:enabled');
+    })()"""
+    stopped = "!document.querySelector('video') && testCamera.streams.every(s => !s.active)"
+    cancel = "document.querySelector('dialog[open] button:not(.primary)').click()"
+    try:
+        await wait_until(cdp, 'synthetic camera requested', 'testCamera.streams.length === 1')
+        await wait_until(cdp, 'preview or premature scan', f'testCamera.scans.length || {ready}')
+        assert await cdp.eval_js(ready), 'Camera opened but no live inline preview before OCR'
+        assert await cdp.eval_js("""(() => {
+            const video = document.querySelector('dialog[open] video');
+            const r = video.getBoundingClientRect();
+            return testCamera.videoOnly && !testCamera.scans.length && r.width >= 240 && r.height >= 140 &&
+                r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight &&
+                document.elementFromPoint(r.left+r.width/2,r.top+r.height/2) === video;
+        })()"""), 'Live camera must be visible and wait for explicit capture'
+        await cdp.eval_js(cancel)
+        assert await cdp.eval_js(stopped + ' && !testCamera.scans.length')
+        await cdp.eval_js("testCamera.hold = true; press('Scan with camera')")
+        await wait_until(cdp, 'pending camera permission', '!!testCamera.release')
+        await cdp.eval_js(cancel + "; testCamera.hold = false; press('Scan with camera')")
+        await wait_until(cdp, 'replacement preview', ready)
+        await cdp.eval_js('testCamera.release()')
+        await wait_until(cdp, 'late stream stopped without cancelling new stream',
+                         f'!testCamera.streams[1].active && !testCamera.scans.length && {ready}')
+        await cdp.eval_js("window.dispatchEvent(new Event('pagehide'))")
+        assert await cdp.eval_js(stopped + ' && !testCamera.scans.length')
+        await cdp.eval_js("press('Scan with camera')")
+        await wait_until(cdp, 'preview before app switch', ready)
+        await cdp.eval_js("""Object.defineProperty(document, 'visibilityState', {configurable:true, value:'hidden'});
+            document.dispatchEvent(new Event('visibilitychange'))""")
+        assert await cdp.eval_js(stopped + ' && !testCamera.scans.length')
+        await cdp.eval_js("delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange'))")
+        await wait_until(cdp, 'editor restored without reopening camera',
+                         stopped + " && document.querySelector('.privacy-curtain').hidden && visible(document.querySelector('.card-scan select'))")
+        await cdp.eval_js("testCamera.deny = true; press('Scan with camera')")
+        await wait_until(cdp, 'camera unavailable with manual fallback',
+                         "visible(document.querySelector('dialog[open] [role=alert]')) && !document.body.innerText.includes('private canary')")
+        await cdp.eval_js(cancel + "; testCamera.deny = false; press('Scan with camera')")
+        await wait_until(cdp, 'live preview after retry', ready)
+        await cdp.eval_js("document.querySelector('dialog[open] button.primary').click()")
+        await wait_until(cdp, 'one capture matching the visible crop, then release camera',
+                         stopped + " && JSON.stringify(testCamera.scans) === '[[\"back\",640,404]]'")
+        await wait_until(cdp, 'camera image produces masked offline suggestion',
+                         "document.querySelector('.ocr-suggestion-banner').innerText.includes('0366')")
+        await cdp.eval_js("press('Discard suggestions'); document.querySelector('.card-scan select').value = 'front'")
+    finally:
+        await cdp.eval_js('testCamera.restore()')
+
+
 async def run_e2e(
     browser: str = "chrome",
     backend: str = "node",
@@ -1218,6 +1303,15 @@ async def run_e2e(
                     ctx.fillText('VALID THRU 08/29', 36, 268);
                     ctx.font = 'bold 28px "Consolas", "Courier New", monospace';
                     ctx.fillText('ELENA MOROZOVA', 36, 350);
+                    window.syntheticCard = canvas;
+                })()"""
+            )
+            await check_card_camera(cdp)
+            report['cardCameraPreview'] = True
+            await cdp.eval_js(
+                """(async () => {
+                    const canvas = window.syntheticCard;
+                    delete window.syntheticCard;
                     const blob = await new Promise(res => canvas.toBlob(res, 'image/png'));
                     const file = new File([blob], 'synthetic-card.png', { type: 'image/png' });
                     const dt = new DataTransfer();

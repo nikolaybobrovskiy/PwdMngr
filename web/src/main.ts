@@ -24,6 +24,8 @@ import type {
   vault_domain_LockTimerPolicy,
 } from "../../generated/ak0/ClientCore/ClientCore.ts";
 import { decodeImageSourceToTransientRgba } from "./adapters/cardOcr.ts";
+import { openCardCamera } from "./ui/cardCamera.ts";
+import { entryTranslator } from "./ui/entryLabels.ts";
 import {
   WebAuthnPrfDeviceAuthProvider,
   type DeviceAuthEnvironmentProbe,
@@ -77,6 +79,8 @@ if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
 
 const profileGuard = new SingleAccountProfileGuard();
 const cameraGuard = new CameraSafetyGuard();
+let closeCardCamera: (() => void) | null = null;
+window.addEventListener("pagehide", () => closeCardCamera?.());
 const deviceAuthProvider = new WebAuthnPrfDeviceAuthProvider();
 let deviceAuthProbe: DeviceAuthEnvironmentProbe = {
   supported: false,
@@ -1006,6 +1010,7 @@ function commitDraft(draft: vault_domain_DraftPayload,
 }
 
 function clearWorkspace(): void {
+  closeCardCamera?.();
   closeAccess();
   copy.reset();
   dismissCopyToast();
@@ -1055,7 +1060,6 @@ function resetLockedView(): void {
   picker.close();
   filterSheet.close();
   pwGenDialog.closeAndDiscard();
-  cameraGuard.stopAll();
   pendingNewEntryType = null;
   loaded = false;
   savedScroll = 0;
@@ -1075,6 +1079,7 @@ function resetLockedView(): void {
 }
 
 function maskVisibleSecretsOnly(): void {
+  closeCardCamera?.();
   copy.reset();
   dismissCopyToast();
   if (detailRefresh) {
@@ -1097,7 +1102,6 @@ function maskVisibleSecretsOnly(): void {
   activeDetailHandle?.maskAllSecrets();
   activeEditorHandle?.maskAllSecrets();
   pwGenDialog.closeAndDiscard();
-  cameraGuard.stopAll();
   activeDeviceAuthAbort?.abort();
   activeDeviceAuthAbort = null;
   send({ type: "card_ocr_cancel" });
@@ -1622,48 +1626,16 @@ function openEditor(
     },
     onScanCardCamera:
       typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia)
-        ? async (sideHint) => {
-            if (!navigator.mediaDevices?.getUserMedia) {
-              bannerEl.textContent = i18n.t("ocrNoMatchNote");
-              return;
-            }
+        ? (sideHint) => {
+            const editor = activeEditorHandle;
             const startedEpoch = currentSessionEpoch;
-            try {
-              const stream = await navigator.mediaDevices.getUserMedia({
-                video: { facingMode: "environment" },
-                audio: false,
-              });
-              cameraGuard.registerStream(stream);
-              const video = document.createElement("video");
-              video.srcObject = stream;
-              video.muted = true;
-              await video.play();
-              const { buffer } = await decodeImageSourceToTransientRgba(video);
-              video.pause();
-              video.srcObject = null;
-              cameraGuard.stopAll();
-              if (!cameraGuard.canAcceptSelectedPhoto(startedEpoch, currentSessionEpoch, isUnlocked)) {
-                buffer.rgba.fill(0);
-                bannerEl.textContent = i18n.t("err_ocr_photo_rejected_locked");
-                return;
-              }
-              const transferCopy = new Uint8ClampedArray(buffer.rgba.length);
-              transferCopy.set(buffer.rgba);
-              const transferBuf = transferCopy.buffer;
-              buffer.rgba.fill(0);
-              send(
-                {
-                  type: "card_ocr_scan",
-                  width: buffer.width,
-                  height: buffer.height,
-                  rgbaBuffer: transferBuf,
-                  sideHint,
-                },
-                [transferBuf],
-              );
-            } catch {
-              cameraGuard.stopAll();
-            }
+            const current = () => editor === activeEditorHandle && currentMode === "Unlocked" &&
+              privacyCurtain.hidden && cameraGuard.canAcceptSelectedPhoto(startedEpoch, currentSessionEpoch, isUnlocked);
+            if (!editor || closeCardCamera || !current() || document.visibilityState !== "visible") return;
+            closeCardCamera = openCardCamera(entryTranslator(i18n), sideHint, current, ({ width, height, rgba }) => {
+              const rgbaBuffer = rgba.buffer as ArrayBuffer;
+              send({ type: "card_ocr_scan", width, height, rgbaBuffer, sideHint }, [rgbaBuffer]);
+            }, () => { closeCardCamera = null; });
           }
         : undefined,
     onDiscardCardOcr: () => {
@@ -2179,6 +2151,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       authInFlight = false;
     }
     currentMode = msg.state.mode;
+    if (!msg.unlocked || currentMode !== "Unlocked" || currentSessionEpoch !== msg.state.sessionEpoch) closeCardCamera?.();
     if (detailRefresh && (currentSessionEpoch !== msg.state.sessionEpoch || detailRefresh.generation !== msg.state.generation ||
         currentMode !== "Unlocked" || !msg.unlocked)) clearWorkspace();
     if (mutation?.type === "set_favorite" && (mutation.epoch !== msg.state.sessionEpoch ||
