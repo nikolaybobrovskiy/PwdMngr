@@ -38,27 +38,48 @@
 .editor-status[data-state="failed"] {
   color: var(--danger);
 }
-.form-grid,
-.editor-extras[open] {
+.form-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   align-items: start;
 }
-.entry-editor .form-grid > :is(label, .row, textarea, select, input),
-.editor-extras > * {
+.entry-editor .editor-extras[open] {
+  display: block;
+}
+/* Separate rule so browsers without ::details-content do not discard [open]. */
+.entry-editor .editor-extras[open]::details-content {
+  display: block;
+}
+.entry-editor .form-grid > :where(label, .row, textarea, select, input),
+.editor-extras > :where(*) {
   min-width: 0;
   width: 100%;
   margin: 0;
 }
-.entry-editor .form-grid label:not(.checkbox-row) {
+.entry-editor .form-grid label:not(.checkbox-row),
+.entry-editor .editor-extras label:not(.checkbox-row) {
   font-size: 15px;
   font-weight: 500;
   line-height: 20px;
 }
-.entry-editor .form-grid :is(.row, textarea, select, input) + label:not(.checkbox-row),
-.form-grid .checkbox-row + label {
+/* Uniform vertical rhythm: 8px between label and control, 18px between control and next field label.
+   Using :where() above prevents .row specificity from overriding .checkbox-row / .domain-suggestion.
+   Inside <details.editor-extras>, explicit block margins avoid Chrome's ::details-content grid break
+   and stay identical across Safari/iOS WebKit without double-spacing. */
+.entry-editor .form-grid > :not(label, summary) + label:not(.checkbox-row),
+.entry-editor .form-grid > .checkbox-row + label:not(.checkbox-row) {
   margin-top: 10px;
+}
+.entry-editor .editor-extras > label:not(.checkbox-row) {
+  display: block;
+  margin-bottom: 8px;
+}
+.entry-editor .editor-extras > summary + label:not(.checkbox-row) {
+  margin-top: 4px;
+}
+.entry-editor .editor-extras > :not(label, summary) + label:not(.checkbox-row) {
+  margin-top: 18px;
 }
 .entry-editor .form-grid :is(input:not([type="checkbox"], [type="range"]), select, textarea) {
   width: 100%;
@@ -532,7 +553,7 @@ summary::-webkit-details-marker {
 .entry-editor .form-grid:has(> [data-pair]) {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   column-gap: 12px;
-  row-gap: 7px;
+  row-gap: 8px;
   grid-auto-flow: row dense;
 }
 .form-grid:has(> [data-pair]) > :not([data-pair]) {
@@ -545,7 +566,6 @@ summary::-webkit-details-marker {
   grid-column: 2;
 }
 .entry-editor .form-grid > label[data-pair] {
-  margin-top: 10px;
   font-size: 14px;
   align-self: end;
 }
