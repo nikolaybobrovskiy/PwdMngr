@@ -143,7 +143,7 @@ export function renderBackupRestorePanel(opts: {
   openVerifyBtn.dataset.icon = "SimpleNote";
   openRestoreBtn.dataset.icon = "clock";
   openVerifyBtn.append(el("small", { text: t("Leaves your vault unchanged", "Не меняет записи") }));
-  openRestoreBtn.append(el("small", { text: t("Replaces entries and banks", "Заменит записи и банки") }));
+  openRestoreBtn.append(el("small", { text: t("Replaces entries, banks and tags", "Заменит записи, банки и метки") }));
   const homeNote = note("home-note", "banner-warn");
   const homeActions = el("div", { className: "backup-actions" });
   homeActions.append(createBtn, openVerifyBtn, openRestoreBtn);
@@ -163,8 +163,8 @@ export function renderBackupRestorePanel(opts: {
   formatActions.append(encChoice, plainChoice);
   format.append(
     el("p", { className: "muted", text: t(
-      "The file contains saved entries and banks of this device, including unsent saved edits; not drafts, sign-in data or device permissions.",
-      "Файл содержит сохранённые записи и банки этого устройства, включая неотправленные сохранённые изменения; без черновиков, данных входа и разрешений устройств.",
+      "The file contains saved entries, banks and tags of this device, including unsent saved edits; not drafts, sign-in data or device permissions.",
+      "Файл содержит сохранённые записи, банки и метки этого устройства, включая неотправленные сохранённые изменения; без черновиков, данных входа и разрешений устройств.",
     ) }),
     formatActions,
     formatBack,
@@ -582,8 +582,8 @@ export function renderBackupRestorePanel(opts: {
     );
     restoreWarn.replaceChildren(
       el("p", { text: t(
-        "Entries and banks are replaced by the file on all devices, not merged.",
-        "Записи и банки заменятся содержимым файла на всех устройствах, без объединения.",
+        "Entries, banks and tags are replaced by the file on all devices, not merged.",
+        "Записи, банки и метки заменятся содержимым файла на всех устройствах, без объединения.",
       ) }),
       el("p", { text: t(
         `Drafts (${count(opts.draftCount)}) and unsent changes (${count(opts.pendingCount)}) on this device will be lost, as well as on other devices.`,

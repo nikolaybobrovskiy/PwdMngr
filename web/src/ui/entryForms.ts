@@ -17,6 +17,7 @@ import {
   localizedEntryType,
   type EntryLocaleSource,
 } from "./entryLabels.ts";
+import { createTagStrip, type TagAccess } from "./tags.ts";
 
 /**
  * Thin DOM helpers for all 7 vault entry types, masked detail view with Copy/Reveal,
@@ -201,6 +202,8 @@ export function extractDetailFields(
 }
 
 export interface DetailViewHandle {
+  setTagIds(ids: readonly string[]): void;
+  refreshTags(): void;
   readonly element: HTMLElement;
   maskAllSecrets(): void;
   setFavorite(value: boolean): void;
@@ -263,6 +266,8 @@ export function renderEntryDetailView(opts: {
   readonly hasDraft: boolean;
   readonly readOnly: boolean;
   readonly onFavorite: (value: boolean) => void;
+  readonly tags?: TagAccess;
+  readonly onTags?: (ids: readonly string[]) => void;
   readonly onEdit: (favorite: boolean) => void;
   /** Called only after the user confirms the single inline deletion warning. */
   readonly onDelete: (favorite: boolean) => void;
@@ -341,6 +346,11 @@ export function renderEntryDetailView(opts: {
   closeBtn.dataset.icon = "back";
   header.append(titleBox, star);
   wrap.append(closeBtn, header);
+  const strip = opts.tags ? createTagStrip({
+    ids: opts.entry.payload.tagIds ?? [], tags: opts.tags, removable: false, readOnly: opts.readOnly,
+    onChange: ids => opts.onTags?.(ids), i18n: opts.i18n,
+  }) : null;
+  if (strip) wrap.append(strip.element);
   const card = opts.entry.payload.card;
   if (opts.entry.payload.entryType === "PaymentCard" && card) {
     const badge = el("div", { className: "card-preview" });
@@ -413,6 +423,8 @@ export function renderEntryDetailView(opts: {
   return {
     element: wrap,
     setFavorite,
+    setTagIds: ids => strip?.setIds(ids),
+    refreshTags: () => strip?.refresh(),
     maskAllSecrets() {
       for (const fn of maskCallbacks) fn();
     },
@@ -426,6 +438,7 @@ export function renderEntryDetailView(opts: {
 }
 
 export interface EntryEditorHandle {
+  refreshTags(): void;
   setDraftStatus(status: "pending" | "saved" | "failed"): void;
   readonly element: HTMLElement;
   maskAllSecrets(): void;
@@ -474,6 +487,7 @@ export function renderEntryEditor(opts: {
   readonly initialDraft: vault_domain_DraftPayload;
   readonly conflict: vault_domain_DraftConflictStatus;
   readonly selectableBanks: readonly vault_domain_BankChoice[];
+  readonly tags?: TagAccess;
   readonly onDraftChanged: (draft: vault_domain_DraftPayload) => void;
   readonly onSaveNormal: (draft: vault_domain_DraftPayload) => void;
   readonly onSaveAnywayOutdated: (draft: vault_domain_DraftPayload, currentServerVersion: number) => void;
@@ -1000,6 +1014,21 @@ export function renderEntryEditor(opts: {
     }
   }
 
+  const strip = opts.tags ? createTagStrip({
+    ids: draft.entry.tagIds ?? [], tags: opts.tags, removable: true, readOnly: false,
+    onChange: tagIds => {
+      if (saving) return;
+      draft = { ...draft, entry: { ...draft.entry, tagIds } };
+      strip?.setIds(tagIds);
+      emitChange();
+    },
+    i18n: opts.i18n,
+  }) : null;
+  if (strip) {
+    const field = el("div", { className: "tag-field" });
+    field.append(el("span", { text: ru ? "Метки" : "Tags" }), strip.element);
+    form.append(field);
+  }
   if (extras.children.length > 1) form.append(extras);
   wrap.append(form, errorEl);
 
@@ -1115,6 +1144,7 @@ export function renderEntryEditor(opts: {
   return {
     element: wrap,
     setDraftStatus,
+    refreshTags: () => strip?.refresh(),
     maskAllSecrets() {
       for (const m of maskers) m();
       renderOcrSuggestionBanner(null);
@@ -1160,6 +1190,7 @@ export function renderEntryEditor(opts: {
     setSaving(busy: boolean, retry = false) {
       saving = busy;
       for (const c of controls) c.disabled = busy;
+      strip?.setDisabled(busy);
       wrap.setAttribute("aria-busy", busy ? "true" : "false");
       if (saveBtn) saveBtn.textContent = busy ? t("saving") : retry ? t("retrySave") : saveLabel;
     },

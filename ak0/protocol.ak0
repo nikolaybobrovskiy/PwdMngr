@@ -8,6 +8,7 @@ export enum OpKind {
     UpsertEntry,
     DeleteEntry,
     UpsertBank,
+    UpsertTag,
 }
 
 @json(string_enum)
@@ -245,6 +246,7 @@ export fn op_kind_tag(kind: OpKind) -> string {
         OpKind::UpsertEntry => "entry",
         OpKind::DeleteEntry => "delete",
         OpKind::UpsertBank => "bank",
+        OpKind::UpsertTag => "tag",
     }
 }
 

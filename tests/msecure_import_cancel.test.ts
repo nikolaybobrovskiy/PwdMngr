@@ -282,3 +282,50 @@ test("mSecure import: defers sync until completion, links first-class banks, pre
   assert.equal(preview2.summary.newCount, 0);
   assert.equal(preview2.summary.newBankCount, 0);
 });
+
+test("mSecure import creates real tags once and still recognizes entries imported with a Tags line", async () => {
+  const { rt, core } = await createUnlockedRuntime();
+  const csv = [
+    "mSecure6 CSV export file",
+    'One,Login,"Work, dev",Note 1,Website|2|https://one.test,Username|7|u,Password|8|synthetic-1',
+    "Two,Login,work,,Website|2|https://two.test,Username|7|u,Password|8|synthetic-2",
+    "Old,Login,Work,Old note,Website|2|https://old.test,Username|7|u,Password|8|synthetic-3",
+  ].join("\n");
+  // What the previous version saved for the last row.
+  const encoded = core.validateAndEncodeVaultEntry({ schemaVersion: 1, entryType: "WebsiteLogin", title: "Old", favorite: false,
+    website: { url: "https://old.test", username: "u", email: "", password: "synthetic-3", notes: "Tags: Work\nOld note" } }, {}, null);
+  if (!encoded.ok) throw new Error(encoded.error);
+  rt.saveEntry(crypto.randomUUID(), "UpsertEntry", encoded.value);
+  await rt.whenIdle();
+  const preview = await rt.previewMsecureCsv(csv, "tags.csv");
+  if (!preview.ok) throw new Error(preview.code);
+  assert.equal(preview.summary.duplicateCount, 1);
+  const res = await rt.commitMsecureImport(preview.sessionId, preview.summary.candidates.map(c => c.id));
+  assert.deepEqual([res.ok, res.imported, res.skipped], [true, 2, 1]);
+  assert.deepEqual(rt.listTags().map(t => [t.name, t.count]), [["dev", 1], ["Work", 2]]);
+  const again = await rt.previewMsecureCsv(csv, "tags.csv");
+  assert.equal(again.ok && again.summary.duplicateCount, 3);
+});
+
+test("mSecure re-import recognizes a tagged passport that an earlier version saved as a secure note", async () => {
+  const { rt, core } = await createUnlockedRuntime();
+  const csv = [
+    "mSecure6 CSV export file",
+    "Old passport,Passport,Travel,,Number|0|4500 000001,Country|0|Russia",
+    "New passport,Passport,Travel,,Number|0|4500 000002,Country|0|Russia",
+  ].join("\n");
+  // Exactly what the previous version wrote for the first row.
+  const encoded = core.validateAndEncodeVaultEntry({ schemaVersion: 1, entryType: "SecureNote", title: "Old passport", favorite: false,
+    secureNote: { body: "Type: Passport\nTags: Travel\nNumber: 4500 000001\nCountry: Russia" } }, {}, null);
+  if (!encoded.ok) throw new Error(encoded.error);
+  rt.saveEntry(crypto.randomUUID(), "UpsertEntry", encoded.value);
+  await rt.whenIdle();
+  const preview = await rt.previewMsecureCsv(csv, "passports.csv");
+  if (!preview.ok) throw new Error(preview.code);
+  assert.deepEqual(preview.summary.candidates.map(c => c.status), ["duplicate", "new"]);
+  const res = await rt.commitMsecureImport(preview.sessionId, preview.summary.candidates.map(c => c.id));
+  assert.deepEqual([res.imported, res.skipped], [1, 1]);
+  const items = rt.searchVault().items;
+  assert.deepEqual(items.map(i => [i.title, i.entryType]), [["New passport", "Passport"], ["Old passport", "SecureNote"]]);
+  assert.equal(items[0]!.tagIds.length, 1);
+});

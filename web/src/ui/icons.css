@@ -1,5 +1,6 @@
 /* Penpot paths, rendered with the current text color in either theme. */
 :root {
+  --i-tag: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 3h7l10 10-8 8L3 11V4q0-1 1-1zM7.5 7.5h.1' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   --i-WebsiteLogin: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2a10 10 0 1 1 0 20 10 10 0 1 1 0-20M2 12h20M12 2c-6 5-6 15 0 20 6-5 6-15 0-20' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   --i-PaymentCard: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2ZM2 10h20M6 15h5' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   --i-Password: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M14 3a6 6 0 1 1-2 11l-3 3H6v3H2v-4l8-8q0-4 4-5ZM16 7h1' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
@@ -92,3 +93,4 @@
 [data-icon="scan"] { --glyph: var(--i-scan); }
 [data-icon="mail"] { --glyph: var(--i-mail); }
 [data-icon="warn"] { --glyph: var(--i-warn); }
+[data-icon="tag"] { --glyph: var(--i-tag); }

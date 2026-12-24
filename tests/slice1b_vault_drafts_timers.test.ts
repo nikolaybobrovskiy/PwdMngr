@@ -307,7 +307,7 @@ for (const kind of ["WebsiteLogin", "Password"] as const) {
       assert.equal(h.clientCore.validateVaultBackupPlaintext(JSON.stringify(invalid)).ok, false);
       const key = h.clientCore.generateNewVaultKey(), salt = h.clientCore.generateNewKdfSalt();
       if (!key.ok || !salt.ok) throw new Error("fixture initialization failed");
-      const enc = h.clientCore.exportVaultBackupEncrypted([await read()], [], 1, 0, 0, changes[2], key.value, salt.value, 32768, 3, 1);
+      const enc = h.clientCore.exportVaultBackupEncrypted([await read()], [], [], 1, 0, 0, changes[2], key.value, salt.value, 32768, 3, 1);
       if (!enc.ok) throw new Error("encrypted export failed");
       assert.ok(!enc.value.fileJson.includes(values[2]));
       const opened = h.clientCore.validateVaultBackupEncrypted(enc.value.fileJson, key.value);
@@ -1302,4 +1302,93 @@ test("Slice 1B: B12/R7 privacy curtain, camera stop, wall-clock idle/bg timers, 
   } finally {
     h.close();
   }
+});
+
+test("Tags: sync, any-match filter, rename, merge, delete and drafts across two devices", async () => {
+  const h = await createTestHarness();
+  try {
+    const a = await h.bootstrapDevice("tags A");
+    const b = await h.bootstrapDevice("tags B", a.vaultKeyB64, a.accountId);
+    const sync = async () => {
+      for (const d of [a, b, a]) { d.rt.triggerSyncNow(); await d.rt.whenIdle(); }
+    };
+    const note = async (title: string) => {
+      const draft = makeDraft(h.clientCore, { schemaVersion: 1, entryType: "SimpleNote", title, favorite: false, simpleNote: { body: "x" } });
+      assert.ok((await a.rt.saveLocalDraft(draft)).ok);
+      const res = await a.rt.saveDraftEntry({ draft });
+      if (!res.ok) throw new Error("save failed");
+      return res.entryId;
+    };
+    const tag = async (name: string) => {
+      const res = await a.rt.saveTag({ name });
+      if (!res.ok) throw new Error(res.code);
+      return res.tagId;
+    };
+    const titles = (rt: typeof a.rt, tagFilter: string[]) => rt.searchVault({ tagFilter }).items.map(i => i.title);
+    const one = await note("One"), two = await note("Two"), three = await note("Three");
+    a.rt.setOnline(false);
+    const family = await tag("  Семья "), docs = await tag("Документы"), trips = await tag("Поездки");
+    assert.equal(await tag("семья"), family, "names differing only in case are one tag");
+    assert.deepEqual(await a.rt.saveTag({ name: "   " }), { ok: false, code: "tag_name_required" });
+    assert.ok((await a.rt.saveTag({ name: "Я".repeat(64) })).ok);
+    assert.deepEqual(await a.rt.saveTag({ name: "Ж".repeat(65) }), { ok: false, code: "tag_name_too_long" });
+    assert.ok((await a.rt.setEntryTags(one, [family, trips])).ok);
+    assert.ok((await a.rt.setEntryTags(two, [docs])).ok);
+    assert.deepEqual(titles(a.rt, [family, docs]), ["One", "Two"]);
+    assert.deepEqual(titles(a.rt, []), ["One", "Three", "Two"]);
+    const queued = (await a.store.readOutbox(50)).length;
+    assert.ok((await a.rt.setEntryTags(one, [trips, family])).ok);
+    assert.equal((await a.store.readOutbox(50)).length, queued, "the same tags must not enqueue a write");
+
+    a.rt.setOnline(true);
+    await sync();
+    assert.deepEqual(titles(b.rt, [docs, trips]), ["One", "Two"]);
+    assert.equal(b.rt.listTags().find(t => t.tagId === family)?.name, "Семья");
+
+    assert.ok((await b.rt.saveTag({ tagId: docs, name: "Бумаги" })).ok);
+    await sync();
+    assert.equal(a.rt.listTags().find(t => t.tagId === docs)?.name, "Бумаги");
+    assert.deepEqual(titles(a.rt, [docs]), ["Two"]);
+
+    // An open draft follows the tags chosen on the saved entry instead of undoing them later.
+    const saved = (await a.rt.openEntryDetail(three))!.entry;
+    const pending = makeDraft(h.clientCore, { ...saved.payload, title: "Three draft" }, { targetEntryId: three });
+    assert.ok((await a.rt.saveLocalDraft(pending)).ok);
+    assert.ok((await a.rt.setEntryTags(three, [trips])).ok);
+    assert.deepEqual((await a.rt.openEntryDetail(three))?.draft?.entry.tagIds, [trips]);
+
+    assert.deepEqual(await a.rt.saveTag({ tagId: trips, name: "СЕМЬЯ" }), { ok: false, code: "tag_name_taken" });
+    assert.deepEqual(await a.rt.saveTag({ tagId: trips, name: "СЕМЬЯ", merge: true }), { ok: true, tagId: family });
+    await sync();
+    assert.equal(b.rt.listTags().some(t => t.tagId === trips), false);
+    assert.deepEqual(titles(b.rt, [family]), ["One", "Three"]);
+    assert.deepEqual((await b.rt.openEntryDetail(one))?.entry.payload.tagIds, [family], "no duplicate after merging");
+    assert.deepEqual((await a.rt.openEntryDetail(three))?.draft?.entry.tagIds, [family]);
+
+    const backup = a.rt.exportPlaintextBackup({ freshAuthVerified: true, plaintextWarningAccepted: true });
+    if (!backup.ok) throw new Error(backup.code);
+    const valid = await a.rt.validateBackupOffline({ fileJson: backup.exported.fileJson });
+    if (!valid.ok) throw new Error(valid.code);
+    assert.ok(valid.backup.tags.some(t => t.tagId === family && t.name === "Семья"));
+    const old = JSON.parse(backup.exported.fileJson);
+    delete old.tags;
+    const before = await a.rt.validateBackupOffline({ fileJson: JSON.stringify(old) });
+    assert.ok(before.ok && before.backup.tags.length === 0, "files made before tags stay readable");
+
+    // Banks and tags share one record store; a tag must not block deleting an unused bank.
+    const bank = await a.rt.saveBank({ name: "Bank", archived: false });
+    if (!bank.ok) throw new Error(bank.code);
+    await sync();
+    const row = a.rt.listManagedBanks().find(x => x.bankId === bank.bankId)!;
+    assert.deepEqual(await a.rt.deleteBank(bank.bankId, row.changeSeq), { ok: true });
+
+    assert.ok((await b.rt.deleteTag(family)).ok);
+    await sync();
+    assert.equal(a.rt.listTags().some(t => t.tagId === family), false);
+    assert.equal(a.rt.searchVault().items.length, 3, "deleting a tag keeps its entries");
+    assert.equal(await a.rt.countUnreadableRecords(), 0);
+    a.rt.lock();
+    assert.deepEqual(a.rt.listTags(), []);
+    assert.deepEqual(await a.rt.saveTag({ name: "Locked" }), { ok: false, code: "vault_locked" });
+  } finally { h.close(); }
 });

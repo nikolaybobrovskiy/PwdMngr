@@ -29,7 +29,8 @@ test("mSecure CSV: handles mSecure6 header, Title|id, pipes in passwords, BOM, C
   // Double pipe unescaped to single pipe; raw single pipe beyond split 2 preserved; spaces NOT trimmed.
   assert.equal(login.website?.password, "  pa|ss|word!  ");
   assert.ok(login.website?.notes.includes("2FA Note: recovery-42"));
-  assert.ok(login.website?.notes.includes("Tags: work,dev"));
+  assert.deepEqual(parsed.candidates[0]!.tagNames, ["work", "dev"]);
+  assert.equal(login.website?.notes.includes("Tags:"), false);
   assert.ok(login.website?.notes.includes("Line 1\nLine 2"));
 
   const card = parsed.candidates[1]!.payload;
@@ -154,7 +155,9 @@ test("mSecure legacy semicolon format (mSecure 3/4): parses positional EN/RU tem
   assert.equal(login.website?.username, "12345");
   assert.equal(login.website?.email, "alice@example.com");
   assert.equal(login.website?.password, "  s3cr3t!  ");
-  assert.ok(login.website?.notes.includes("Tags: Trading"));
+  assert.deepEqual(parsed.candidates[1]!.tagNames, ["Trading"]);
+  assert.equal(login.website?.notes.includes("Tags:"), false);
+  assert.equal(parsed.candidates[0]!.tagNames, undefined);
 
   const card = parsed.candidates[3]!;
   assert.equal(card.payload.entryType, "PaymentCard");

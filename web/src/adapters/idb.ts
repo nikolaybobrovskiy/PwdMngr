@@ -116,6 +116,8 @@ export interface LocalSaveGuardOptions {
   readonly expectedEntry?: StoredEntryRecord;
   readonly createBank?: boolean;
   readonly requiredBankId?: string | null;
+  /** The target is an UpsertTag record. Entries may keep a deleted tag's ID, so no usage proof is needed. */
+  readonly tag?: true;
   readonly deleteProof?: {
     readonly entry: StoredEntryRecord;
     readonly drafts: readonly StoredDraftRecord[];
@@ -151,7 +153,7 @@ function checkLocalTarget(
     throw new MutationRefused("edits_blocked");
   }
   if (guard.expectedEntry && (!existing || !sameSnapshot([guard.expectedEntry], [existing]))) {
-    throw new MutationRefused("entry_changed");
+    throw new MutationRefused(guard.tag ? "tag_changed" : "entry_changed");
   }
   if (op.opKind === "DeleteEntry" && guard.bankDeleteProof) {
     const proof = guard.bankDeleteProof;
@@ -160,6 +162,8 @@ function checkLocalTarget(
         !sameSnapshot(proof.entries, bankSnapshot.entries) || !sameSnapshot(proof.drafts, drafts)) {
       throw new MutationRefused("bank_usage_unknown");
     }
+  } else if (op.opKind === "DeleteEntry" && guard.tag) {
+    if (!existing || existing.isDeleted || existing.opKind !== "UpsertTag") throw new MutationRefused("tag_changed");
   } else if (op.opKind === "DeleteEntry") {
     if (!existing || existing.isDeleted || existing.opKind !== "UpsertEntry") throw new MutationRefused("entry_changed");
     const proof = guard.deleteProof;
@@ -168,7 +172,7 @@ function checkLocalTarget(
       throw new MutationRefused("entry_changed");
     }
   } else if (existing && (existing.isDeleted || existing.opKind !== op.opKind)) {
-    throw new MutationRefused(op.opKind === "UpsertBank" ? "bank_changed" : "entry_changed");
+    throw new MutationRefused(op.opKind === "UpsertBank" ? "bank_changed" : op.opKind === "UpsertTag" ? "tag_changed" : "entry_changed");
   }
   if (guard.createBank !== undefined && guard.createBank === !!existing) throw new MutationRefused("bank_changed");
   guard.checkCurrent?.();

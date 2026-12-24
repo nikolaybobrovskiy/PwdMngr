@@ -33,6 +33,7 @@ import {
   type vault_domain_EntryType,
   type vault_domain_IndexedBank,
   type vault_domain_IndexedEntry,
+  type vault_domain_IndexedTag,
   type vault_domain_LockTimerAction,
   type vault_domain_LockTimerPolicy,
   type vault_domain_SavedEntrySummary,
@@ -68,6 +69,7 @@ import {
   type MsecureParsedCandidate,
   type MsecurePreviewSummary,
 } from "../adapters/msecureImport.ts";
+import { normalizeTagName } from "../tagName.ts";
 import type { AccessRequest, AccessResult } from "../access.ts";
 import { executeAccess } from "./accessService.ts";
 import type { StoredDeviceAuthEnrollment } from "../adapters/deviceAuth.ts";
@@ -171,6 +173,15 @@ type GuardedSaveOutcome =
     }
   | { readonly kind: "Failed"; readonly code?: string };
 
+/** A tag as the UI needs it: its name and how many saved entries use it. */
+export interface TagSummary {
+  readonly tagId: string;
+  readonly name: string;
+  readonly count: number;
+}
+
+export type TagResult = { readonly ok: true; readonly tagId: string } | { readonly ok: false; readonly code: string };
+
 type MutationResult = { readonly ok: true } | { readonly ok: false; readonly code: string };
 
 interface LocalMutation {
@@ -219,6 +230,7 @@ export class VaultRuntime {
   // Slice 1B in-memory unlocked caches & timers (cleared immediately on ClearVaultMemory / lock)
   private readonly decryptedEntries = new Map<string, vault_domain_IndexedEntry>();
   private readonly decryptedBanks = new Map<string, vault_domain_IndexedBank>();
+  private readonly decryptedTags = new Map<string, vault_domain_IndexedTag>();
   private readonly decryptedDrafts = new Map<string, vault_domain_DraftPayload>();
   private readonly recentEntryIds: string[] = [];
   private lastGeneratedPasswordPreview: crypto_format_GeneratedPassword | null = null;
@@ -331,6 +343,7 @@ export class VaultRuntime {
     this.vaultKeyB64 = null;
     this.decryptedEntries.clear();
     this.decryptedBanks.clear();
+    this.decryptedTags.clear();
     this.decryptedDrafts.clear();
     this.recentEntryIds.length = 0;
     this.lastGeneratedPasswordPreview = null;
@@ -429,7 +442,39 @@ export class VaultRuntime {
   }
 
   /** Change only the stored record. An editor save would consume its local draft. */
-  async setEntryFavorite(entryId: string, favorite: boolean, stillOwner: () => boolean = () => true): Promise<MutationResult> {
+  setEntryFavorite(entryId: string, favorite: boolean, stillOwner?: () => boolean): Promise<MutationResult> {
+    return this.patchSavedEntry(entryId, entry => entry.favorite === favorite ? null : { ...entry, favorite }, stillOwner);
+  }
+
+  /** Replace the tags of a saved entry. IDs this device cannot resolve stay: their tag may not have arrived yet. */
+  async setEntryTags(entryId: string, tagIds: readonly string[], stillOwner?: () => boolean): Promise<MutationResult> {
+    const known = new Set(this.decryptedTags.keys());
+    const wanted = new Set(tagIds.filter(id => known.has(id)));
+    const result = await this.patchSavedEntry(entryId, entry => {
+      const old = entry.tagIds ?? [];
+      const next = [...old.filter(id => wanted.has(id) || !known.has(id)), ...[...wanted].filter(id => !old.includes(id))];
+      return next.length === old.length && next.every(id => old.includes(id)) ? null : { ...entry, tagIds: next };
+    }, stillOwner);
+    if (result.ok) {
+      // Saving the open draft later must not silently undo the tags chosen on the entry.
+      await this.retagDrafts(draft => draft.targetEntryId === entryId
+        ? [...(draft.entry.tagIds ?? []).filter(id => !known.has(id)), ...wanted] : null);
+    }
+    return result;
+  }
+
+  private async retagDrafts(next: (draft: vault_domain_DraftPayload) => readonly string[] | null): Promise<void> {
+    for (const draft of [...this.decryptedDrafts.values()]) {
+      const tagIds = next(draft);
+      if (tagIds) await this.saveLocalDraft({ ...draft, entry: { ...draft.entry, tagIds } });
+    }
+  }
+
+  private async patchSavedEntry(
+    entryId: string,
+    patch: (entry: vault_domain_VaultEntryPayload) => vault_domain_VaultEntryPayload | null,
+    stillOwner: () => boolean = () => true,
+  ): Promise<MutationResult> {
     const { sessionEpoch, generation, accountId } = this.state;
     const checkCurrent = () => {
       this.checkWritable(sessionEpoch, generation);
@@ -449,8 +494,9 @@ export class VaultRuntime {
       const decoded = this.core.decodeVaultEntry(opened.value);
       if (!decoded.ok) return { ok: false, code: "entry_changed" };
       const entry = decoded.value;
-      if (entry.favorite === favorite) return { ok: true };
-      const encoded = this.core.validateAndEncodeVaultEntry({ ...entry, favorite }, this.buildBankPayloadMap(), entry);
+      const next = patch(entry);
+      if (!next) return { ok: true };
+      const encoded = this.core.validateAndEncodeVaultEntry(next, this.buildBankPayloadMap(), entry);
       if (!encoded.ok) return { ok: false, code: encoded.error };
       return this.commitMutation({
         kind: "SaveEntryRequested", entryId, opKind: "UpsertEntry", plaintextJson: encoded.value,
@@ -494,7 +540,7 @@ export class VaultRuntime {
     try {
       this.dispatch(event);
       // The favorite button needs the local commit, not the subsequent upload.
-      if (guard.expectedEntry || this.deferSyncDuringImport) await this.storageChain;
+      if (guard.expectedEntry || guard.tag || this.deferSyncDuringImport) await this.storageChain;
       else await this.whenIdle();
     } catch {
       // Only a completed transaction can report success, even if a later sync fails.
@@ -724,6 +770,7 @@ export class VaultRuntime {
       }
 
       const bankMap = this.buildBankPayloadMap();
+      const tagByNorm = new Map([...this.decryptedTags.values()].map(t => [normalizeTagName(t.payload.name), t.tagId]));
       let skipped = 0;
       let failed = 0;
       const failedTitles: string[] = [];
@@ -763,7 +810,8 @@ export class VaultRuntime {
           fpBankName = undefined;
         }
         const fp = canonicalEntryFingerprint(fpPayload, fpBankName);
-        if (existingFingerprints.has(fp)) {
+        if (existingFingerprints.has(fp) ||
+            (c.earlierPayload && existingFingerprints.has(canonicalEntryFingerprint(c.earlierPayload)))) {
           skipped++;
           processed = i + 1;
           onProgress?.(processed, total);
@@ -831,7 +879,28 @@ export class VaultRuntime {
           }
         }
 
-        const encoded = this.core.validateAndEncodeVaultEntry(payloadToSave, bankMap, payloadToSave);
+        const tagIds: string[] = [];
+        for (const name of c.tagNames ?? []) {
+          let tagId = tagByNorm.get(normalizeTagName(name));
+          if (!tagId) {
+            // The cache is refreshed after the import, so remember new tags here.
+            const created = await this.saveTag({ name });
+            if (!created.ok) break;
+            tagId = created.tagId;
+            committedAny = true;
+            tagByNorm.set(normalizeTagName(name), tagId);
+          }
+          tagIds.push(tagId);
+        }
+        if (c.tagNames?.length) payloadToSave = { ...payloadToSave, tagIds };
+        const tagsReady = tagIds.length === (c.tagNames?.length ?? 0);
+        if (!tagsReady && (!this.vaultKeyB64 || this.state.mode !== "Unlocked")) {
+          stoppedByLock = true;
+          break;
+        }
+
+        const encoded = tagsReady ? this.core.validateAndEncodeVaultEntry(payloadToSave, bankMap, payloadToSave)
+          : { ok: false as const };
         if (!encoded.ok) {
           failed++;
           if (failedTitles.length < 25) failedTitles.push(c.payload.title);
@@ -1225,6 +1294,7 @@ export class VaultRuntime {
     for (const row of rows) {
       if (row.isDeleted && row.opKind === "DeleteEntry") continue;
       const cached = row.opKind === "UpsertBank" ? this.decryptedBanks.get(row.entryId)
+        : row.opKind === "UpsertTag" ? this.decryptedTags.get(row.entryId)
         : row.opKind === "UpsertEntry" ? this.decryptedEntries.get(row.entryId) : undefined;
       if (row.isDeleted || !row.envelope || !cached || cached.changeSeq !== row.changeSeq ||
           cached.payload.schemaVersion !== 1) missing++;
@@ -1262,6 +1332,7 @@ export class VaultRuntime {
     if (!current()) return;
     this.decryptedEntries.clear();
     this.decryptedBanks.clear();
+    this.decryptedTags.clear();
     this.decryptedDrafts.clear();
 
     for (const r of records) {
@@ -1283,6 +1354,11 @@ export class VaultRuntime {
             changeSeq: r.changeSeq,
             payload: decoded.value,
           });
+        }
+      } else if (r.opKind === "UpsertTag") {
+        const decoded = this.core.decodeVaultTag(opened.value);
+        if (decoded.ok) {
+          this.decryptedTags.set(r.entryId, { tagId: r.entryId, changeSeq: r.changeSeq, payload: decoded.value });
         }
       } else if (r.opKind === "UpsertEntry") {
         const decoded = this.core.decodeVaultEntry(opened.value);
@@ -1331,6 +1407,7 @@ export class VaultRuntime {
     readonly searchText?: string;
     readonly typeFilter?: vault_domain_EntryType | null;
     readonly favoritesOnly?: boolean;
+    readonly tagFilter?: readonly string[];
   }): vault_domain_SearchResponse {
     if (!this.vaultKeyB64) {
       return { items: [], recents: [] };
@@ -1350,6 +1427,7 @@ export class VaultRuntime {
         typeFilter: opts?.typeFilter ?? null,
         favoritesOnly: opts?.favoritesOnly ?? false,
         recentEntryIds: [...this.recentEntryIds],
+        tagFilter: opts?.tagFilter ?? null,
       },
     );
   }
@@ -1410,6 +1488,92 @@ export class VaultRuntime {
       : { kind: "Clean" };
 
     return { entry, bankName, bankArchived, safeUrl, draft: matchingDraft, conflict };
+  }
+
+  listTags(): readonly TagSummary[] {
+    if (!this.vaultKeyB64) return [];
+    const counts = new Map<string, number>();
+    for (const { payload } of this.decryptedEntries.values()) {
+      for (const id of payload.tagIds ?? []) counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    return [...this.decryptedTags.values()]
+      .map(t => ({ tagId: t.tagId, name: t.payload.name, count: counts.get(t.tagId) ?? 0 }))
+      .sort((a, b) => a.name.localeCompare(b.name) || a.tagId.localeCompare(b.tagId));
+  }
+
+  /**
+   * Create a tag, or rename one when `tagId` is set. Creating an existing name returns that tag.
+   * Renaming to a name in use needs `merge`: the entries move to the other tag and this one is deleted.
+   */
+  async saveTag(opts: { readonly tagId?: string | null; readonly name: string; readonly merge?: boolean }): Promise<TagResult> {
+    const { sessionEpoch, generation } = this.state;
+    const checkCurrent = () => this.checkWritable(sessionEpoch, generation);
+    try {
+      checkCurrent();
+      const encoded = this.core.validateAndEncodeVaultTag({ schemaVersion: 1, name: opts.name });
+      if (!encoded.ok) return { ok: false, code: encoded.error };
+      const norm = normalizeTagName(opts.name);
+      const same = [...this.decryptedTags.values()].find(t => t.tagId !== opts.tagId && normalizeTagName(t.payload.name) === norm);
+      if (!opts.tagId && same) return { ok: true, tagId: same.tagId };
+      if (opts.tagId && same) {
+        return opts.merge ? await this.mergeTag(opts.tagId, same.tagId, checkCurrent) : { ok: false, code: "tag_name_taken" };
+      }
+      const row = opts.tagId ? await this.store.getEntry(opts.tagId) : null;
+      checkCurrent();
+      if (opts.tagId && (!row || row.isDeleted)) return { ok: false, code: "tag_changed" };
+      const id = opts.tagId ? { ok: true as const, value: opts.tagId } : this.core.generateNewUuid();
+      if (!id.ok) return { ok: false, code: "rng_failed" };
+      const result = await this.commitMutation({
+        kind: "SaveEntryRequested", entryId: id.value, opKind: "UpsertTag", plaintextJson: encoded.value,
+        vaultKey: this.vaultKeyB64!, nowUtc: this.isoNow(),
+      }, { checkCurrent, tag: true, ...(row ? { expectedEntry: row } : {}) });
+      return result.ok ? { ok: true, tagId: id.value } : result;
+    } catch (error) {
+      return { ok: false, code: error instanceof MutationRefused ? error.message : "local_storage_error" };
+    }
+  }
+
+  /** One tombstone. Entries keep the unresolved ID, so nothing else has to be rewritten or synced. */
+  async deleteTag(tagId: string): Promise<MutationResult> {
+    const { sessionEpoch, generation } = this.state;
+    const checkCurrent = () => this.checkWritable(sessionEpoch, generation);
+    try {
+      checkCurrent();
+      const row = await this.store.getEntry(tagId);
+      if (!row || row.isDeleted) return { ok: false, code: "tag_changed" };
+      return await this.commitMutation({ kind: "DeleteEntryRequested", entryId: tagId, nowUtc: this.isoNow() },
+        { checkCurrent, tag: true, expectedEntry: row });
+    } catch (error) {
+      return { ok: false, code: error instanceof MutationRefused ? error.message : "local_storage_error" };
+    }
+  }
+
+  /** Entries first, the old tag last: after an interruption both tags remain and merging again finishes the job. */
+  private async mergeTag(from: string, to: string, checkCurrent: () => void): Promise<TagResult> {
+    if (this.deferSyncDuringImport) return { ok: false, code: "edits_blocked" };
+    const { sessionEpoch } = this.state;
+    const move = (ids: readonly string[]) => [...new Set(ids.map(id => id === from ? to : id))];
+    // As for an import: refresh the cache and sync once, not after every entry.
+    this.deferSyncDuringImport = true;
+    let result: MutationResult = { ok: true };
+    try {
+      for (const { entryId, payload } of [...this.decryptedEntries.values()]) {
+        if (!payload.tagIds?.includes(from)) continue;
+        checkCurrent();
+        result = await this.patchSavedEntry(entryId, entry =>
+          entry.tagIds?.includes(from) ? { ...entry, tagIds: move(entry.tagIds) } : null);
+        if (!result.ok) break;
+      }
+      if (result.ok) {
+        await this.retagDrafts(d => d.entry.tagIds?.includes(from) ? move(d.entry.tagIds) : null);
+        result = await this.deleteTag(from);
+      }
+    } finally {
+      if (this.vaultKeyB64 && this.state.sessionEpoch === sessionEpoch) await this.hydrateUnlockedCache().catch(() => undefined);
+      this.deferSyncDuringImport = false;
+      this.triggerSync();
+    }
+    return result.ok ? { ok: true, tagId: to } : result;
   }
 
   /** A16: Active banks first (alphabetical), then archived banks (alphabetical). */
@@ -1515,6 +1679,8 @@ export class VaultRuntime {
       else if (row.opKind === "UpsertBank") {
         const bank = this.core.decodeVaultBank(opened.value);
         if (!bank.ok || bank.value.schemaVersion !== 1) throw unknown;
+      } else if (row.opKind === "UpsertTag") {
+        if (!this.core.decodeVaultTag(opened.value).ok) throw unknown;
       } else throw unknown;
     }
     for (const draft of drafts) {
@@ -1977,6 +2143,7 @@ export class VaultRuntime {
     const res = this.core.exportVaultBackupPlaintext(
       [...this.decryptedEntries.values()],
       [...this.decryptedBanks.values()],
+      [...this.decryptedTags.values()],
       this.state.generation,
       this.state.lastSeq,
       this.state.outboxMaxSeq,
@@ -2039,6 +2206,7 @@ export class VaultRuntime {
     const res = this.core.exportVaultBackupEncrypted(
       [...this.decryptedEntries.values()],
       [...this.decryptedBanks.values()],
+      [...this.decryptedTags.values()],
       this.state.generation,
       this.state.lastSeq,
       this.state.outboxMaxSeq,
@@ -2192,6 +2360,11 @@ export class VaultRuntime {
         plaintextJson: encBank.value,
         editedAt: b.editedAt,
       });
+    }
+    for (const t of opts.backup.tags) {
+      const encTag = this.core.validateAndEncodeVaultTag({ schemaVersion: 1, name: t.name });
+      if (!encTag.ok) return { outcome: "Rejected", code: encTag.error };
+      stageItems.push({ entryId: t.tagId, opKind: "UpsertTag", plaintextJson: encTag.value, editedAt: t.editedAt });
     }
     const bankMap: Record<string, vault_domain_BankPayload> = {};
     for (const b of opts.backup.banks) {
@@ -2462,7 +2635,7 @@ export class VaultRuntime {
 
   /** §5 / B5 / R8: Evaluate 7-day in-app backup reminder decision via AK0. */
   evaluateBackupReminder(nowUtc?: string): backup_format_BackupReminderDecision {
-    const hasSavedEntries = this.decryptedEntries.size > 0 || this.decryptedBanks.size > 0;
+    const hasSavedEntries = this.decryptedEntries.size > 0 || this.decryptedBanks.size > 0 || this.decryptedTags.size > 0;
     return this.core.evaluateVaultBackupReminder(
       {
         hasSavedEntries,
@@ -3287,6 +3460,7 @@ export class VaultRuntime {
         this.pendingA18Restore = null;
         this.decryptedEntries.clear();
         this.decryptedBanks.clear();
+        this.decryptedTags.clear();
         this.decryptedDrafts.clear();
         this.recentEntryIds.length = 0;
         this.backupMeta = { ...DEFAULT_BACKUP_META, loadingRestoreCount: 0 };

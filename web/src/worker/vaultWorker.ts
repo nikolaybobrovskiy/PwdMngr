@@ -35,6 +35,7 @@ import { deriveArgon2idDisposable } from "../adapters/kdf.ts";
 import {
   VaultRuntime,
   type DiagnosticsSnapshot,
+  type TagSummary,
   type ValidatedRestoreResult,
 } from "./vaultRuntime.ts";
 
@@ -97,10 +98,14 @@ export type WorkerCommand =
       readonly searchText: string;
       readonly typeFilter: vault_domain_EntryType | null;
       readonly favoritesOnly: boolean;
+      readonly tagFilter: readonly string[];
     }
   | { readonly type: "open_entry"; readonly entryId: string; readonly refreshId?: number }
   | { readonly type: "set_favorite"; readonly requestId: number; readonly entryId: string; readonly favorite: boolean;
       readonly epoch: number; readonly generation: number }
+  | { readonly type: "set_entry_tags"; readonly requestId: number; readonly entryId: string; readonly tagIds: readonly string[] }
+  | { readonly type: "save_tag"; readonly requestId: number; readonly tagId: string | null; readonly name: string; readonly merge: boolean }
+  | { readonly type: "delete_tag"; readonly requestId: number; readonly tagId: string }
   | { readonly type: "open_draft"; readonly draftId: string }
   | { readonly type: "save_draft"; readonly draft: vault_domain_DraftPayload; readonly requestId: number }
   | { readonly type: "discard_draft"; readonly draftId: string }
@@ -281,6 +286,7 @@ export type WorkerMessage =
       readonly items?: readonly vault_domain_EntryListItem[];
       readonly recents?: readonly vault_domain_EntryListItem[];
       readonly banks?: readonly vault_domain_IndexedBank[];
+      readonly tags?: readonly TagSummary[];
       readonly draftStatuses?: readonly (vault_domain_DraftStatusItem & { readonly title: string })[];
     }
   | {
@@ -301,6 +307,14 @@ export type WorkerMessage =
       readonly draft: vault_domain_DraftPayload;
       readonly conflict: vault_domain_DraftConflictStatus;
       readonly selectableBanks: readonly vault_domain_BankChoice[];
+    }
+  | {
+      readonly type: "tag_result";
+      readonly requestId: number;
+      readonly ok: boolean;
+      readonly tagId?: string;
+      readonly code?: string;
+      readonly tags: readonly TagSummary[];
     }
   | {
       readonly type: "selectable_banks";
@@ -475,7 +489,8 @@ let lastSearch: {
   searchText: string;
   typeFilter: vault_domain_EntryType | null;
   favoritesOnly: boolean;
-} = { searchText: "", typeFilter: null, favoritesOnly: false };
+  tagFilter: readonly string[];
+} = { searchText: "", typeFilter: null, favoritesOnly: false, tagFilter: [] };
 
 let pollTimerId: ReturnType<typeof setTimeout> | null = null;
 let idleTimerId: ReturnType<typeof setInterval> | null = null;
@@ -547,7 +562,7 @@ function postSnapshot(extra?: Partial<Extract<WorkerMessage, { type: "state" }>>
   const profile = runtime.getUnlockProfile();
   if (profile) currentKdfConfig = kdfConfig(profile);
   if (!runtime.isUnlockedInMemory()) {
-    lastSearch = { searchText: "", typeFilter: null, favoritesOnly: false };
+    lastSearch = { searchText: "", typeFilter: null, favoritesOnly: false, tagFilter: [] };
   }
   const pendingExport = runtime.getPendingExportConfirmation();
   const msg: WorkerMessage = {
@@ -575,7 +590,7 @@ async function postFullView(extra?: Partial<Extract<WorkerMessage, { type: "stat
   if (!runtime.isUnlockedInMemory()) {
     stopTimers();
     scheduleNextPoll();
-    postSnapshot({ items: [], recents: [], banks: [], draftStatuses: [], ...extra });
+    postSnapshot({ items: [], recents: [], banks: [], tags: [], draftStatuses: [], ...extra });
     return;
   }
   const owner = runtime;
@@ -589,10 +604,11 @@ async function postFullView(extra?: Partial<Extract<WorkerMessage, { type: "stat
   const searchRes = owner.searchVault(query);
   const banks = owner.listManagedBanks();
   postSnapshot({
-    totalEntries: query.searchText || query.typeFilter || query.favoritesOnly ? owner.searchVault().items.length : searchRes.items.length,
+    totalEntries: query.searchText || query.typeFilter || query.favoritesOnly || query.tagFilter.length ? owner.searchVault().items.length : searchRes.items.length,
     items: searchRes.items,
     recents: searchRes.recents,
     banks,
+    tags: owner.listTags(),
     draftStatuses,
     ...extra,
   });
@@ -720,7 +736,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         lastSeq: 0,
         latestSavedServerSeq: 0,
         passwordVersion: regBody.passwordVersion ?? 1,
-        clientSyncVersion: 1,
+        clientSyncVersion: 2,
         syncPausedUpdate: false,
         activeSyncOpId: null,
         pendingOp: null,
@@ -906,7 +922,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         lastSeq: meta.lastSeq,
         latestSavedServerSeq: meta.latestSavedServerSeq,
         passwordVersion: pwVer,
-        clientSyncVersion: 1,
+        clientSyncVersion: 2,
         syncPausedUpdate: false,
         activeSyncOpId: null,
         pendingOp: meta.pendingOp?.ticket ?? null,
@@ -1041,7 +1057,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         lastSeq: meta.lastSeq,
         latestSavedServerSeq: meta.latestSavedServerSeq,
         passwordVersion: useSaved ? saved.passwordVersion : cmd.passwordVersion ?? 1,
-        clientSyncVersion: 1,
+        clientSyncVersion: 2,
         syncPausedUpdate: false,
         activeSyncOpId: null,
         pendingOp: meta.pendingOp?.ticket ?? null,
@@ -1224,6 +1240,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           searchText: cmd.searchText,
           typeFilter: cmd.typeFilter,
           favoritesOnly: cmd.favoritesOnly,
+          tagFilter: cmd.tagFilter,
         };
         await postFullView();
         return;
@@ -1340,6 +1357,24 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           await owner.whenIdle();
           if (current()) await postFullView();
         }
+        return;
+      }
+
+      case "set_entry_tags":
+      case "save_tag":
+      case "delete_tag": {
+        const owner = runtime;
+        const epoch = owner.getState().sessionEpoch;
+        const current = () => owner === runtime && owner.getState().sessionEpoch === epoch && owner.isUnlockedInMemory();
+        const result: { ok: boolean; tagId?: string; code?: string } = cmd.type === "save_tag"
+          ? await owner.saveTag({ tagId: cmd.tagId, name: cmd.name, merge: cmd.merge })
+          : cmd.type === "delete_tag" ? await owner.deleteTag(cmd.tagId)
+          : await owner.setEntryTags(cmd.entryId, cmd.tagIds, current);
+        if (!current()) return;
+        self.postMessage({ type: "tag_result", requestId: cmd.requestId, ...result, tags: owner.listTags() } satisfies WorkerMessage);
+        await postFullView();
+        await owner.whenIdle().catch(() => undefined);
+        if (current()) await postFullView();
         return;
       }
 

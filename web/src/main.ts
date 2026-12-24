@@ -8,6 +8,7 @@ import "./themes/sunset-card.css";
 import "./themes/terminal.css";
 import "./themes/violet-oled.css";
 import "./ui/shell.css";
+import "./ui/tags.css";
 import "./ui/entries.css";
 import "./ui/authScreens.css";
 import "./ui/accountPanels.css";
@@ -58,6 +59,9 @@ import {
   type EntryEditorHandle,
 } from "./ui/entryForms.ts";
 import type { WorkerCommand, WorkerMessage } from "./worker/vaultWorker.ts";
+import type { TagSummary } from "./worker/vaultRuntime.ts";
+import { createTagPicker, entryCount, removableChip, renderTagManager, tagNames, toggleChip,
+  type TagAccess, type TagManagerHandle, type TagReply } from "./ui/tags.ts";
 
 import { registerAppWorker, runningVersion } from "./adapters/appUpdate.ts";
 import { renderAboutPanel } from "./ui/aboutPanel.ts";
@@ -140,6 +144,9 @@ async function acquireTabLockForAction(): Promise<boolean> {
   return true;
 }
 let latestBanks: readonly vault_domain_IndexedBank[] = [];
+let latestTags: readonly TagSummary[] = [];
+const selectedTags = new Set<string>();
+let activeTagManager: TagManagerHandle | null = null;
 type Snapshot = Extract<WorkerMessage, { type: "state" }>;
 let latestDraftStatuses: NonNullable<Snapshot["draftStatuses"]> = [];
 let latestBackupMeta: BackupReminderMeta = { ...DEFAULT_BACKUP_META };
@@ -277,6 +284,7 @@ const lockBtn = el("button", { text: i18n.t("lockBtn") });
 
 const syncBtn = el("button", { text: i18n.t("syncNow") });
 const banksBtn = el("button", { text: i18n.t("banksBtn") });
+const tagsBtn = el("button");
 const backupBtn = el("button", { text: i18n.t("backupBtn") });
 const importMsecureBtn = el("button", { className: "import-msecure" });
 const deviceAuthBtn = el("button", { text: i18n.t("deviceAuthBtn") });
@@ -395,7 +403,6 @@ const searchLine = el("div", { className: "search-line" });
 searchLine.dataset.icon = "glass";
 const filterButton = el("button", { className: "filter-button icon-only" });
 filterButton.dataset.icon = "sliders";
-const chip = el("button", { className: "filter-chip" });
 const filterSheet = document.createElement("dialog");
 filterSheet.className = "modal-dialog filter-sheet";
 document.body.append(filterSheet);
@@ -403,6 +410,9 @@ const filterTitle = el("h2");
 filterTitle.id = "filter-sheet-title";
 filterTitle.tabIndex = -1;
 filterSheet.setAttribute("aria-labelledby", filterTitle.id);
+const filterBody = el("div", { className: "filter-body" });
+const filterShow = el("button", { className: "primary filter-show" });
+filterShow.onclick = () => filterSheet.close();
 const emptyIntro = el("div", { className: "empty-intro" });
 const safeArt = el("div", { className: "safe-art" });
 safeArt.ariaHidden = "true";
@@ -415,34 +425,54 @@ function menuItem(btn: HTMLButtonElement, icon: string, title: string, hint: str
   text.append(el("strong", { text: title }), el("small", { text: hint }));
   btn.replaceChildren(text);
 }
+// Tags may be created, renamed or removed while the sheet is open.
+function renderFilterChoices() {
+  const chips = el("div", { className: "tag-choices" });
+  for (const tag of latestTags) {
+    const chip = toggleChip(tag.name, selectedTags.has(tag.tagId));
+    chip.onclick = () => {
+      if (!selectedTags.delete(tag.tagId)) selectedTags.add(tag.tagId);
+      applyFilter();
+    };
+    chips.append(chip);
+  }
+  const types = el("div", { className: "type-options" });
+  for (const opt of Array.from(typeSelect.options)) {
+    const row = el("button", { text: opt.textContent ?? "" });
+    row.dataset.icon = opt.value || "SimpleNote";
+    row.setAttribute("aria-pressed", String(typeSelect.value === opt.value));
+    row.onclick = () => { typeSelect.value = opt.value; applyFilter(); };
+    types.append(row);
+  }
+  filterBody.replaceChildren(
+    ...(latestTags.length ? [el("p", { className: "filter-heading", text: tr("Tags", "Метки") }), chips] : []),
+    el("p", { className: "filter-heading", text: tr("Entry type", "Тип записи") }), types);
+}
+function applyFilter() {
+  // Rebuilding the choices drops the pressed button; give the focus back to its replacement.
+  const at = Array.from(filterBody.querySelectorAll("button")).indexOf(document.activeElement as HTMLButtonElement);
+  renderFilterChoices();
+  if (at >= 0) filterBody.querySelectorAll("button")[at]?.focus({ preventScroll: true });
+  renderHome();
+  sendSearch();
+}
 function showFilter() {
   const close = el("button", { className: "icon-only" });
   close.dataset.icon = "xmark";
   close.ariaLabel = i18n.t("closeBtn");
   close.onclick = () => filterSheet.close();
-  filterTitle.textContent = tr("Entry type", "Тип записи");
+  filterTitle.textContent = tr("Filter", "Фильтр");
   const bar = el("div", { className: "row space-between" });
   bar.append(filterTitle, close);
-  filterSheet.replaceChildren(bar);
-  for (const opt of Array.from(typeSelect.options)) {
-    const row = el("button", { text: opt.textContent ?? "" });
-    row.dataset.icon = opt.value || "SimpleNote";
-    row.setAttribute("aria-pressed", String(typeSelect.value === opt.value));
-    row.onclick = () => {
-      typeSelect.value = opt.value;
-      filterSheet.close();
-      typeSelect.dispatchEvent(new Event("change"));
-    };
-    filterSheet.append(row);
-  }
+  renderFilterChoices();
+  filterSheet.replaceChildren(bar, filterBody, filterShow);
   filterButton.setAttribute("aria-expanded", "true");
   filterSheet.showModal();
   filterTitle.focus({ preventScroll: true });
 }
 filterButton.onclick = showFilter;
-chip.onclick = () => { typeSelect.value = ""; typeSelect.dispatchEvent(new Event("change")); };
 const searchInput = el("input", { type: "search" });
-const filterRow = el("div", { className: "row space-between" });
+const filterRow = el("div", { className: "filter-chips" });
 const typeSelect = document.createElement("select");
 typeSelect.className = "type-filter";
 const tabs = el("div", { className: "vault-tabs" });
@@ -465,7 +495,6 @@ const actions = el("div", { className: "sticky-actions" });
 newEntryBtn.dataset.icon = "plus";
 actions.append(draftsBtn, newEntryBtn, restoreBtn, inviteBtn);
 typeSelect.hidden = true;
-filterRow.append(chip);
 searchLine.append(searchInput, filterButton);
 searchCard.append(searchLine, typeSelect, tabs, filterRow);
 for (const tab of Object.keys(tabButtons) as VaultTab[]) {
@@ -477,6 +506,7 @@ for (const tab of Object.keys(tabButtons) as VaultTab[]) {
 expandBtn.addEventListener("click", () => {
   currentTab = "all";
   typeSelect.value = "";
+  selectedTags.clear();
   renderHome();
   sendSearch();
 });
@@ -581,7 +611,8 @@ function updateAccountActions(): void {
 
 function renderHome(): void {
   const rows = selectRows(currentTab, items, recent);
-  const filtered = !!searchInput.value || !!typeSelect.value;
+  const narrowed = !!typeSelect.value || selectedTags.size > 0;
+  const filtered = !!searchInput.value || narrowed;
   const empty = loaded && !filtered && currentTab === "all" && items.length === 0;
   for (const key of Object.keys(tabButtons) as VaultTab[]) {
     tabButtons[key].setAttribute("aria-pressed", String(currentTab === key));
@@ -593,12 +624,20 @@ function renderHome(): void {
   emptyIntro.textContent = tr("My vault", "Моё хранилище");
   emptyHint.textContent = isOnline ? tr("Save your first password, card or note. Only you can see your entries.", "Сохраните первый пароль, карту или заметку. Записи видны только вам.")
     : tr("Add entries offline. They will sync when you reconnect.", "Добавляйте записи без интернета. Когда сеть появится, они синхронизируются.");
-  filterButton.ariaLabel = tr("Filter by type", "Фильтр по типу");
+  filterButton.ariaLabel = tr("Filter", "Фильтр");
   filterButton.setAttribute("aria-haspopup", "dialog");
-  filterButton.dataset.active = String(!!typeSelect.value);
-  filterRow.hidden = !typeSelect.value;
-  chip.textContent = typeSelect.selectedOptions[0]?.textContent ?? "";
-  chip.ariaLabel = tr("Remove filter: ", "Снять фильтр: ") + chip.textContent;
+  filterButton.dataset.active = String(narrowed);
+  filterRow.hidden = !narrowed;
+  const chipFor = (name: string, clear: () => void) => {
+    const chip = removableChip(name, tr("Remove filter: ", "Снять фильтр: ") + name);
+    chip.onclick = () => { clear(); renderHome(); sendSearch(); };
+    return chip;
+  };
+  filterRow.replaceChildren(
+    ...(typeSelect.value ? [chipFor(typeSelect.selectedOptions[0]?.textContent ?? "", () => { typeSelect.value = ""; })] : []),
+    ...latestTags.filter(t => selectedTags.has(t.tagId)).map(t => chipFor(t.name, () => selectedTags.delete(t.tagId))));
+  filterShow.textContent = rows.length ? tr("Show ", "Показать ") + entryCount(rows.length, i18n)
+    : i18n.t("noMatches");
   draftsBtn.hidden = !latestDraftStatuses.length;
   actions.dataset.drafts = String(!draftsBtn.hidden);
   newEntryBtn.textContent = !draftsBtn.hidden ? tr("Add entry", "Добавить") : i18n.t("addEntry");
@@ -611,7 +650,7 @@ function renderHome(): void {
   emptyMessage.hidden = rows.length > 0;
   emptyMessage.textContent = i18n.t(!loaded ? "vaultLoading" : empty ? "emptyVault" : filtered ? "noMatches"
     : currentTab === "recent" ? "noRecent" : "noFavorites");
-  expandBtn.hidden = !loaded || rows.length > 0 || !searchInput.value || (currentTab === "all" && !typeSelect.value);
+  expandBtn.hidden = !loaded || rows.length > 0 || !searchInput.value || (currentTab === "all" && !narrowed);
   renderEntryListRows(entryList, rows);
 }
 
@@ -642,6 +681,7 @@ function renderNavigation(): void {
     menuItem(backupBtn, "SimpleNote", i18n.t("backupBtn"), tr("Create and restore", "Создание и восстановление"));
     menuItem(importMsecureBtn, "key", tr("Import from mSecure", "Импорт из mSecure"), tr("Local CSV import", "Локальный импорт CSV"));
     menuItem(banksBtn, "PaymentCard", i18n.t("banksBtn"), tr("Personal list", "Личный справочник"));
+    menuItem(tagsBtn, "tag", tr("My tags", "Мои метки"), tr("Rename and delete", "Переименование и удаление"));
     menuItem(settingsBtn, "lock", i18n.t("timersBtn"), tr("Timers and unlock", "Таймеры и разблокировка"));
     menuItem(devicesBtn, "key", i18n.t("devices"), tr("Signed-in devices", "Подключения к аккаунту"));
     menuItem(familyBtn, "family", i18n.t("family"), tr("Members and invitations", "Участники и приглашения"));
@@ -685,7 +725,7 @@ function navigate(next: Page): void {
   bannerEl.replaceChildren();
   profilePage.replaceChildren();
   if (page === "profile") {
-    profileMenu.replaceChildren(accountBtn, syncPageBtn, backupBtn, importMsecureBtn, banksBtn, settingsBtn, devicesBtn, familyBtn, preferencesBtn, aboutBtn);
+    profileMenu.replaceChildren(accountBtn, syncPageBtn, backupBtn, importMsecureBtn, banksBtn, tagsBtn, settingsBtn, devicesBtn, familyBtn, preferencesBtn, aboutBtn);
     updateAccountActions();
     profilePage.append(profileMenu);
   } else if (page === "account") {
@@ -961,6 +1001,7 @@ function sendSearch(): void {
     searchText: searchInput.value,
     typeFilter: (typeSelect.value || null) as vault_domain_EntryType | null,
     favoritesOnly: false,
+    tagFilter: [...selectedTags],
   });
 }
 
@@ -1076,6 +1117,9 @@ function clearWorkspace(): void {
     activeMsecureHandle.dispose();
     activeMsecureHandle = null;
   }
+  tagPicker.close();
+  activeTagManager?.close();
+  activeTagManager = null;
   showingBankManager = false;
   showingSettings = false;
   showingDeviceAuthPanel = false;
@@ -1095,7 +1139,10 @@ function resetLockedView(): void {
   pendingNewEntryType = null;
   loaded = false;
   savedScroll = 0;
-  latestBanks = latestDraftStatuses = items = recent = [];
+  latestBanks = latestTags = latestDraftStatuses = items = recent = [];
+  selectedTags.clear();
+  for (const resolve of pendingTags.values()) resolve({ ok: false, code: "vault_locked" });
+  pendingTags.clear();
   totalEntries = 0;
   selectedExportId = downloadedExportId = null;
   page = "vault";
@@ -1111,6 +1158,10 @@ function resetLockedView(): void {
 }
 
 function maskVisibleSecretsOnly(): void {
+  // Modal dialogs are drawn above the privacy curtain, and these list the user's tags.
+  filterSheet.close();
+  tagPicker.close();
+  activeTagManager?.close();
   closeCardCamera?.();
   copy.reset();
   dismissCopyToast();
@@ -1308,6 +1359,18 @@ banksBtn.addEventListener("click", () => {
   clearWorkspace();
   showingBankManager = true;
   renderBankPanel();
+});
+
+tagsBtn.addEventListener("click", () => {
+  if (!isUnlocked) return;
+  clearWorkspace();
+  activeTagManager = renderTagManager({
+    i18n, tags: latestTags, readOnly: currentMode !== "Unlocked", onClose: clearWorkspace,
+    explain: code => i18n.translateError(code),
+    save: (tagId, name, merge) => callTags({ type: "save_tag", tagId, name, merge }),
+    remove: tagId => callTags({ type: "delete_tag", tagId }),
+  });
+  workspaceSlot.replaceChildren(activeTagManager.element);
 });
 
 backupBtn.addEventListener("click", () => {
@@ -1547,6 +1610,38 @@ function submitMutation(cmd: MutationCommand): void {
   send(cmd);
 }
 
+type TagCommand = Extract<WorkerCommand, { type: "set_entry_tags" | "save_tag" | "delete_tag" }>;
+type WithoutId<T> = T extends unknown ? Omit<T, "requestId"> : never;
+const pendingTags = new Map<number, (reply: TagReply) => void>();
+function callTags(cmd: WithoutId<TagCommand>): Promise<TagReply> {
+  if (!isUnlocked || currentMode !== "Unlocked") return Promise.resolve({ ok: false, code: "edits_blocked" });
+  return new Promise(resolve => {
+    const requestId = ++nextRequest;
+    pendingTags.set(requestId, resolve);
+    send({ ...cmd, requestId } as TagCommand);
+  });
+}
+const tagPicker = createTagPicker({
+  i18n, list: () => latestTags, explain: code => i18n.translateError(code),
+  create: name => callTags({ type: "save_tag", tagId: null, name, merge: false }),
+});
+document.body.append(tagPicker.dialog);
+const tagAccess: TagAccess = { list: () => latestTags, pick: (ids, done) => tagPicker.open(ids, done) };
+
+function updateTags(tags: readonly TagSummary[]): void {
+  if (JSON.stringify(tags) === JSON.stringify(latestTags)) return;
+  latestTags = tags;
+  activeDetailHandle?.refreshTags();
+  activeEditorHandle?.refreshTags();
+  activeTagManager?.update(tags);
+  tagPicker.refresh();
+  if (filterSheet.open) renderFilterChoices();
+  // A filter by a tag that no longer exists would hide everything with no chip to remove.
+  const gone = [...selectedTags].filter(id => !tags.some(t => t.tagId === id));
+  for (const id of gone) selectedTags.delete(id);
+  if (gone.length) sendSearch();
+}
+
 function renderBankPanel(): void {
   workspaceSlot.replaceChildren(
     renderBankManagerPanel({
@@ -1612,6 +1707,14 @@ function renderEntryListRows(
     const label = el("span");
     const subtitle = item.entryType === "SimpleNote" ? "" : item.subtitle;
     label.append(el("strong", { text: item.title }), el("span", { className: "muted", text: subtitle || type }));
+    const names = tagNames(item.tagIds, latestTags);
+    if (names.length) {
+      const line = el("span", { className: "entry-tags",
+        text: names.slice(0, 2).join(" · ") + (names.length > 2 ? ` · +${names.length - 2}` : "") });
+      line.dataset.icon = "tag";
+      line.ariaLabel = `${tr("Tags", "Метки")}: ${names.join(", ")}`;
+      label.append(line);
+    }
     if (item.hasDraft) label.append(el("small", { className: "draft-tag", text: tr("Draft", "Черновик") }));
     openBtn.dataset.favorite = String(item.favorite);
     if (item.favorite) openBtn.ariaDescription = i18n.t("favoritesTab");
@@ -1643,6 +1746,7 @@ function openEditor(
     initialDraft: draft,
     conflict,
     selectableBanks,
+    tags: tagAccess,
     i18n,
     onDraftChanged: persistDraft,
     onSaveNormal: (d) => commitDraft(d, "NormalSave"),
@@ -2082,6 +2186,14 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
 
   if (!isUnlocked && msg.type !== "state") return;
 
+  if (msg.type === "tag_result") {
+    updateTags(msg.tags);
+    const resolve = pendingTags.get(msg.requestId);
+    pendingTags.delete(msg.requestId);
+    resolve?.(msg);
+    return;
+  }
+
   if (msg.type === "selectable_banks" && pendingNewEntryType) {
     const et = pendingNewEntryType;
     pendingNewEntryType = null;
@@ -2109,13 +2221,15 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
     clearWorkspace();
     // A favorite upload can advance the record version while this view stays open.
     // Never adopt a newer version for edits or deletion if other fields changed.
+    // Tags are saved from this view, on the entry and its draft, so a difference there is expected.
+    const withoutTags = (value: unknown) => JSON.stringify(value, (key, v) => key === "tagIds" ? undefined : v);
     const withCurrentEntry = (favorite: boolean, action: (detail: EntryDetail) => void) => {
       if (!favoriteChanged) return action(msg);
       const id = ++nextRequest;
       detailRefresh = { id, generation: msg.generation, accept: fresh => {
         if (fresh.generation !== msg.generation || fresh.entry.entryId !== msg.entry.entryId ||
-            JSON.stringify(fresh.entry.payload) !== JSON.stringify({ ...msg.entry.payload, favorite }) ||
-            JSON.stringify(fresh.draft) !== JSON.stringify(msg.draft)) {
+            withoutTags(fresh.entry.payload) !== withoutTags({ ...msg.entry.payload, favorite }) ||
+            withoutTags(fresh.draft) !== withoutTags(msg.draft)) {
           bannerEl.dataset.error = "true";
           bannerEl.textContent = i18n.translateError("favorite_changed");
           return;
@@ -2134,6 +2248,22 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       readOnly: currentMode !== "Unlocked",
       onFavorite: favorite => submitMutation({ type: "set_favorite", requestId: ++nextRequest,
         entryId: msg.entry.entryId, favorite, epoch: msg.epoch, generation: msg.generation }),
+      tags: tagAccess,
+      onTags: async ids => {
+        const detail = activeDetailHandle;
+        bannerEl.replaceChildren();
+        workspaceSlot.inert = true;
+        const reply = await callTags({ type: "set_entry_tags", entryId: msg.entry.entryId, tagIds: ids });
+        if (!detail || activeDetailHandle !== detail) return;
+        workspaceSlot.inert = false;
+        if (reply.ok) {
+          favoriteChanged = true;
+          detail.setTagIds(ids);
+        } else {
+          bannerEl.dataset.error = "true";
+          bannerEl.textContent = i18n.translateError(reply.code === "entry_changed" ? "favorite_changed" : reply.code ?? "tag_save_failed");
+        }
+      },
       onEdit: favorite => withCurrentEntry(favorite, detail => {
         const draft: vault_domain_DraftPayload = detail.draft ?? {
           draftId: detail.entry.entryId,
@@ -2343,6 +2473,7 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         draftsCard.append(ul);
       }
     }
+    if (msg.tags) updateTags(msg.tags);
     if (msg.recents) recent = msg.recents;
     if (msg.items) {
       items = msg.items;

@@ -419,6 +419,29 @@ async function restoreSetup(h: Awaited<ReturnType<typeof createTestHarness>>) {
     currentPassword: dev.masterPassword, kdfWasmSource: kdfWasmBytes } };
 }
 
+test("Restore replaces the tags together with the entries that use them", async () => {
+  const h = await createTestHarness();
+  try {
+    const { rt, options } = await restoreSetup(h);
+    const old = await rt.saveTag({ name: "Before" });
+    const tagId = "22222222-2222-4333-8444-555555555555";
+    const entries = options.backup.entries.map(e => ({ ...e, payload: { ...e.payload, tagIds: [tagId] } }));
+    const file = { app: "PwdMngr", formatVersion: 1, encrypted: false, createdAt: "2026-03-01T10:00:00Z", banks: [],
+      tags: [{ tagId, name: "Restored", editedAt: h.isoNow() }], entries };
+    const valid = await rt.validateBackupOffline({ fileJson: JSON.stringify(file) });
+    if (!valid.ok) throw new Error(valid.code);
+    const twice = await rt.validateBackupOffline({ fileJson: JSON.stringify({ ...file, tags: [file.tags[0], file.tags[0]] }) });
+    assert.deepEqual(twice, { ok: false, code: "duplicate_tag_id" });
+    await rt.whenIdle();
+    const res = await rt.startRestoreFromValidatedBackup({ ...options, backup: valid.backup });
+    assert.equal(res.outcome, "Committed");
+    await rt.whenIdle();
+    assert.ok(old.ok);
+    assert.deepEqual(rt.listTags(), [{ tagId, name: "Restored", count: 1 }]);
+    assert.equal(rt.searchVault({ tagFilter: [tagId] }).items[0]?.title, "Replacement");
+  } finally { h.close(); }
+});
+
 for (const interruption of ["ticket", "stage", "activate", "reply"]) {
   test(`B24: real transport interruption at ${interruption} preserves local work until resolution, never resubmits`, async () => {
     const h = await createTestHarness();
@@ -847,6 +870,7 @@ test("Slice 1C: Encrypted & plaintext backup export (A12/A13/A41), offline valid
       FAST_KDF,
     );
     const legacyEnc = h.clientCore.exportVaultBackupEncrypted(
+      [],
       [],
       [],
       1,

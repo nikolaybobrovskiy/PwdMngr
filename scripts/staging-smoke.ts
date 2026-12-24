@@ -109,7 +109,7 @@ async function main(): Promise<void> {
       lastSeq: 0,
       latestSavedServerSeq: 0,
       passwordVersion: 1,
-      clientSyncVersion: 1,
+      clientSyncVersion: 2,
       syncPausedUpdate: false,
       activeSyncOpId: null,
       pendingOp: null,

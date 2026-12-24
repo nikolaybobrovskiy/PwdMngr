@@ -2,6 +2,7 @@ import type {
   vault_domain_EntryType,
   vault_domain_VaultEntryPayload,
 } from "../../../generated/ak0/ClientCore/ClientCore.ts";
+import { normalizeTagName, TAG_NAME_MAX } from "../tagName.ts";
 
 /**
  * Pure, zero-dependency mSecure 5/6 CSV parser and classifier.
@@ -34,6 +35,9 @@ export interface MsecureParsedCandidate {
   readonly originalTemplate: string;
   readonly payload: vault_domain_VaultEntryPayload;
   readonly bankName?: string;
+  readonly tagNames?: readonly string[];
+  /** How earlier versions saved this row, when that differs. Used only to recognize it as already imported. */
+  readonly earlierPayload?: vault_domain_VaultEntryPayload;
   readonly warnings: readonly string[];
 }
 
@@ -264,6 +268,28 @@ function normalizeUrlIfBare(raw: string): string {
   return s;
 }
 
+/** mSecure tags become real tags. Names over the 64-character limit stay in the notes. */
+function splitTags(cell: string, separator?: string): { readonly names: readonly string[]; readonly rest: string } {
+  const byNorm = new Map<string, string>();
+  const rest: string[] = [];
+  for (const part of separator ? cell.split(separator) : [cell]) {
+    const name = part.trim().replace(/\s+/g, " ");
+    if (!name || normalizeText(name) === "unassigned") continue;
+    if ([...name].length > TAG_NAME_MAX) rest.push(name);
+    else if (!byNorm.has(normalizeTagName(name))) byNorm.set(normalizeTagName(name), name);
+  }
+  return { names: [...byNorm.values()], rest: rest.join(",") };
+}
+
+function withTags(candidate: MsecureParsedCandidate, tags: ReturnType<typeof splitTags>): MsecureParsedCandidate {
+  return tags.names.length ? { ...candidate, tagNames: tags.names } : candidate;
+}
+
+// Earlier versions wrote tags into the notes. Ignore that line so importing the same file again finds those entries.
+function withoutTagLine(notes: string | undefined): string {
+  return (notes ?? "").replace(/^Tags: .*(?:\n|$)/m, "").replace(/^\n+|\n+$/g, "");
+}
+
 function buildSecureNoteBody(
   template: string,
   tags: string,
@@ -297,7 +323,7 @@ function mapRowToCandidate(
   }
   const rawTitle = row[0] ?? "";
   const template = (row[1] ?? "").trim();
-  const tags = (row[2] ?? "").trim();
+  const tags = splitTags(row[2] ?? "", ",").rest;
   const rawNote = unescapeInlineNewlines(row[3] ?? "");
   const title = stripMsecureTitleId(rawTitle) || template || `Entry ${rowIndex}`;
   const warnings: string[] = [];
@@ -569,12 +595,18 @@ function mapRowToCandidate(
       };
     }
 
+    // Before tags existed, a tag alone turned a passport into a SecureNote.
+    const hadTags = splitTags(row[2] ?? "", ",").names.length > 0;
     return {
       candidate: {
         id: `ms_${rowIndex}`,
         rowNumber: rowIndex,
         originalTemplate: template || "Passport",
         warnings,
+        ...(hadTags ? { earlierPayload: {
+          schemaVersion: 1, entryType: "SecureNote", title, favorite: false,
+          secureNote: { body: buildSecureNoteBody(template, "", "", parsedFields) },
+        } } : {}),
         payload: {
           schemaVersion: 1,
           entryType: "Passport",
@@ -641,7 +673,7 @@ function mapLegacySemicolonRow(
   if (row.length < 4) {
     return { error: `Row ${rowIndex}: fewer than 4 columns` };
   }
-  const group = (row[0] ?? "").trim();
+  const group = splitTags(row[0] ?? "").rest;
   const template = (row[1] ?? "").trim();
   const rawTitle = (row[2] ?? "").trim();
   const rawNote = unescapeInlineNewlines(row[3] ?? "");
@@ -885,7 +917,7 @@ export function parseMsecureCsv(
           continue;
         }
         if (res.candidate) {
-          candidates.push(res.candidate);
+          candidates.push(withTags(res.candidate, splitTags(semiRows[i]![0] ?? "")));
           for (const w of res.candidate.warnings) warningSet.add(w);
         }
       }
@@ -915,7 +947,7 @@ export function parseMsecureCsv(
       continue;
     }
     if (res.candidate) {
-      candidates.push(res.candidate);
+      candidates.push(withTags(res.candidate, splitTags(rows[i]![2] ?? "", ",")));
       for (const w of res.candidate.warnings) warningSet.add(w);
     }
   }
@@ -948,7 +980,7 @@ export function canonicalEntryFingerprint(
         p.website?.username ?? "",
         p.website?.email ?? "",
         p.website?.password ?? "",
-        p.website?.notes ?? "",
+        withoutTagLine(p.website?.notes),
       ]);
     case "PaymentCard":
       return JSON.stringify([
@@ -960,7 +992,7 @@ export function canonicalEntryFingerprint(
         norm(p.card?.expiration),
         p.card?.cvv ?? "",
         p.card?.pin ?? "",
-        p.card?.notes ?? "",
+        withoutTagLine(p.card?.notes),
       ]);
     case "Password":
       return JSON.stringify([
@@ -968,14 +1000,14 @@ export function canonicalEntryFingerprint(
         norm(p.title),
         p.password?.username ?? "",
         p.password?.password ?? "",
-        p.password?.notes ?? "",
+        withoutTagLine(p.password?.notes),
       ]);
     case "Code":
       return JSON.stringify([
         p.entryType,
         norm(p.title),
         p.code?.code ?? "",
-        p.code?.notes ?? "",
+        withoutTagLine(p.code?.notes),
       ]);
     case "Passport":
       return JSON.stringify([
@@ -991,7 +1023,7 @@ export function canonicalEntryFingerprint(
         norm(p.passport?.placeOfBirth),
       ]);
     case "SecureNote":
-      return JSON.stringify([p.entryType, norm(p.title), p.secureNote?.body ?? ""]);
+      return JSON.stringify([p.entryType, norm(p.title), withoutTagLine(p.secureNote?.body)]);
     case "SimpleNote":
       return JSON.stringify([p.entryType, norm(p.title), p.simpleNote?.body ?? ""]);
   }
@@ -1067,7 +1099,7 @@ export function classifyMsecureCandidates(
     const fp = canonicalEntryFingerprint(fpPayload, fpBankName);
     const cKeys = conflictKeys(c.payload);
     let status: MsecureCandidateStatus = "new";
-    if (seenExact.has(fp)) {
+    if (seenExact.has(fp) || (c.earlierPayload && seenExact.has(canonicalEntryFingerprint(c.earlierPayload)))) {
       status = "duplicate";
       duplicateCount++;
     } else if (cKeys.some((k) => seenConflicts.has(k))) {

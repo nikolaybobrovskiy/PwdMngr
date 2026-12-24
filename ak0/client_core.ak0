@@ -1438,6 +1438,14 @@ export fn decode_vault_bank(plaintext_json: string) -> Result<vault_domain.BankP
     vault_domain.decode_bank(plaintext_json)
 }
 
+export fn validate_and_encode_vault_tag(payload: vault_domain.TagPayload) -> Result<string, string> {
+    vault_domain.validate_and_encode_tag(payload)
+}
+
+export fn decode_vault_tag(plaintext_json: string) -> Result<vault_domain.TagPayload, string> {
+    vault_domain.decode_tag(plaintext_json)
+}
+
 export fn list_selectable_banks(
     banks: List<vault_domain.IndexedBank>,
     current_card_bank_id: Option<Uuid>,
@@ -1535,6 +1543,7 @@ export fn check_new_backup_password(
 export fn export_vault_backup_plaintext(
     entries: List<vault_domain.IndexedEntry>,
     banks: List<vault_domain.IndexedBank>,
+    tags: List<vault_domain.IndexedTag>,
     generation: i64,
     last_seq: i64,
     outbox_max_seq: i64,
@@ -1543,6 +1552,7 @@ export fn export_vault_backup_plaintext(
     backup_format.export_plaintext_backup(
         entries,
         banks,
+        tags,
         generation,
         last_seq,
         outbox_max_seq,
@@ -1553,6 +1563,7 @@ export fn export_vault_backup_plaintext(
 export fn export_vault_backup_encrypted(
     entries: List<vault_domain.IndexedEntry>,
     banks: List<vault_domain.IndexedBank>,
+    tags: List<vault_domain.IndexedTag>,
     generation: i64,
     last_seq: i64,
     outbox_max_seq: i64,
@@ -1566,6 +1577,7 @@ export fn export_vault_backup_encrypted(
     backup_format.export_encrypted_backup(
         entries,
         banks,
+        tags,
         generation,
         last_seq,
         outbox_max_seq,

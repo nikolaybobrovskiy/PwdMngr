@@ -60,7 +60,7 @@ async function main(): Promise<void> {
   const env: WorkerEnv = {
     DB: db,
     TICKET_HMAC_KEY: "synthetic-e2e-hmac-key-0123456789abcdef",
-    MIN_SYNC_VERSION: "1",
+    MIN_SYNC_VERSION: "2",
     ALLOW_TEST_BOOTSTRAP: "true",
     CORS_ORIGIN: "*",
     logSink: (entry) => capturedLogs.push(entry),

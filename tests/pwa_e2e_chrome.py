@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -40,6 +41,7 @@ CHROME_PROFILE_ROOT = r"I:\temp\ChromeHermes"
 EDGE_EXE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 EDGE_TEMP_PROFILE_ROOT = r"I:\temp\EdgePwdMngrE2E"
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SHOTS: Path | None = None
 
 
 def find_free_port() -> int:
@@ -1249,6 +1251,75 @@ async def run_e2e(
             })()""")
             assert header_check["bg"] not in ("transparent", "rgba(0, 0, 0, 0)") and header_check["bgImg"] == "none" and header_check["backdrop"] == "none", f"Bad header style: {header_check}"
             report["headerOpaque"] = header_check
+            # 11b-2. Tags: create on an entry, edit, filter, rename, merge and delete
+            async def tag_layout(name):
+                for width in (320, 390):
+                    await cdp.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 820, "deviceScaleFactor": 1, "mobile": True})
+                    bad = await cdp.eval_js("""(() => {
+                        const root = document.querySelector('dialog[open]') || document.documentElement;
+                        const out = [...root.querySelectorAll('button, input')].filter(visible).filter(b => {
+                            const r = b.getBoundingClientRect(); return r.left < 0 || r.right > innerWidth + 1 || r.height < 36; });
+                        return root.scrollWidth > root.clientWidth ? ['overflow'] : out.map(b => b.className + ':' + b.textContent);
+                    })()""")
+                    assert not bad, f"{name} at {width}: {bad}"
+                if SHOTS:
+                    for theme in ("light", "dark"):
+                        await cdp.eval_js(f"window.oldTheme ??= document.documentElement.dataset.theme; document.documentElement.dataset.theme = '{theme}'")
+                        await asyncio.sleep(0.3)  # button colors fade for 120 ms
+                        shot = await cdp.send("Page.captureScreenshot", {"format": "png"})
+                        (SHOTS / f"{name}-{theme}.png").write_bytes(base64.b64decode(shot["data"]))
+                    await cdp.eval_js("document.documentElement.dataset.theme = window.oldTheme")
+            await cdp.eval_js("document.querySelector('.entry-row button').click()")
+            await wait_until(cdp, "add tag on the entry", "visible(document.querySelector('.entry-detail .tag-add'))")
+            await tag_layout("detail-empty")
+            await cdp.eval_js("press('Add tag')")
+            await wait_until(cdp, "tag sheet", "document.activeElement === document.querySelector('.tag-picker[open] input')")
+            await cdp.eval_js("fillField('.tag-picker input', 'Семья')")
+            await tag_layout("picker-new")
+            await cdp.eval_js("press('Create tag')")
+            await wait_until(cdp, "new tag selected", "document.querySelector('.tag-picker [aria-pressed=true]')?.textContent === 'Семья'")
+            # An unmatched name still in the field is created by Done.
+            await cdp.eval_js("fillField('.tag-picker input', 'Travel documents and tickets'); press('Done')")
+            await wait_until(cdp, "both tags on the entry", "!document.querySelector('.tag-picker[open]') && document.querySelectorAll('.entry-detail .tag-chip:not(.tag-add)').length === 2 && !document.querySelector('.workspace').inert")
+            await tag_layout("detail-tags")
+            await cdp.eval_js("press('Семья')")
+            await wait_until(cdp, "sheet with choices", "document.querySelectorAll('.tag-picker[open] [aria-pressed=true]').length === 2 && document.activeElement.id === 'tag-picker-title'")
+            await tag_layout("picker")
+            await cdp.eval_js("document.querySelector('.tag-picker').close(); press('Edit')")
+            await wait_until(cdp, "tags in the editor", "document.querySelectorAll('.entry-editor .tag-removable').length === 2")
+            await tag_layout("editor")
+            await cdp.eval_js("press('Remove tag: Travel'); press('Save')")
+            await wait_until(cdp, "tag shown in the list", "!document.querySelector('.entry-editor') && document.querySelector('.entry-tags')?.textContent === 'Семья' && !testState.pending")
+            await tag_layout("list")
+            await cdp.eval_js("document.querySelector('.filter-button').click(); [...document.querySelectorAll('.filter-sheet .tag-chip')].find(b => b.textContent.startsWith('Travel')).click()")
+            await wait_until(cdp, "unused tag matches nothing", "document.querySelector('.filter-show').textContent === 'No matching entries' && !document.querySelector('.entry-row')")
+            await cdp.eval_js("[...document.querySelectorAll('.filter-sheet .tag-chip')].find(b => b.textContent === 'Семья').click()")
+            await wait_until(cdp, "any selected tag matches", "document.querySelector('.filter-show').textContent === 'Show 1 entry' && document.querySelectorAll('.entry-row').length === 1")
+            await tag_layout("filter")
+            await cdp.eval_js("document.querySelector('.filter-show').click()")
+            assert await cdp.eval_js("document.querySelectorAll('.filter-chips button').length === 2 && document.querySelector('.filter-button').dataset.active === 'true'")
+            await tag_layout("filtered")
+            await cdp.eval_js("press('Profile'); press('My tags')")
+            await wait_until(cdp, "tag manager", "document.querySelectorAll('.tag-row').length === 2")
+            await tag_layout("manager")
+            await cdp.eval_js("[...document.querySelectorAll('.tag-row')].find(b => b.textContent.startsWith('Travel')).click(); fillField('#tag-name', 'Trips')")
+            await tag_layout("rename")
+            await cdp.eval_js("press('Save')")
+            await wait_until(cdp, "tag renamed", "!document.querySelector('.tag-dialog[open]') && [...document.querySelectorAll('.tag-row strong')].some(x => x.textContent === 'Trips')")
+            await cdp.eval_js("[...document.querySelectorAll('.tag-row')].find(b => b.textContent.startsWith('Trips')).click(); fillField('#tag-name', 'семья'); press('Save')")
+            assert await cdp.eval_js("document.querySelector('.tag-dialog h2').textContent === 'Merge tags?'")
+            await tag_layout("merge")
+            await cdp.eval_js("press('Merge')")
+            await wait_until(cdp, "tags merged", "document.querySelectorAll('.tag-row').length === 1 && !document.querySelector('.tag-dialog[open]')")
+            await cdp.eval_js("document.querySelector('.tag-row').click(); press('Delete tag')")
+            await tag_layout("delete")
+            await cdp.eval_js("press('Delete tag')")
+            await wait_until(cdp, "tag deleted", "!document.querySelector('.tag-row') && !document.querySelector('.tag-dialog[open]') && !testState.pending")
+            await cdp.eval_js("press('Close')")
+            await wait_until(cdp, "profile after tags", "visible(document.querySelector('.profile-menu'))")
+            await cdp.eval_js("press('Back')")
+            await wait_until(cdp, "deleted tag leaves the filter", "document.querySelectorAll('.entry-row').length === 1 && !document.querySelector('.entry-tags') && !visible(document.querySelector('.filter-chips'))")
+            report["tags"] = True
             # 11c. mSecure CSV import end-to-end (secret-free preview, commit, duplicate re-check, cleanup)
             await cdp.eval_js("press('Profile'); press('Import from mSecure')")
             await wait_until(cdp, "mSecure import intro", "visible(document.querySelector('input[data-ms=file]'))")
@@ -2104,7 +2175,12 @@ def main() -> None:
     parser.add_argument("--backend", choices=["node", "workerd"], default="node")
     parser.add_argument("--url", default=None, help="Explicit remote staging URL")
     parser.add_argument("--disable-extensions", action="store_true")
+    parser.add_argument("--screenshots", type=Path, default=None, help="Save the tag screens in both themes to this directory")
     args = parser.parse_args()
+    if args.screenshots:
+        global SHOTS
+        SHOTS = args.screenshots
+        SHOTS.mkdir(parents=True, exist_ok=True)
     result = asyncio.run(
         run_e2e(
             browser=args.browser,

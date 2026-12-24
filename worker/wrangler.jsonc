@@ -16,7 +16,7 @@
     "run_worker_first": ["/api/*"]
   },
   "vars": {
-    "MIN_SYNC_VERSION": "1",
+    "MIN_SYNC_VERSION": "2",
     "ALLOW_TEST_BOOTSTRAP": "false"
   },
   "d1_databases": [
@@ -39,7 +39,7 @@
       "name": "pwdmngr-staging",
       "workers_dev": true,
       "vars": {
-        "MIN_SYNC_VERSION": "1",
+        "MIN_SYNC_VERSION": "2",
         "ALLOW_TEST_BOOTSTRAP": "true"
       },
       "d1_databases": [

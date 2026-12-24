@@ -25,19 +25,28 @@ export struct BackupBankItem {
 }
 
 @json(camel_case)
+export struct BackupTagItem {
+    tag_id: Uuid,
+    name: string,
+    edited_at: Instant,
+}
+
+@json(camel_case)
 export struct BackupEntryItem {
     entry_id: Uuid,
     edited_at: Instant,
     payload: vault_domain.VaultEntryPayload,
 }
 
-@json(camel_case)
+/// `tags` is missing in files created before tags existed.
+@json(camel_case, omit_null)
 struct BackupPlaintextWire {
     app: string,
     format_version: i64,
     encrypted: bool,
     created_at: Instant,
     banks: List<BackupBankItem>,
+    tags: Option<List<BackupTagItem>>,
     entries: List<BackupEntryItem>,
 }
 
@@ -96,6 +105,7 @@ export struct ValidatedBackup {
     bank_count: i64,
     archived_bank_count: i64,
     banks: List<BackupBankItem>,
+    tags: List<BackupTagItem>,
     entries: List<BackupEntryItem>,
 }
 
@@ -162,6 +172,7 @@ export fn validate_new_backup_password(
 fn build_backup_wire(
     entries: List<vault_domain.IndexedEntry>,
     banks: List<vault_domain.IndexedBank>,
+    tags: List<vault_domain.IndexedTag>,
     now_utc: Instant,
 ) -> BackupPlaintextWire {
     let sorted_banks = vault_domain.list_all_banks(banks);
@@ -180,12 +191,16 @@ fn build_backup_wire(
             payload: e.payload,
         }
     };
+    let tag_items: List<BackupTagItem> = for t in tags {
+        BackupTagItem { tag_id: t.tag_id, name: t.payload.name, edited_at: now_utc }
+    };
     BackupPlaintextWire {
         app: "PwdMngr",
         format_version: 1,
         encrypted: false,
         created_at: now_utc,
         banks: bank_items,
+        tags: if list_len(tag_items) == 0 { Option::None } else { Option::Some(tag_items) },
         entries: entry_items,
     }
 }
@@ -195,12 +210,13 @@ fn build_backup_wire(
 export fn export_plaintext_backup(
     entries: List<vault_domain.IndexedEntry>,
     banks: List<vault_domain.IndexedBank>,
+    tags: List<vault_domain.IndexedTag>,
     generation: i64,
     last_seq: i64,
     outbox_max_seq: i64,
     now_utc: Instant,
 ) -> Result<BackupExportResult, string> {
-    let wire = build_backup_wire(entries, banks, now_utc);
+    let wire = build_backup_wire(entries, banks, tags, now_utc);
     let file_json = json_encode(wire);
     Result::Ok(BackupExportResult {
         file_json: file_json,
@@ -220,6 +236,7 @@ export fn export_plaintext_backup(
 export fn export_encrypted_backup(
     entries: List<vault_domain.IndexedEntry>,
     banks: List<vault_domain.IndexedBank>,
+    tags: List<vault_domain.IndexedTag>,
     generation: i64,
     last_seq: i64,
     outbox_max_seq: i64,
@@ -233,7 +250,7 @@ export fn export_encrypted_backup(
     if bytes_len(kdf_output) != 32 || bytes_len(kdf_salt) < 16 {
         Result::Err("invalid_kdf_params")
     } else {
-        let plain_wire = build_backup_wire(entries, banks, now_utc);
+        let plain_wire = build_backup_wire(entries, banks, tags, now_utc);
         let plain_json = json_encode(plain_wire);
         match derive_backup_key(kdf_output, kdf_salt) {
             Result::Err(_) => Result::Err("kdf_derive_failed"),
@@ -362,6 +379,28 @@ struct BankValAcc {
     archived_count: i64,
 }
 
+/// Tag IDs in entries may dangle after a tag is deleted, so only the tag list itself is checked.
+fn validate_backup_tags(tags: List<BackupTagItem>) -> Option<string> {
+    let empty: Map<string, bool> = map_empty();
+    let acc = for t in tags fold acc = EntryValAcc { error: Option::None, seen_ids: empty } {
+        match acc.error {
+            Option::Some(_) => acc,
+            Option::None => {
+                let id_s = uuid_to_string(t.tag_id);
+                if map_contains(acc.seen_ids, id_s) {
+                    acc with { error: Option::Some("duplicate_tag_id") }
+                } else {
+                    match vault_domain.validate_and_encode_tag(vault_domain.TagPayload { schema_version: 1, name: t.name }) {
+                        Result::Err(err) => acc with { error: Option::Some(err) },
+                        Result::Ok(_) => acc with { seen_ids: map_set(acc.seen_ids, id_s, true) },
+                    }
+                }
+            },
+        }
+    };
+    acc.error
+}
+
 struct EntryValAcc {
     error: Option<string>,
     seen_ids: Map<string, bool>,
@@ -372,6 +411,7 @@ fn validate_backup_contents(
     created_at: Instant,
     encrypted: bool,
     banks: List<BackupBankItem>,
+    tags: List<BackupTagItem>,
     entries: List<BackupEntryItem>,
 ) -> Result<ValidatedBackup, string> {
     let empty_bm: Map<string, vault_domain.BankPayload> = map_empty();
@@ -438,7 +478,11 @@ fn validate_backup_contents(
                 }
             };
 
-            match e_acc.error {
+            let content_error = match e_acc.error {
+                Option::Some(err) => Option::Some(err),
+                Option::None => validate_backup_tags(tags),
+            };
+            match content_error {
                 Option::Some(err) => Result::Err(err),
                 Option::None => Result::Ok(ValidatedBackup {
                     format_version: format_version,
@@ -448,6 +492,7 @@ fn validate_backup_contents(
                     bank_count: list_len(banks),
                     archived_bank_count: b_acc.archived_count,
                     banks: banks,
+                    tags: tags,
                     entries: entries,
                 }),
             }
@@ -476,14 +521,18 @@ export fn validate_plaintext_backup(file_json: string) -> Result<ValidatedBackup
                                 edited_at: w.created_at,
                             }
                         };
-                        validate_backup_contents(0, w.created_at, false, migrated_banks, w.entries)
+                        let no_tags: List<BackupTagItem> = [];
+                        validate_backup_contents(0, w.created_at, false, migrated_banks, no_tags, w.entries)
                     },
                 }
             } else {
                 let parsed_v1: Result<BackupPlaintextWire, JsonError> = json_parse(file_json);
                 match parsed_v1 {
                     Result::Err(_) => Result::Err("invalid_backup_schema"),
-                    Result::Ok(w) => validate_backup_contents(w.format_version, w.created_at, false, w.banks, w.entries),
+                    Result::Ok(w) => {
+                        let no_tags: List<BackupTagItem> = [];
+                        validate_backup_contents(w.format_version, w.created_at, false, w.banks, option_or(w.tags, no_tags), w.entries)
+                    },
                 }
             }
         },
@@ -530,11 +579,13 @@ export fn validate_encrypted_backup(
                                                         {
                                                             Result::Err("backup_header_mismatch")
                                                         } else {
+                                                            let no_tags: List<BackupTagItem> = [];
                                                             validate_backup_contents(
                                                                 ver,
                                                                 inner_w.created_at,
                                                                 true,
                                                                 inner_w.banks,
+                                                                option_or(inner_w.tags, no_tags),
                                                                 inner_w.entries,
                                                             )
                                                         }

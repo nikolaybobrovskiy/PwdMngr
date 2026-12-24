@@ -98,6 +98,21 @@ export struct VaultEntryPayload {
     code: Option<CodeFields>,
     passport: Option<PassportFields>,
     simple_note: Option<SimpleNoteFields>,
+    /// IDs of UpsertTag records. A deleted tag may leave its ID here; it no longer resolves to a name.
+    tag_ids: Option<List<Uuid>>,
+}
+
+@json(camel_case)
+export struct TagPayload {
+    schema_version: i64,
+    name: string,
+}
+
+@json(camel_case)
+export struct IndexedTag {
+    tag_id: Uuid,
+    change_seq: i64,
+    payload: TagPayload,
 }
 
 @json(camel_case)
@@ -202,6 +217,7 @@ export struct EntryListItem {
     change_seq: i64,
     has_draft: bool,
     draft_conflict: DraftConflictKind,
+    tag_ids: List<Uuid>,
 }
 
 @json(camel_case, omit_null)
@@ -210,6 +226,8 @@ export struct SearchRequest {
     type_filter: Option<EntryType>,
     favorites_only: bool,
     recent_entry_ids: List<Uuid>,
+    /// Entries with ANY of these tags match. Missing or empty means no tag filter.
+    tag_filter: Option<List<Uuid>>,
 }
 
 @json(camel_case)
@@ -463,6 +481,23 @@ fn prepare_save(
     }
 }
 
+fn entry_tag_ids(payload: VaultEntryPayload) -> List<Uuid> {
+    let empty: List<Uuid> = [];
+    option_or(payload.tag_ids, empty)
+}
+
+/// Drop repeated IDs; an empty list is stored as a missing field, like entries saved before tags existed.
+fn canonical_tag_ids(payload: VaultEntryPayload) -> Option<List<Uuid>> {
+    let empty: List<Uuid> = [];
+    let unique = for id in entry_tag_ids(payload) fold acc = empty {
+        let seen = for known in acc fold hit = false {
+            hit || known == id
+        };
+        if seen { acc } else { list_push(acc, id) }
+    };
+    if list_len(unique) == 0 { Option::None } else { Option::Some(unique) }
+}
+
 /// Validate a VaultEntryPayload across all 7 types + A16 bank rules and return canonical JSON.
 export fn validate_and_encode_entry(
     payload: VaultEntryPayload,
@@ -482,6 +517,7 @@ export fn validate_and_encode_entry(
     } else if str_len(str_trim(payload.title)) == 0 {
         Result::Err("title_required")
     } else {
+        let tag_ids = canonical_tag_ids(payload);
         match payload.entry_type {
             EntryType::WebsiteLogin => match payload.website {
                 Option::None => Result::Err("missing_website_fields"),
@@ -497,6 +533,7 @@ export fn validate_and_encode_entry(
                     code: Option::None,
                     passport: Option::None,
                     simple_note: Option::None,
+                    tag_ids: tag_ids,
                 })),
             },
             EntryType::PaymentCard => match payload.card {
@@ -515,6 +552,7 @@ export fn validate_and_encode_entry(
                         code: Option::None,
                         passport: Option::None,
                         simple_note: Option::None,
+                        tag_ids: tag_ids,
                     })),
                 },
             },
@@ -532,6 +570,7 @@ export fn validate_and_encode_entry(
                     code: Option::None,
                     passport: Option::None,
                     simple_note: Option::None,
+                    tag_ids: tag_ids,
                 })),
             },
             EntryType::SecureNote => match payload.secure_note {
@@ -548,6 +587,7 @@ export fn validate_and_encode_entry(
                     code: Option::None,
                     passport: Option::None,
                     simple_note: Option::None,
+                    tag_ids: tag_ids,
                 })),
             },
             EntryType::Code => match payload.code {
@@ -564,6 +604,7 @@ export fn validate_and_encode_entry(
                     code: Option::Some(cd),
                     passport: Option::None,
                     simple_note: Option::None,
+                    tag_ids: tag_ids,
                 })),
             },
             EntryType::Passport => match payload.passport {
@@ -580,6 +621,7 @@ export fn validate_and_encode_entry(
                     code: Option::None,
                     passport: Option::Some(pp),
                     simple_note: Option::None,
+                    tag_ids: tag_ids,
                 })),
             },
             EntryType::SimpleNote => match payload.simple_note {
@@ -596,6 +638,7 @@ export fn validate_and_encode_entry(
                     code: Option::None,
                     passport: Option::None,
                     simple_note: Option::Some(n),
+                    tag_ids: tag_ids,
                 })),
             },
         }
@@ -621,6 +664,25 @@ export fn validate_and_encode_bank(payload: BankPayload) -> Result<string, strin
             name: trimmed,
             archived: payload.archived,
         }))
+    }
+}
+
+export fn validate_and_encode_tag(payload: TagPayload) -> Result<string, string> {
+    let name = str_collapse_whitespace(payload.name);
+    if str_len(name) == 0 {
+        Result::Err("tag_name_required")
+    } else if str_len(name) > 64 {
+        Result::Err("tag_name_too_long")
+    } else {
+        Result::Ok(json_encode(TagPayload { schema_version: 1, name: name }))
+    }
+}
+
+export fn decode_tag(plaintext_json: string) -> Result<TagPayload, string> {
+    let parsed: Result<TagPayload, JsonError> = json_parse(plaintext_json);
+    match parsed {
+        Result::Ok(t) => Result::Ok(t),
+        Result::Err(_) => Result::Err("invalid_tag_json"),
     }
 }
 
@@ -994,13 +1056,22 @@ export fn search_vault_entries(
 
     let norm_q = crypto_format.normalize_search(req.search_text);
     let tokens = split_search_tokens(norm_q);
+    let no_tags: List<Uuid> = [];
+    let empty_tags: Map<string, bool> = map_empty();
+    let tag_filter = for id in option_or(req.tag_filter, no_tags) fold tm = empty_tags {
+        map_set(tm, uuid_to_string(id), true)
+    };
+    let any_tag = map_is_empty(tag_filter);
     let flags: List<bool> = for e in entries {
         let type_ok = match req.type_filter {
             Option::None => true,
             Option::Some(tf) => e.payload.entry_type == tf,
         };
         let fav_ok = !req.favorites_only || e.payload.favorite;
-        if type_ok && fav_ok {
+        let tag_ok = any_tag || (for id in entry_tag_ids(e.payload) fold hit = false {
+            hit || map_contains(tag_filter, uuid_to_string(id))
+        });
+        if type_ok && fav_ok && tag_ok {
             let corpus = entry_search_corpus(e.payload, bank_map);
             corpus_matches_tokens(corpus, tokens)
         } else {
@@ -1024,6 +1095,7 @@ export fn search_vault_entries(
                 change_seq: e.change_seq,
                 has_draft: has_d,
                 draft_conflict: d_conf,
+                tag_ids: entry_tag_ids(e.payload),
             }
         },
     };
@@ -1054,6 +1126,7 @@ export fn search_vault_entries(
                             change_seq: ent.change_seq,
                             has_draft: has_d,
                             draft_conflict: d_conf,
+                            tag_ids: entry_tag_ids(ent.payload),
                         };
                         RecentsAcc {
                             seen: map_set(pair.seen, rid_s, true),
