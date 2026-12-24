@@ -69,6 +69,7 @@ import {
   type MsecureParsedCandidate,
   type MsecurePreviewSummary,
 } from "../adapters/msecureImport.ts";
+import { matchesClearFilter, type ClearCandidate, type ClearFilter, type ClearResult } from "../clearFilter.ts";
 import { normalizeTagName } from "../tagName.ts";
 import type { AccessRequest, AccessResult } from "../access.ts";
 import { executeAccess } from "./accessService.ts";
@@ -507,7 +508,57 @@ export class VaultRuntime {
     }
   }
 
-  async deleteSavedEntry(entryId: string, expectedChangeSeq: number, hasDraft: boolean): Promise<MutationResult> {
+  listClearCandidates(): readonly ClearCandidate[] {
+    if (!this.vaultKeyB64) return [];
+    return [...this.decryptedEntries.values()]
+      .map(({ entryId, payload }) => ({ entryId, title: payload.title, entryType: payload.entryType, tagIds: payload.tagIds ?? [] }))
+      .sort((a, b) => a.title.localeCompare(b.title));
+  }
+
+  /**
+   * Delete only entries the user confirmed that still match the filter: ones synced in meanwhile, or changed so
+   * they no longer match, stay. Each is an ordinary deletion, so an interruption leaves a valid vault.
+   */
+  async clearEntries(entryIds: readonly string[], filter: ClearFilter, freshAuthVerified: boolean): Promise<ClearResult> {
+    const ids = [...new Set(entryIds)];
+    const refuse = (code: string): ClearResult => ({ ok: false, deleted: 0, left: ids.length, code });
+    if (!freshAuthVerified) return refuse("fresh_auth_required");
+    if (this.deferSyncDuringImport) return refuse("edits_blocked");
+    const { sessionEpoch, generation } = this.state;
+    let deleted = 0;
+    let code: string | undefined;
+    // As for an import: refresh the cache and sync once, not after every entry.
+    this.deferSyncDuringImport = true;
+    try {
+      for (const id of ids) {
+        this.checkWritable(sessionEpoch, generation);
+        const entry = this.decryptedEntries.get(id);
+        if (!entry || !matchesClearFilter(entry.payload, filter)) continue;
+        // The filter was checked on the cached copy, so the stored row must still be that version.
+        const result = await this.deleteEntryRow(id, row => row.changeSeq === entry.changeSeq && row.editedAt === entry.editedAt);
+        if (result.ok) deleted++;
+        else code = result.code;
+      }
+    } catch (error) {
+      code = error instanceof MutationRefused ? error.message : "local_storage_error";
+    } finally {
+      if (deleted && this.vaultKeyB64 && this.state.sessionEpoch === sessionEpoch) {
+        await this.hydrateUnlockedCache().catch(() => undefined);
+      }
+      this.deferSyncDuringImport = false;
+      if (deleted) this.triggerSync();
+    }
+    return { ok: !code, deleted, left: ids.length - deleted, ...(code ? { code } : {}) };
+  }
+
+  deleteSavedEntry(entryId: string, expectedChangeSeq: number, hasDraft: boolean): Promise<MutationResult> {
+    return this.deleteEntryRow(entryId, (entry, drafts) =>
+      entry.changeSeq === expectedChangeSeq && (drafts.length > 0) === hasDraft);
+  }
+
+  private async deleteEntryRow(
+    entryId: string, expected: (entry: StoredEntryRecord, drafts: readonly StoredDraftRecord[]) => boolean,
+  ): Promise<MutationResult> {
     const { sessionEpoch, generation } = this.state;
     const checkCurrent = () => this.checkWritable(sessionEpoch, generation);
     try {
@@ -515,8 +566,7 @@ export class VaultRuntime {
       const [entry, allDrafts] = await Promise.all([this.store.getEntry(entryId), this.store.listDrafts()]);
       checkCurrent();
       const drafts = allDrafts.filter(d => d.targetEntryId === entryId);
-      if (!entry || entry.isDeleted || entry.opKind !== "UpsertEntry" || entry.changeSeq !== expectedChangeSeq ||
-          (drafts.length > 0) !== hasDraft) return { ok: false, code: "entry_changed" };
+      if (!entry || entry.isDeleted || entry.opKind !== "UpsertEntry" || !expected(entry, drafts)) return { ok: false, code: "entry_changed" };
       return this.commitMutation({ kind: "DeleteEntryRequested", entryId, nowUtc: this.isoNow() }, {
         checkCurrent, deleteProof: { entry, drafts },
       });

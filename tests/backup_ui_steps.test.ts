@@ -336,3 +336,40 @@ test("diagnostics: last successful sync label, local-only, copy just the code", 
   all(root).find(n => n.dataset.bk === "diag-copy")!.click();
   assert.deepEqual(copied, ["STATUS_503"]);
 });
+
+test("clear: filters, exact confirmation, consent and results", () => {
+  const p = setup({ onListClear: () => {}, onClear: (...args: any[]) => p.calls.push({ name: "clear", args }) });
+  const list = () => p.handle.showClearList([
+    { entryId: "1", title: "Alpha", entryType: "SimpleNote", tagIds: ["t"] },
+    { entryId: "2", title: "Beta", entryType: "Password", tagIds: ["t"] },
+    { entryId: "3", title: "Gamma", entryType: "SimpleNote", tagIds: ["deleted-tag"] },
+  ], [{ tagId: "t", name: "Семья", count: 2 }, { tagId: "u", name: "Unused", count: 0 }] as any);
+  const chip = (text: string) => all(p.root).find(n => n.className === "tag-chip" && n.textContent === text)!;
+  p.q("open-clear").click();
+  assert.equal(p.q("clear-next").disabled, true, "nothing to confirm before the list arrives");
+  list();
+  assert.match(p.q("clear-scope").textContent, /всё хранилище: 3/);
+  assert.equal(chip("Unused"), undefined);
+  chip("Семья").click(); chip(ru.entryTypeLabel("SimpleNote")).click();
+  assert.match(p.q("clear-scope").textContent, /1 из 3/);
+  p.q("clear-next").click();
+  assert.ok(p.text().includes("Alpha") && !p.text().includes("Beta"));
+  assert.equal(p.q("clear-submit").disabled, true);
+  p.q("clear-master-pw").value = "m"; p.q("clear-master-pw").fire("input");
+  assert.equal(p.q("clear-submit").disabled, true, "password alone is not enough");
+  p.q("clear-ack").checked = true; p.q("clear-ack").fire("change");
+  p.q("clear-submit").click(); p.q("clear-submit").click();
+  assert.deepEqual(p.calls, [{ name: "clear", args: [["1"], { types: ["SimpleNote"], tagIds: ["t"] }, "m"] }]);
+  assert.equal(p.q("clear-master-pw").value, "");
+  p.handle.showClearResult({ ok: false, deleted: 0, left: 1, code: "fresh_auth_failed" });
+  assert.ok(p.vis("clear-error") && p.root.dataset.step === "clearConfirm");
+  p.q("clear-master-pw").value = "m"; p.q("clear-ack").checked = true; p.q("clear-ack").fire("change");
+  p.q("clear-submit").click();
+  p.handle.showClearResult({ ok: false, deleted: 1, left: 2, code: "local_storage_error" });
+  assert.equal(p.root.dataset.step, "home");
+  assert.ok(p.vis("clear-done") && /Не удалено: 2/.test(p.q("home-note").textContent));
+  p.q("open-clear").click(); list(); p.q("clear-next").click();
+  p.handle.mask();
+  assert.equal(p.root.dataset.step, "home");
+  assert.equal(p.text().includes("Alpha"), false);
+});

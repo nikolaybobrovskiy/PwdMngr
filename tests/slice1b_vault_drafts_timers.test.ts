@@ -1392,3 +1392,72 @@ test("Tags: sync, any-match filter, rename, merge, delete and drafts across two 
     assert.deepEqual(await a.rt.saveTag({ name: "Locked" }), { ok: false, code: "vault_locked" });
   } finally { h.close(); }
 });
+
+test("Clear vault: deletes only confirmed entries matching type and any tag, with their drafts, on both devices", async () => {
+  const h = await createTestHarness();
+  try {
+    const a = await h.bootstrapDevice("clear A");
+    const b = await h.bootstrapDevice("clear B", a.vaultKeyB64, a.accountId);
+    const sync = async () => { for (const d of [a, b, a]) { d.rt.triggerSyncNow(); await d.rt.whenIdle(); } };
+    const add = async (title: string, secure = false) => {
+      const draft = makeDraft(h.clientCore, secure
+        ? { schemaVersion: 1, entryType: "Password", title, favorite: false, password: { username: "", notes: "", password: "synthetic" } }
+        : { schemaVersion: 1, entryType: "SimpleNote", title, favorite: false, simpleNote: { body: "x" } });
+      assert.ok((await a.rt.saveLocalDraft(draft)).ok);
+      const res = await a.rt.saveDraftEntry({ draft });
+      if (!res.ok) throw new Error("save failed");
+      return res.entryId;
+    };
+    const titles = (rt: typeof a.rt) => rt.searchVault().items.map(i => i.title).sort();
+    const t1 = await a.rt.saveTag({ name: "Old" }), t2 = await a.rt.saveTag({ name: "Work" });
+    if (!t1.ok || !t2.ok) throw new Error("tag failed");
+    const n1 = await add("N1"), n2 = await add("N2"), n3 = await add("N3"), p1 = await add("P1", true);
+    assert.ok((await a.rt.setEntryTags(n1, [t1.tagId])).ok);
+    assert.ok((await a.rt.setEntryTags(n2, [t2.tagId])).ok);
+    assert.ok((await a.rt.setEntryTags(p1, [t1.tagId])).ok);
+    await sync();
+    const saved = (await a.rt.openEntryDetail(n1))!.entry;
+    assert.ok((await a.rt.saveLocalDraft(makeDraft(h.clientCore, { ...saved.payload, title: "N1 draft" }, { targetEntryId: n1 }))).ok);
+    assert.ok((await a.rt.saveLocalDraft(makeDraft(h.clientCore, { ...saved.payload, title: "New" }))).ok);
+    const all = [n1, n2, n3, p1];
+    assert.deepEqual(a.rt.listClearCandidates().map(e => e.title), ["N1", "N2", "N3", "P1"]);
+
+    assert.equal((await a.rt.clearEntries(all, { types: [], tagIds: [] }, false)).code, "fresh_auth_required");
+    assert.equal(titles(a.rt).length, 4);
+
+    a.rt.setOnline(false);
+    const filter = { types: ["SimpleNote" as const], tagIds: [t1.tagId, t2.tagId] };
+    // A failed write is reported and leaves its entry; running again finishes the job.
+    const commit = a.store.commitGuardedLocalSave.bind(a.store);
+    let writes = 0;
+    a.store.commitGuardedLocalSave = async (op, guard) => {
+      if (++writes === 2) throw new DOMException("full", "QuotaExceededError");
+      return commit(op, guard);
+    };
+    try {
+      assert.deepEqual(await a.rt.clearEntries(all, filter, true), { ok: false, deleted: 1, left: 3, code: "local_storage_error" });
+    } finally { a.store.commitGuardedLocalSave = commit; }
+    assert.deepEqual(titles(a.rt), ["N2", "N3", "P1"]);
+    // The stored row moved on since the cache was filled: it may no longer match, so it stays.
+    const getEntry = a.store.getEntry.bind(a.store);
+    a.store.getEntry = async id => { const row = await getEntry(id); return row && { ...row, changeSeq: row.changeSeq + 1 }; };
+    try { assert.equal((await a.rt.clearEntries([n2], filter, true)).code, "entry_changed"); }
+    finally { a.store.getEntry = getEntry; }
+    assert.deepEqual(await a.rt.clearEntries([n2], filter, true), { ok: true, deleted: 1, left: 0 });
+    assert.deepEqual((await a.store.listDrafts()).map(d => d.targetEntryId ?? null), [null], "only the draft of a new entry stays");
+
+    a.rt.setOnline(true);
+    await sync();
+    assert.deepEqual(titles(b.rt), ["N3", "P1"]);
+    assert.equal(b.rt.listTags().length, 2, "tags stay");
+
+    // An entry the user did not confirm is kept even when clearing everything.
+    const late = await add("Late");
+    assert.deepEqual(await a.rt.clearEntries([n3, p1], { types: [], tagIds: [] }, true), { ok: true, deleted: 2, left: 0 });
+    await sync();
+    assert.deepEqual(titles(b.rt), ["Late"]);
+    a.rt.lock();
+    assert.equal((await a.rt.clearEntries([late], { types: [], tagIds: [] }, true)).code, "vault_locked");
+    assert.deepEqual(a.rt.listClearCandidates(), []);
+  } finally { h.close(); }
+});

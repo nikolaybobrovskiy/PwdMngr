@@ -1497,6 +1497,8 @@ function openBackupPanel(startCreate = false): void {
     onReconfirmRestore: (currentContentRevision, masterPassword) =>
       send({ type: "reconfirm_restore", panelId, currentContentRevision, masterPassword }),
     onCancelRestore: () => send({ type: "cancel_restore" }),
+    onListClear: () => send({ type: "list_clear", panelId }),
+    onClear: (entryIds, filter, masterPassword) => send({ type: "clear_entries", panelId, entryIds, filter, masterPassword }),
     onClose: clearWorkspace,
   });
   workspaceSlot.replaceChildren(activeBackupHandle.element);
@@ -1968,6 +1970,16 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   if (msg.type === "backup_exported") {
     if (msg.ok) selectedExportId = msg.exportId ?? null;
     activeBackupHandle?.showExportedFile(msg);
+    return;
+  }
+
+  if (msg.type === "clear_list") {
+    activeBackupHandle?.showClearList(msg.entries, msg.tags);
+    return;
+  }
+
+  if (msg.type === "clear_result") {
+    activeBackupHandle?.showClearResult(msg.result);
     return;
   }
 

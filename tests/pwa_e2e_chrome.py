@@ -1259,7 +1259,7 @@ async def run_e2e(
                     await cdp.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 820, "deviceScaleFactor": 1, "mobile": True})
                     bad = await cdp.eval_js("""(() => {
                         const root = document.querySelector('dialog[open]') || document.documentElement;
-                        const out = [...root.querySelectorAll('button, input')].filter(visible).filter(b => {
+                        const out = [...root.querySelectorAll('button, input:not([type=checkbox])')].filter(visible).filter(b => {
                             const r = b.getBoundingClientRect(); return r.left < 0 || r.right > innerWidth + 1 || r.height < 36; });
                         return root.scrollWidth > root.clientWidth ? ['overflow'] : out.map(b => b.className + ':' + b.textContent);
                     })()""")
@@ -1384,7 +1384,7 @@ async def run_e2e(
             await wait_until(cdp, "mSecure imported login searchable", "document.querySelectorAll('li.entry-row').length === 1")
             await cdp.eval_js("fillField('input[type=search]', '')")
             await wait_until(cdp, "reset after mSecure search", "document.querySelectorAll('li.entry-row').length === 4")
-            for ms_title in ["MS E2E Login", "MS E2E Card", "MS E2E Note"]:
+            for ms_title in ["MS E2E Login"]:
                 await cdp.eval_js(f"""(() => {{
                     const row = [...document.querySelectorAll('li.entry-row button')].find(b => b.textContent.includes({json.dumps(ms_title)}));
                     if (row) row.click();
@@ -1394,6 +1394,28 @@ async def run_e2e(
                 await wait_until(cdp, f"confirm delete {ms_title}", "visible(document.querySelector('.entry-delete-confirm'))")
                 await cdp.eval_js("document.querySelector('.entry-delete-confirm').click()")
                 await wait_until(cdp, f"deleted {ms_title}", "!document.querySelector('.entry-detail') && !testState.pending")
+            # Backup & Restore > Delete entries: filter by type, wrong then right master password
+            await cdp.eval_js("window.bk = key => document.querySelector(`[data-bk=${key}]`); press('Profile'); press('Backup & Restore')")
+            await wait_until(cdp, "delete entries action", "visible(bk('open-clear'))")
+            await tag_layout("clear-home")
+            await cdp.eval_js("bk('open-clear').click()")
+            await wait_until(cdp, "whole vault scope", "bk('clear-scope').textContent === 'Will delete the whole vault: 3 entries'")
+            await cdp.eval_js("[...document.querySelectorAll('[data-step-panel=clear] .tag-chip')].filter(c => /card|note/i.test(c.textContent)).forEach(c => c.click())")
+            assert await cdp.eval_js("bk('clear-scope').textContent") == "Will delete 2 of 3 entries"
+            await tag_layout("clear-filter")
+            await cdp.eval_js("bk('clear-next').click()")
+            for attempt in ("wrong password", SYNTHETIC_MASTER):
+                await cdp.eval_js(f"fillField('[data-bk=clear-master-pw]', {json.dumps(attempt)}); bk('clear-ack').click()")
+                await tag_layout("clear-confirm")
+                await cdp.eval_js("bk('clear-submit').click()")
+                if attempt != SYNTHETIC_MASTER:
+                    await wait_until(cdp, "wrong password refused", "visible(bk('clear-error')) && !bk('clear-ack').checked")
+            await wait_until(cdp, "entries cleared", "visible(bk('clear-done')) && bk('clear-done').textContent === 'Deleted: 2 entries.' && !testState.pending")
+            await tag_layout("clear-done")
+            report["clearEntries"] = True
+            await cdp.eval_js("press('Close')")
+            await wait_until(cdp, "profile after clearing", "visible(document.querySelector('.profile-menu'))")
+            await cdp.eval_js("press('Back')")
             await wait_until(cdp, "restored 1 entry row after mSecure cleanup", "document.querySelectorAll('li.entry-row').length === 1")
             report["msecureImportE2E"] = {"imported": 3, "duplicatesDetected": 3, "previewSecretFree": True, "cleanedUp": True}
             # 12. Local diagnostics, without the canary

@@ -38,6 +38,7 @@ import {
   type TagSummary,
   type ValidatedRestoreResult,
 } from "./vaultRuntime.ts";
+import type { ClearCandidate, ClearFilter, ClearResult } from "../clearFilter.ts";
 
 /**
  * Dedicated Web Worker hosting synchronous ClientCore.wasm + disposable ak0_wasm_kdf.wasm (A1).
@@ -153,6 +154,9 @@ export type WorkerCommand =
       readonly plaintextWarningAccepted: boolean;
     }
   | { readonly type: "confirm_backup_saved"; readonly panelId: number; readonly exportId: number }
+  | { readonly type: "list_clear"; readonly panelId: number }
+  | { readonly type: "clear_entries"; readonly panelId: number; readonly entryIds: readonly string[]; readonly filter: ClearFilter;
+      readonly masterPassword: string }
   | { readonly type: "inspect_backup"; readonly panelId: number; readonly fileJson: string }
   | { readonly type: "validate_backup"; readonly panelId: number; readonly fileJson: string; readonly filePassword?: string }
   | {
@@ -364,6 +368,8 @@ export type WorkerMessage =
       readonly bankCount?: number;
       readonly code?: string;
     }
+  | { readonly type: "clear_list"; readonly panelId: number; readonly entries: readonly ClearCandidate[]; readonly tags: readonly TagSummary[] }
+  | { readonly type: "clear_result"; readonly panelId: number; readonly result: ClearResult }
   | {
       readonly type: "backup_header";
       readonly panelId: number;
@@ -1554,6 +1560,29 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           ...(res.ok ? { ok: true, meta: owner.getBackupMeta() } : res),
         } satisfies WorkerMessage);
         await postFullView();
+        return;
+      }
+
+      case "list_clear": {
+        self.postMessage({ type: "clear_list", panelId: cmd.panelId, entries: runtime.listClearCandidates(),
+          tags: runtime.listTags() } satisfies WorkerMessage);
+        return;
+      }
+
+      case "clear_entries": {
+        const owner = runtime;
+        const { sessionEpoch } = owner.getState();
+        const current = () => owner === runtime && owner.isUnlockedInMemory() && owner.getState().sessionEpoch === sessionEpoch;
+        const authOk = await owner.verifyFreshMasterPasswordOffline({ password: cmd.masterPassword, kdfWasmSource: kdfBytes })
+          .catch(() => false);
+        if (!current()) return;
+        const result = authOk ? await owner.clearEntries(cmd.entryIds, cmd.filter, true)
+          : { ok: false, deleted: 0, left: cmd.entryIds.length, code: "fresh_auth_failed" };
+        if (!current()) return;
+        self.postMessage({ type: "clear_result", panelId: cmd.panelId, result } satisfies WorkerMessage);
+        await postFullView();
+        await owner.whenIdle().catch(() => undefined);
+        if (current()) await postFullView();
         return;
       }
 

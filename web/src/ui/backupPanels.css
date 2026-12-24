@@ -8,6 +8,8 @@
 .backup-step .conflict-banner,
 .backup-diag,
 [data-bk="restore-compare"],
+[data-bk="clear-facts"],
+[data-bk="clear-done"],
 [data-bk="verify-summary"] {
   padding: 16px;
   border: 1px solid var(--line);
@@ -93,7 +95,7 @@
   background: var(--muted);
   mask: var(--i-right) center/contain no-repeat;
 }
-.backup-btn:is([data-bk="format-plaintext"], [data-bk="open-restore"])::before {
+.backup-btn:is([data-bk="format-plaintext"], [data-bk="open-restore"], [data-bk="open-clear"])::before {
   color: var(--warn-border);
 }
 .backup-step .backup-btn[data-bk$="-back"] {
@@ -123,21 +125,21 @@
   background: var(--warn-bg);
   border: none;
 }
-.backup-panel [data-bk="restore-warning"] {
+.backup-panel :is([data-bk="restore-warning"], [data-bk="clear-warning"]) {
   background: color-mix(in srgb, var(--danger) 9%, var(--bg));
   font-size: 14px;
 }
-.backup-panel [data-bk="restore-warning"] p:first-child {
+.backup-panel :is([data-bk="restore-warning"], [data-bk="clear-warning"]) p:first-child {
   color: var(--danger);
   font-weight: 600;
 }
-.backup-panel [data-bk="restore-submit"]:enabled {
+.backup-panel :is([data-bk="restore-submit"], [data-bk="clear-submit"]):enabled {
   background: #a43027;
   color: white;
   min-height: 54px;
   border: 0;
 }
-.backup-panel [data-bk="verify-summary"] {
+.backup-panel :is([data-bk="verify-summary"], [data-bk="clear-done"]) {
   background: var(--tint);
 }
 .backup-panel .backup-diag {
@@ -183,4 +185,14 @@
   opacity: 0;
   cursor: pointer;
   padding: 0;
+}
+.clear-heading {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: -5px;
+}
+[data-bk="clear-scope"] {
+  font-weight: 600;
+  margin-top: 6px;
 }

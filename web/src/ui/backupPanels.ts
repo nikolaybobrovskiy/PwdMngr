@@ -6,13 +6,16 @@ import type {
 import type { BackupReminderMeta } from "../adapters/idb.ts";
 import type { I18nController } from "../i18n/messages.ts";
 import type { DiagnosticsSnapshot, ValidatedRestoreResult } from "../worker/vaultRuntime.ts";
-import { el } from "./entryForms.ts";
+import { matchesClearFilter, type ClearCandidate, type ClearFilter, type ClearResult } from "../clearFilter.ts";
+import type { TagSummary } from "../worker/vaultRuntime.ts";
+import { el, ENTRY_TYPES } from "./entryForms.ts";
+import { entryCount, toggleChip } from "./tags.ts";
 
 /**
  * Slice 1C Backup/Validate/Restore Panel & Local-Only Diagnostics Panel (A12, A13, A17, A18, A41, B3, B5, B6, R11).
  *
  * Step flow (root `data-step`): home → format → details → exporting → saved;
- * home → verify → restore. Elements used by tests/E2E carry `data-bk`.
+ * home → verify → restore; home → clear → clearConfirm. Elements used by tests/E2E carry `data-bk`.
  */
 
 export interface BackupPanelHandle {
@@ -33,6 +36,8 @@ export interface BackupPanelHandle {
     readonly backup?: backup_format_ValidatedBackup;
     readonly code?: string;
   }): void;
+  showClearList(entries: readonly ClearCandidate[], tags: readonly TagSummary[]): void;
+  showClearResult(result: ClearResult): void;
   showRestoreResult(result: ValidatedRestoreResult): void;
   setCanRestoreOnline(canRestoreOnline: boolean): void;
   /** Answer to onConfirmSaved(). Success requires ok && meta; anything else stays retryable. */
@@ -43,7 +48,7 @@ export interface BackupPanelHandle {
   dispose(): void;
 }
 
-type Step = "home" | "format" | "details" | "exporting" | "saved" | "verify" | "restore";
+type Step = "home" | "format" | "details" | "exporting" | "saved" | "verify" | "restore" | "clear" | "clearConfirm";
 type Format = "encrypted" | "plaintext";
 const SLOW_MS = 15_000;
 
@@ -71,6 +76,8 @@ export function renderBackupRestorePanel(opts: {
   readonly onRestoreOnline: (backup: backup_format_ValidatedBackup, lossWarningAccepted: boolean, masterPassword: string) => void;
   readonly onReconfirmRestore: (currentContentRevision: number, masterPassword: string) => void;
   readonly onCancelRestore: () => void;
+  readonly onListClear?: () => void;
+  readonly onClear?: (entryIds: readonly string[], filter: ClearFilter, masterPassword: string) => void;
   readonly onClose: () => void;
 }): BackupPanelHandle {
   const { i18n } = opts;
@@ -114,7 +121,9 @@ export function renderBackupRestorePanel(opts: {
 
   // B5: confirmed backup date and restore dates are separate facts.
   const metaBox = tag(el("div", { className: "muted backup-meta" }), "meta");
+  let lastBackupAt = opts.backupMeta.lastConfirmedBackupAt;
   const renderMeta = (meta: BackupReminderMeta) => {
+    lastBackupAt = meta.lastConfirmedBackupAt;
     const rows = [
       tag(el("div", { text: i18n.t("lastBackupDate", { date: i18n.formatDate(meta.lastConfirmedBackupAt) }) }), "meta-backup"),
       tag(el("div", { text: i18n.t("lastRestoreDate", { date: i18n.formatDate(meta.lastRestoreAt) }) }), "meta-restore"),
@@ -144,9 +153,13 @@ export function renderBackupRestorePanel(opts: {
   openRestoreBtn.dataset.icon = "clock";
   openVerifyBtn.append(el("small", { text: t("Leaves your vault unchanged", "Не меняет записи") }));
   openRestoreBtn.append(el("small", { text: t("Replaces entries, banks and tags", "Заменит записи, банки и метки") }));
+  const openClearBtn = btn("open-clear", t("Delete entries", "Удалить записи"));
+  openClearBtn.dataset.icon = "trash";
+  openClearBtn.append(el("small", { text: t("The whole vault, or by tag and type", "Всё хранилище или по меткам и типам") }));
+  const clearDone = note("clear-done");
   const homeNote = note("home-note", "banner-warn");
   const homeActions = el("div", { className: "backup-actions" });
-  homeActions.append(createBtn, openVerifyBtn, openRestoreBtn);
+  homeActions.append(clearDone, createBtn, openVerifyBtn, openRestoreBtn, openClearBtn);
   home.append(el("p", { className: "muted", text: i18n.t("exportOtherDeviceNote") }), homeActions, homeNote);
 
   // ---------------- FORMAT ----------------
@@ -305,9 +318,41 @@ export function renderBackupRestorePanel(opts: {
     lossLabel, restoreSubmit, restoreOffline, a18Box,
     restoreBusy, restoreStatus, restoreError, restoreBack);
 
-  wrap.append(home, format, details, exporting, saved, verify, restore);
-  const boxes: Record<Step, HTMLElement> = { home, format, details, exporting, saved, verify, restore };
+  // ---------------- CLEAR (choose, then confirm) ----------------
+  const clear = stepBox("clear");
+  const clearTags = el("div", { className: "tag-choices" });
+  const clearTypes = el("div", { className: "tag-choices" });
+  const clearTagsTitle = el("p", { className: "clear-heading", text: t("Tags", "Метки") });
+  const clearTypesTitle = el("p", { className: "clear-heading", text: t("Entry type", "Тип записи") });
+  const clearScope = tag(el("p", { text: "" }), "clear-scope");
+  clearScope.setAttribute("role", "status");
+  const clearNext = btn("clear-next", t("Continue", "Продолжить"), "primary");
+  const clearBack = btn("clear-back", t("Back", "Назад"));
+  clear.append(el("p", { className: "muted", text: t(
+    "Choose what to delete. With nothing selected, all entries are deleted.",
+    "Выберите, что удалить. Если ничего не выбрано, удалятся все записи.",
+  ) }), clearTagsTitle, clearTags, clearTypesTitle, clearTypes, clearScope, clearNext, clearBack);
+
+  const clearConfirm = stepBox("clearConfirm");
+  const clearFacts = tag(el("div"), "clear-facts");
+  const clearWarn = tag(el("div", { className: "banner-warn" }), "clear-warning");
+  const clearBackup = btn("clear-backup", t("Create a backup first", "Сначала создать копию"));
+  const clearPw = pw("clear-master-pw", i18n.t("freshMasterPasswordLabel"));
+  const clearAckLabel = el("label", { className: "checkbox-row" });
+  const clearAck = tag(el("input", { type: "checkbox" }), "clear-ack");
+  clearAckLabel.append(clearAck, el("span", { text: t("I understand these entries cannot be recovered without a backup.",
+    "Я понимаю, что без резервной копии эти записи не восстановить.") }));
+  const clearSubmit = btn("clear-submit", "", "danger");
+  const clearBusy = note("clear-busy");
+  const clearError = note("clear-error", "banner-warn");
+  const clearConfirmBack = btn("clear-confirm-back", t("Back", "Назад"));
+  clearConfirm.append(clearFacts, clearWarn, clearBackup, withLabel(clearPw, t("Current master password", "Текущий мастер-пароль")),
+    clearAckLabel, clearSubmit, clearBusy, clearError, clearConfirmBack);
+
+  wrap.append(home, format, details, exporting, saved, verify, restore, clear, clearConfirm);
+  const boxes: Record<Step, HTMLElement> = { home, format, details, exporting, saved, verify, restore, clear, clearConfirm };
   let restoring = false;
+  let clearHeading = "";
   const go = (next: Step) => {
     heading.textContent = ({
       home: t("Backups", "Резервные копии"), format: t("Create backup", "Создать копию"),
@@ -315,6 +360,7 @@ export function renderBackupRestorePanel(opts: {
       saved: t("Did you save the file?", "Файл сохранился?"),
       verify: restoring ? t("Choose a backup", "Выбор копии") : t("Check a backup", "Проверить копию"),
       restore: t("Replace your vault?", "Заменить хранилище?"),
+      clear: t("Delete entries", "Удалить записи"), clearConfirm: clearHeading,
     })[next];
     metaBox.hidden = next !== "home";
     if (wrap.isConnected) window.scrollTo(0, 0);
@@ -470,6 +516,84 @@ export function renderBackupRestorePanel(opts: {
   downloadRetry.addEventListener("click", () => {
     if (disposed) return;
     if (triggerDownload()) showSavedQuestion(false);
+  });
+
+  // ================= CLEAR LOGIC =================
+  let clearEntries: readonly ClearCandidate[] | null = null;
+  let clearing = false;
+  let clearSelection: readonly ClearCandidate[] = [];
+  const pickedTypes = new Set<ClearCandidate["entryType"]>();
+  const pickedTags = new Set<string>();
+  const clearFilter = (): ClearFilter => ({ types: [...pickedTypes], tagIds: [...pickedTags] });
+  const refreshClear = () => {
+    clearSelection = (clearEntries ?? []).filter(e => matchesClearFilter(e, clearFilter()));
+    const n = clearSelection.length;
+    clearScope.textContent = !clearEntries ? t("Loading…", "Загрузка…")
+      : !clearEntries.length ? t("The vault has no entries.", "В хранилище нет записей.")
+      : !n ? t("No entries match.", "Подходящих записей нет.")
+      : n === clearEntries.length ? t(`Will delete the whole vault: ${entryCount(n, i18n)}`, `Удалится всё хранилище: ${entryCount(n, i18n)}`)
+      : t(`Will delete ${n} of ${entryCount(clearEntries.length, i18n)}`, `Удалится: ${n} из ${clearEntries.length}`);
+    clearNext.disabled = !n;
+  };
+  const refreshClearConfirm = () => {
+    clearSubmit.disabled = clearing || !clearAck.checked || !clearPw.value;
+    clearPw.disabled = clearAck.disabled = clearBackup.disabled = clearConfirmBack.disabled = clearing;
+  };
+  const resetClearConsent = () => { clearPw.value = ""; clearAck.checked = false; say(clearError, ""); say(clearBusy, ""); refreshClearConfirm(); };
+  const chipFor = <T>(name: string, key: T, picked: Set<T>) => {
+    const chip = toggleChip(name, picked.has(key));
+    chip.addEventListener("click", () => {
+      if (disposed) return;
+      const on = !picked.delete(key);
+      if (on) picked.add(key);
+      chip.setAttribute("aria-pressed", String(on));
+      if (on) chip.dataset.icon = "check"; else delete chip.dataset.icon;
+      refreshClear();
+    });
+    return chip;
+  };
+  openClearBtn.addEventListener("click", () => {
+    if (disposed || clearing) return;
+    clearEntries = null;
+    pickedTypes.clear(); pickedTags.clear();
+    clearTags.replaceChildren(); clearTypes.replaceChildren();
+    clearTagsTitle.hidden = clearTypesTitle.hidden = true;
+    say(clearDone, ""); say(homeNote, "");
+    refreshClear();
+    go("clear");
+    opts.onListClear?.();
+  });
+  clearBack.addEventListener("click", () => { if (!disposed) go("home"); });
+  clearNext.addEventListener("click", () => {
+    if (disposed || clearNext.disabled) return;
+    const n = clearSelection.length;
+    const count = entryCount(n, i18n);
+    clearHeading = n === clearEntries?.length ? t("Clear the vault?", "Очистить хранилище?") : t(`Delete ${count}?`, `Удалить ${count}?`);
+    const shown = clearSelection.slice(0, 5).map(e => el("div", { text: e.title }));
+    if (n > 5) shown.push(el("div", { className: "muted", text: t(`and ${n - 5} more`, `и ещё ${n - 5}`) }));
+    clearFacts.replaceChildren(...shown);
+    clearWarn.replaceChildren(
+      el("p", { text: t("The entries and their drafts will be deleted from all your devices after syncing. This cannot be undone.",
+        "Записи и их черновики удалятся со всех ваших устройств после синхронизации. Отменить это нельзя.") }),
+      el("p", { text: t("Banks, tags and drafts of new entries stay.", "Банки, метки и черновики новых записей останутся.") }),
+      el("p", { text: i18n.t("lastBackupDate", { date: i18n.formatDate(lastBackupAt) }) }),
+    );
+    clearSubmit.textContent = t(`Delete ${count}`, `Удалить ${count}`);
+    resetClearConsent();
+    go("clearConfirm");
+  });
+  clearBackup.addEventListener("click", () => { if (!disposed && !clearing) { resetClearConsent(); startFormat(); } });
+  clearConfirmBack.addEventListener("click", () => { if (!disposed && !clearing) { resetClearConsent(); go("clear"); } });
+  clearPw.addEventListener("input", () => { if (!disposed) refreshClearConfirm(); });
+  clearAck.addEventListener("change", () => { if (!disposed) refreshClearConfirm(); });
+  clearSubmit.addEventListener("click", () => {
+    if (disposed || clearing || step !== "clearConfirm" || !clearAck.checked || !clearPw.value || !clearSelection.length) return;
+    const password = clearPw.value;
+    resetClearConsent();
+    clearing = true;
+    say(clearBusy, t("Deleting… Keep the app open.", "Удаляем… Не закрывайте приложение."));
+    refreshClearConfirm();
+    opts.onClear?.(clearSelection.map(e => e.entryId), clearFilter(), password);
   });
 
   // ================= VERIFY / RESTORE LOGIC =================
@@ -646,6 +770,10 @@ export function renderBackupRestorePanel(opts: {
   });
 
   const dropAll = () => {
+    resetClearConsent();
+    clearEntries = null;
+    clearSelection = [];
+    clearFacts.replaceChildren();
     clearExportSecrets();
     abandonExport();
     pendingDownload = null;
@@ -749,6 +877,33 @@ export function renderBackupRestorePanel(opts: {
         archived: res.backup.archivedBankCount,
       })}. ${t("A readable file does not prove it covers current data.", "Читаемый файл не доказывает, что он содержит текущие данные.")}`);
       toRestore.hidden = restoreLocked;
+    },
+    showClearList(entries, tags) {
+      if (disposed || step !== "clear") return;
+      clearEntries = entries;
+      const usedTags = tags.filter(x => entries.some(e => e.tagIds.includes(x.tagId)));
+      const usedTypes = ENTRY_TYPES.filter(x => entries.some(e => e.entryType === x.id));
+      clearTags.replaceChildren(...usedTags.map(x => chipFor(x.name, x.tagId, pickedTags)));
+      clearTypes.replaceChildren(...usedTypes.map(x => chipFor(i18n.entryTypeLabel(x.id), x.id, pickedTypes)));
+      clearTagsTitle.hidden = !usedTags.length;
+      clearTypesTitle.hidden = !usedTypes.length;
+      refreshClear();
+    },
+    showClearResult(result) {
+      if (disposed || !clearing) return;
+      clearing = false;
+      resetClearConsent();
+      if (!result.deleted && result.code) {
+        // The panel may have returned to the overview while the app was hidden.
+        say(step === "clearConfirm" ? clearError : homeNote, i18n.translateError(result.code));
+        return;
+      }
+      say(clearDone, t(`Deleted: ${entryCount(result.deleted, i18n)}.`, `Удалено: ${entryCount(result.deleted, i18n)}.`));
+      if (result.left) {
+        say(homeNote, t(`Not deleted: ${result.left}. They changed or could not be saved. Open the list again to check.`,
+          `Не удалено: ${result.left}. Записи изменились или удаление не сохранилось. Откройте список ещё раз, чтобы проверить.`));
+      }
+      go("home");
     },
     showRestoreResult(result) {
       if (disposed) return;
