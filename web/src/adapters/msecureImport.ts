@@ -33,6 +33,7 @@ export interface MsecureParsedCandidate {
   readonly rowNumber: number;
   readonly originalTemplate: string;
   readonly payload: vault_domain_VaultEntryPayload;
+  readonly bankName?: string;
   readonly warnings: readonly string[];
 }
 
@@ -42,6 +43,7 @@ export interface MsecurePreviewCandidate {
   readonly entryType: vault_domain_EntryType;
   readonly originalTemplate: string;
   readonly status: MsecureCandidateStatus;
+  readonly bankName?: string;
   readonly warnings: readonly string[];
 }
 
@@ -50,11 +52,22 @@ export interface MsecurePreviewSummary {
   readonly newCount: number;
   readonly duplicateCount: number;
   readonly conflictCount: number;
+  readonly newBankCount: number;
   readonly countsByType: Readonly<Partial<Record<vault_domain_EntryType, number>>>;
   readonly warnings: readonly string[];
   readonly rowErrors: readonly string[];
   readonly formatDetected: "msecure6_header" | "msecure_csv_no_header" | "msecure_legacy_semicolon";
   readonly candidates: readonly MsecurePreviewCandidate[];
+}
+
+export interface MsecureExistingBank {
+  readonly bankId: string;
+  readonly name: string;
+  readonly archived: boolean;
+}
+
+export function normalizeBankName(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
 export interface MsecureParseResult {
@@ -227,6 +240,7 @@ const RE_CARD_HOLDER = /^(cardholder|card\s*holder|name\s*on\s*card|name|owner|�
 const RE_CARD_EXP = /^(exp|exp\.?\s*date|expiry|expiration|expiration\s*date|valid\s*thru|срок|срок\s*действия|действительна?\s*до)$/;
 const RE_CARD_CVV = /^(cvv|cvc|cvv2|cvc2|security\s*code|csc|cid|код\s*безопасности|защитный\s*код)$/;
 const RE_CARD_PIN = /^(pin|pin\s*code|пин|пин-?код)$/;
+const RE_CARD_BANK = /^(bank|bank\s*name|issuer|issuing\s*bank|банк|название\s*банка|эмитент)$/;
 const RE_CODE = /^(code|pin|pin\s*code|combination|passcode|код|пин|комбинация)$/;
 const RE_PASSPORT_NUM = /^(number|passport\s*number|series|номер|серия\s*и\s*номер|номер\s*паспорта)$/;
 const RE_PASSPORT_TYPE = /^(type|passport\s*type|тип)$/;
@@ -358,12 +372,15 @@ function mapRowToCandidate(
     let expiration = "";
     let cvv = "";
     let pin = "";
+    let bankName = "";
     const extras: string[] = [];
     if (tagNote) extras.push(tagNote);
 
     for (const f of parsedFields) {
       if (!cardNumber && (f.typeCode === 12 || matchLabel(f.label, [RE_CARD_NUM]))) {
         cardNumber = f.value.trim();
+      } else if (!bankName && matchLabel(f.label, [RE_CARD_BANK])) {
+        bankName = f.value.trim();
       } else if (!cvv && matchLabel(f.label, [RE_CARD_CVV])) {
         cvv = f.value;
       } else if (!pin && matchLabel(f.label, [RE_CARD_PIN])) {
@@ -386,6 +403,7 @@ function mapRowToCandidate(
         id: `ms_${rowIndex}`,
         rowNumber: rowIndex,
         originalTemplate: template || "Credit Card",
+        ...(bankName ? { bankName } : {}),
         warnings,
         payload: {
           schemaVersion: 1,
@@ -669,27 +687,27 @@ function mapLegacySemicolonRow(
   }
 
   if (entryType === "PaymentCard") {
-    // Legacy mSecure 3/4 Credit Cards layout:
-    // Group;Type;Title;Note;CardNumber;Expiration;Cardholder;CVV;Bank;PIN;Extra...
+    // Legacy mSecure 3/4 Credit Cards layout (verified against full 14-card export):
+    // Group;Type;Title;Note;CardNumber;Expiration;Cardholder;PIN;Bank;CVV;Extra...
     const cardNumber = (row[4] ?? "").trim();
     const expiration = (row[5] ?? "").trim();
     const cardholder = (row[6] ?? "").trim();
-    const cvv = row[7] ?? "";
-    const bank = (row[8] ?? "").trim();
-    const pin = row[9] ?? "";
+    const pin = row[7] ?? "";
+    const bankName = (row[8] ?? "").trim();
+    const cvv = row[9] ?? "";
     const extras: string[] = [];
     if (tagNote) extras.push(tagNote);
-    if (bank) extras.push(`Bank: ${bank}`);
     for (let i = 10; i < row.length; i++) {
       appendExtra(extras, `Field ${i - 3}`, row[i] ?? "");
     }
     if (rawNote) extras.push(rawNote);
-    if (bank || row.slice(10).some((c) => c)) warnings.push("extra_fields_in_notes");
+    if (row.slice(10).some((c) => c)) warnings.push("extra_fields_in_notes");
     return {
       candidate: {
         id: `ms_${rowIndex}`,
         rowNumber: rowIndex,
         originalTemplate: template || "Credit Cards",
+        ...(bankName ? { bankName } : {}),
         warnings,
         payload: {
           schemaVersion: 1,
@@ -916,7 +934,10 @@ export function parseMsecureCsv(
 }
 
 /** Deterministic content fingerprint for exact duplicate detection (never logged or sent to UI). */
-export function canonicalEntryFingerprint(p: vault_domain_VaultEntryPayload): string {
+export function canonicalEntryFingerprint(
+  p: vault_domain_VaultEntryPayload,
+  resolvedBankName?: string,
+): string {
   const norm = (s?: string) => (s ?? "").trim().toLowerCase();
   switch (p.entryType) {
     case "WebsiteLogin":
@@ -933,6 +954,7 @@ export function canonicalEntryFingerprint(p: vault_domain_VaultEntryPayload): st
       return JSON.stringify([
         p.entryType,
         norm(p.title),
+        normalizeBankName(resolvedBankName ?? ""),
         norm(p.card?.cardholder),
         (p.card?.cardNumber ?? "").replace(/\D/g, ""),
         norm(p.card?.expiration),
@@ -998,27 +1020,51 @@ function conflictKeys(p: vault_domain_VaultEntryPayload): string[] {
 export function classifyMsecureCandidates(
   parsed: MsecureParseResult,
   existingPayloads: readonly vault_domain_VaultEntryPayload[],
+  existingBanks: readonly MsecureExistingBank[] = [],
 ): {
   readonly summary: MsecurePreviewSummary;
   readonly statusesById: ReadonlyMap<string, MsecureCandidateStatus>;
 } {
   const seenExact = new Set<string>();
   const seenConflicts = new Set<string>();
+  const bankNameById = new Map<string, string>();
+  const bankByNorm = new Map<string, MsecureExistingBank>();
+  for (const b of existingBanks) {
+    bankNameById.set(b.bankId, b.name);
+    const norm = normalizeBankName(b.name);
+    if (!norm) continue;
+    const prev = bankByNorm.get(norm);
+    if (!prev || (prev.archived && !b.archived)) bankByNorm.set(norm, b);
+  }
 
   for (const ex of existingPayloads) {
-    seenExact.add(canonicalEntryFingerprint(ex));
+    const bankName = ex.entryType === "PaymentCard" && ex.card?.bankId
+      ? bankNameById.get(ex.card.bankId)
+      : undefined;
+    seenExact.add(canonicalEntryFingerprint(ex, bankName));
     for (const k of conflictKeys(ex)) seenConflicts.add(k);
   }
 
   const countsByType: Partial<Record<vault_domain_EntryType, number>> = {};
   const statusesById = new Map<string, MsecureCandidateStatus>();
   const previewCandidates: MsecurePreviewCandidate[] = [];
+  const newBankNorms = new Set<string>();
   let newCount = 0;
   let duplicateCount = 0;
   let conflictCount = 0;
 
   for (const c of parsed.candidates) {
-    const fp = canonicalEntryFingerprint(c.payload);
+    const normBank = c.bankName ? normalizeBankName(c.bankName) : "";
+    const matchedBank = normBank ? bankByNorm.get(normBank) : undefined;
+    let fpPayload = c.payload;
+    let fpBankName = c.bankName;
+    if (c.payload.entryType === "PaymentCard" && c.payload.card && c.bankName && matchedBank?.archived) {
+      // Match the exact archived-bank fallback persisted by commitMsecureImport.
+      const notes = [c.payload.card.notes, `Bank: ${c.bankName}`].filter(Boolean).join("\n");
+      fpPayload = { ...c.payload, card: { ...c.payload.card, bankId: null, notes } };
+      fpBankName = undefined;
+    }
+    const fp = canonicalEntryFingerprint(fpPayload, fpBankName);
     const cKeys = conflictKeys(c.payload);
     let status: MsecureCandidateStatus = "new";
     if (seenExact.has(fp)) {
@@ -1029,6 +1075,10 @@ export function classifyMsecureCandidates(
       conflictCount++;
     } else {
       newCount++;
+    }
+
+    if (status === "new" && normBank && !matchedBank) {
+      newBankNorms.add(normBank);
     }
 
     seenExact.add(fp);
@@ -1042,6 +1092,7 @@ export function classifyMsecureCandidates(
       entryType: c.payload.entryType,
       originalTemplate: c.originalTemplate,
       status,
+      ...(c.bankName ? { bankName: c.bankName } : {}),
       warnings: c.warnings,
     });
   }
@@ -1053,6 +1104,7 @@ export function classifyMsecureCandidates(
       newCount,
       duplicateCount,
       conflictCount,
+      newBankCount: newBankNorms.size,
       countsByType,
       warnings: parsed.warnings,
       rowErrors: parsed.rowErrors,

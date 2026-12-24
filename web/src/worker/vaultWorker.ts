@@ -251,7 +251,10 @@ export type WorkerMessage =
       readonly imported: number;
       readonly skipped: number;
       readonly failed: number;
+      readonly remaining: number;
+      readonly banksCreated?: number;
       readonly failedTitles?: readonly string[];
+      readonly cancelled: boolean;
       readonly stoppedByLock: boolean;
       readonly code?: string;
     }
@@ -1724,22 +1727,32 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
 
       case "msecure_preview": {
         const owner = runtime;
-        const res = await owner.previewMsecureCsv(cmd.csvText, cmd.fileName);
-        if (owner !== runtime) return;
-        if (res.ok) {
-          self.postMessage({
-            type: "msecure_preview_result",
-            requestId: cmd.requestId,
-            ok: true,
-            sessionId: res.sessionId,
-            summary: res.summary,
-          } satisfies WorkerMessage);
-        } else {
+        try {
+          const res = await owner.previewMsecureCsv(cmd.csvText, cmd.fileName);
+          if (owner !== runtime) return;
+          if (res.ok) {
+            self.postMessage({
+              type: "msecure_preview_result",
+              requestId: cmd.requestId,
+              ok: true,
+              sessionId: res.sessionId,
+              summary: res.summary,
+            } satisfies WorkerMessage);
+          } else {
+            self.postMessage({
+              type: "msecure_preview_result",
+              requestId: cmd.requestId,
+              ok: false,
+              code: res.code,
+            } satisfies WorkerMessage);
+          }
+        } catch {
+          if (owner !== runtime) return;
           self.postMessage({
             type: "msecure_preview_result",
             requestId: cmd.requestId,
             ok: false,
-            code: res.code,
+            code: "invalid_csv",
           } satisfies WorkerMessage);
         }
         return;
@@ -1747,22 +1760,40 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
 
       case "msecure_commit": {
         const owner = runtime;
-        const res = await owner.commitMsecureImport(cmd.sessionId, cmd.selectedIds, (done, total) => {
+        try {
+          const res = await owner.commitMsecureImport(cmd.sessionId, cmd.selectedIds, (done, total) => {
+            if (owner !== runtime) return;
+            self.postMessage({
+              type: "msecure_commit_progress",
+              requestId: cmd.requestId,
+              done,
+              total,
+            } satisfies WorkerMessage);
+          });
           if (owner !== runtime) return;
           self.postMessage({
-            type: "msecure_commit_progress",
+            type: "msecure_commit_result",
             requestId: cmd.requestId,
-            done,
-            total,
+            ...res,
           } satisfies WorkerMessage);
-        });
-        if (owner !== runtime) return;
-        self.postMessage({
-          type: "msecure_commit_result",
-          requestId: cmd.requestId,
-          ...res,
-        } satisfies WorkerMessage);
-        await postFullView();
+          await postFullView();
+        } catch {
+          if (owner !== runtime) return;
+          self.postMessage({
+            type: "msecure_commit_result",
+            requestId: cmd.requestId,
+            ok: false,
+            imported: 0,
+            skipped: 0,
+            failed: cmd.selectedIds.length,
+            remaining: cmd.selectedIds.length,
+            banksCreated: 0,
+            failedTitles: [],
+            cancelled: false,
+            stoppedByLock: false,
+            code: "local_storage_error",
+          } satisfies WorkerMessage);
+        }
         return;
       }
 

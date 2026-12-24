@@ -61,7 +61,9 @@ import {
 import {
   canonicalEntryFingerprint,
   classifyMsecureCandidates,
+  normalizeBankName,
   parseMsecureCsv,
+  type MsecureExistingBank,
   type MsecureParseErrorCode,
   type MsecureParsedCandidate,
   type MsecurePreviewSummary,
@@ -244,6 +246,11 @@ export class VaultRuntime {
     readonly generation: number;
     readonly candidates: ReadonlyMap<string, MsecureParsedCandidate>;
   } | null = null;
+  private activeMsecureImport: {
+    readonly sessionId: string;
+    cancelled: boolean;
+  } | null = null;
+  private deferSyncDuringImport = false;
   private pendingA18Restore: {
     readonly currentContentRevision: number;
     readonly ticket: protocol_OpTicket;
@@ -329,6 +336,7 @@ export class VaultRuntime {
     this.lastGeneratedPasswordPreview = null;
     this.pendingExportConfirmation = null;
     this.pendingMsecureImport = null;
+    if (this.activeMsecureImport) this.activeMsecureImport.cancelled = true;
     this.pendingA18Restore = null;
     this.submittingRestore = null;
     this.pendingDeviceAuthEnrollOp = null;
@@ -486,7 +494,7 @@ export class VaultRuntime {
     try {
       this.dispatch(event);
       // The favorite button needs the local commit, not the subsequent upload.
-      if (guard.expectedEntry) await this.storageChain;
+      if (guard.expectedEntry || this.deferSyncDuringImport) await this.storageChain;
       else await this.whenIdle();
     } catch {
       // Only a completed transaction can report success, even if a later sync fails.
@@ -498,6 +506,7 @@ export class VaultRuntime {
 
   triggerSync(): void {
     // Resolving a ticket can cancel it. Never race that request against the live submission.
+    if (this.deferSyncDuringImport) return;
     if (this.submittingRestore || this.pendingA18Restore) return;
     if (this.state.pendingOp?.opKind === "PasswordChange" &&
         (this.state.mode === "Unlocked" || this.state.mode === "Locked")) return;
@@ -544,6 +553,9 @@ export class VaultRuntime {
     if (!sessionId || this.pendingMsecureImport?.sessionId === sessionId) {
       this.pendingMsecureImport = null;
     }
+    if (this.activeMsecureImport && (!sessionId || this.activeMsecureImport.sessionId === sessionId)) {
+      this.activeMsecureImport.cancelled = true;
+    }
   }
 
   /**
@@ -576,7 +588,11 @@ export class VaultRuntime {
         if (decoded.ok) existingPayloads.push(decoded.value);
       }
 
-      const { summary } = classifyMsecureCandidates(parsed, existingPayloads);
+      const existingBanks: MsecureExistingBank[] = [];
+      for (const b of this.decryptedBanks.values()) {
+        existingBanks.push({ bankId: b.bankId, name: b.payload.name, archived: b.payload.archived });
+      }
+      const { summary } = classifyMsecureCandidates(parsed, existingPayloads, existingBanks);
       const map = new Map<string, MsecureParsedCandidate>();
       for (const c of parsed.candidates) map.set(c.id, c);
       const sessionId = crypto.randomUUID();
@@ -605,119 +621,297 @@ export class VaultRuntime {
     readonly imported: number;
     readonly skipped: number;
     readonly failed: number;
+    readonly remaining: number;
+    readonly banksCreated: number;
     readonly failedTitles: readonly string[];
+    readonly cancelled: boolean;
     readonly stoppedByLock: boolean;
     readonly code?: string;
   }> {
+    if (this.activeMsecureImport) {
+      return {
+        ok: false, imported: 0, skipped: 0, failed: 0, remaining: 0, banksCreated: 0,
+        failedTitles: [], cancelled: false, stoppedByLock: false, code: "import_already_running",
+      };
+    }
     const session = this.pendingMsecureImport;
     if (!session || session.sessionId !== sessionId) {
-      return { ok: false, imported: 0, skipped: 0, failed: 0, failedTitles: [], stoppedByLock: false, code: "no_import_session" };
+      return {
+        ok: false, imported: 0, skipped: 0, failed: 0, remaining: 0, banksCreated: 0,
+        failedTitles: [], cancelled: false, stoppedByLock: false, code: "no_import_session",
+      };
     }
-    // Single-use session: clear before starting writes so retries cannot replay accidentally.
+    // Single-use session: clear pending before writing, and register an active token synchronously.
     this.pendingMsecureImport = null;
-
-    if (
-      !this.vaultKeyB64 ||
-      this.state.mode !== "Unlocked" ||
-      this.state.sessionEpoch !== session.sessionEpoch ||
-      this.state.generation !== session.generation
-    ) {
-      return { ok: false, imported: 0, skipped: 0, failed: 0, failedTitles: [], stoppedByLock: true, code: "vault_locked" };
-    }
-
-    const toImport: MsecureParsedCandidate[] = [];
-    const seenIds = new Set<string>();
-    for (const id of selectedIds) {
-      if (seenIds.has(id)) continue;
-      seenIds.add(id);
-      const c = session.candidates.get(id);
-      if (c) toImport.push(c);
-    }
-
-    const existingFingerprints = new Set<string>();
-    try {
-      const existingRows = await this.decryptStoredEntries();
-      for (const r of existingRows) {
-        if (r.opKind !== "UpsertEntry") continue;
-        const decoded = this.core.decodeVaultEntry(r.plaintextJson);
-        if (decoded.ok) existingFingerprints.add(canonicalEntryFingerprint(decoded.value));
-      }
-    } catch {
-      return { ok: false, imported: 0, skipped: 0, failed: 0, failedTitles: [], stoppedByLock: false, code: "local_storage_error" };
-    }
-
-    const bankMap = this.buildBankPayloadMap();
+    const active = { sessionId, cancelled: false };
+    this.activeMsecureImport = active;
+    this.deferSyncDuringImport = true;
     let imported = 0;
-    let skipped = 0;
-    let failed = 0;
-    const failedTitles: string[] = [];
-    let stoppedByLock = false;
-    const total = toImport.length;
+    let banksCreated = 0;
+    let committedAny = false;
 
-    for (let i = 0; i < total; i++) {
-      const c = toImport[i]!;
-      const key = this.vaultKeyB64;
+    try {
       if (
-        !key ||
+        !this.vaultKeyB64 ||
         this.state.mode !== "Unlocked" ||
         this.state.sessionEpoch !== session.sessionEpoch ||
         this.state.generation !== session.generation
       ) {
-        stoppedByLock = true;
-        break;
+        return {
+          ok: false, imported: 0, skipped: 0, failed: 0, remaining: 0, banksCreated: 0,
+          failedTitles: [], cancelled: false, stoppedByLock: true, code: "vault_locked",
+        };
       }
 
-      const fp = canonicalEntryFingerprint(c.payload);
-      if (existingFingerprints.has(fp)) {
-        skipped++;
-        onProgress?.(i + 1, total);
-        continue;
+      const toImport: MsecureParsedCandidate[] = [];
+      const seenIds = new Set<string>();
+      for (const id of selectedIds) {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+        const c = session.candidates.get(id);
+        if (c) toImport.push(c);
+      }
+      const total = toImport.length;
+
+      const bankByNorm = new Map<string, MsecureExistingBank>();
+      const bankNameById = new Map<string, string>();
+      for (const b of this.decryptedBanks.values()) {
+        bankNameById.set(b.bankId, b.payload.name);
+        const norm = normalizeBankName(b.payload.name);
+        if (!norm) continue;
+        const prev = bankByNorm.get(norm);
+        if (!prev || (prev.archived && !b.payload.archived)) {
+          bankByNorm.set(norm, { bankId: b.bankId, name: b.payload.name, archived: b.payload.archived });
+        }
       }
 
-      const encoded = this.core.validateAndEncodeVaultEntry(c.payload, bankMap, c.payload);
-      if (!encoded.ok) {
-        failed++;
-        if (failedTitles.length < 25) failedTitles.push(c.payload.title);
-        onProgress?.(i + 1, total);
-        continue;
+      const existingFingerprints = new Set<string>();
+      try {
+        const existingRows = await this.decryptStoredEntries();
+        for (const r of existingRows) {
+          if (r.opKind !== "UpsertEntry") continue;
+          const decoded = this.core.decodeVaultEntry(r.plaintextJson);
+          if (decoded.ok) {
+            const bName = decoded.value.entryType === "PaymentCard" && decoded.value.card?.bankId
+              ? bankNameById.get(decoded.value.card.bankId)
+              : undefined;
+            existingFingerprints.add(canonicalEntryFingerprint(decoded.value, bName));
+          }
+        }
+      } catch {
+        return {
+          ok: false, imported: 0, skipped: 0, failed: 0, remaining: total, banksCreated: 0,
+          failedTitles: [], cancelled: false, stoppedByLock: false, code: "local_storage_error",
+        };
       }
 
-      const entryId = crypto.randomUUID();
-      const res = await this.commitMutation(
-        {
-          kind: "SaveEntryRequested",
-          entryId,
-          opKind: "UpsertEntry",
-          plaintextJson: encoded.value,
-          vaultKey: key,
-          nowUtc: this.isoNow(),
-        },
-        {
-          checkCurrent: () => this.checkWritable(session.sessionEpoch, session.generation),
-        },
-      );
-      if (res.ok) {
-        imported++;
-        existingFingerprints.add(fp);
-      } else if (!this.vaultKeyB64 || this.state.mode !== "Unlocked") {
-        stoppedByLock = true;
-        break;
-      } else {
-        failed++;
-        if (failedTitles.length < 25) failedTitles.push(c.payload.title);
+      if (
+        !this.vaultKeyB64 ||
+        this.state.mode !== "Unlocked" ||
+        this.state.sessionEpoch !== session.sessionEpoch ||
+        this.state.generation !== session.generation
+      ) {
+        return {
+          ok: false, imported: 0, skipped: 0, failed: 0, remaining: total, banksCreated: 0,
+          failedTitles: [], cancelled: false, stoppedByLock: true, code: "vault_locked",
+        };
       }
-      onProgress?.(i + 1, total);
+      if (active.cancelled) {
+        return {
+          ok: false, imported: 0, skipped: 0, failed: 0, remaining: total, banksCreated: 0,
+          failedTitles: [], cancelled: true, stoppedByLock: false, code: "cancelled",
+        };
+      }
+
+      const bankMap = this.buildBankPayloadMap();
+      let skipped = 0;
+      let failed = 0;
+      const failedTitles: string[] = [];
+      let cancelled = false;
+      let stoppedByLock = false;
+      let processed = 0;
+
+      for (let i = 0; i < total; i++) {
+        // Yield periodically so incoming msecure_cancel messages are delivered even across fast skips.
+        if (i > 0 && i % 8 === 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+        const c = toImport[i]!;
+        const key = this.vaultKeyB64;
+        if (
+          !key ||
+          this.state.mode !== "Unlocked" ||
+          this.state.sessionEpoch !== session.sessionEpoch ||
+          this.state.generation !== session.generation
+        ) {
+          stoppedByLock = true;
+          break;
+        }
+        if (active.cancelled) {
+          cancelled = true;
+          break;
+        }
+
+        // Match archived-bank fallback fingerprint before duplicate skip check.
+        const normCheck = c.bankName ? normalizeBankName(c.bankName) : "";
+        const matchedCheck = normCheck ? bankByNorm.get(normCheck) : undefined;
+        let fpPayload = c.payload;
+        let fpBankName = c.bankName;
+        if (c.payload.entryType === "PaymentCard" && c.payload.card && c.bankName && matchedCheck?.archived) {
+          const notes = [c.payload.card.notes, `Bank: ${c.bankName}`].filter(Boolean).join("\n");
+          fpPayload = { ...c.payload, card: { ...c.payload.card, bankId: null, notes } };
+          fpBankName = undefined;
+        }
+        const fp = canonicalEntryFingerprint(fpPayload, fpBankName);
+        if (existingFingerprints.has(fp)) {
+          skipped++;
+          processed = i + 1;
+          onProgress?.(processed, total);
+          continue;
+        }
+
+        // Resolve/create linked Bank entity before saving a PaymentCard.
+        let payloadToSave = c.payload;
+        let requiredBankId: string | undefined;
+        if (c.payload.entryType === "PaymentCard" && c.payload.card && c.bankName) {
+          const norm = normalizeBankName(c.bankName);
+          const existingBank = norm ? bankByNorm.get(norm) : undefined;
+          if (existingBank && !existingBank.archived) {
+            payloadToSave = { ...c.payload, card: { ...c.payload.card, bankId: existingBank.bankId } };
+            requiredBankId = existingBank.bankId;
+          } else if (existingBank && existingBank.archived) {
+            // Do not silently unarchive; preserve bank name in notes instead.
+            const notes = [c.payload.card.notes, `Bank: ${c.bankName}`].filter(Boolean).join("\n");
+            payloadToSave = { ...c.payload, card: { ...c.payload.card, bankId: null, notes } };
+          } else if (norm) {
+            const bankPayload = { schemaVersion: 1, name: c.bankName.trim(), archived: false };
+            const bankEnc = this.core.validateAndEncodeVaultBank(bankPayload);
+            const bankIdRes = bankEnc.ok ? this.core.generateNewUuid() : null;
+            if (bankEnc.ok && bankIdRes?.ok) {
+              const newBankId = bankIdRes.value;
+              const bankRes = await this.commitMutation(
+                {
+                  kind: "SaveEntryRequested",
+                  entryId: newBankId,
+                  opKind: "UpsertBank",
+                  plaintextJson: bankEnc.value,
+                  vaultKey: key,
+                  nowUtc: this.isoNow(),
+                },
+                {
+                  createBank: true,
+                  checkCurrent: () => this.checkWritable(session.sessionEpoch, session.generation),
+                },
+              );
+              if (bankRes.ok) {
+                banksCreated++;
+                committedAny = true;
+                bankByNorm.set(norm, { bankId: newBankId, name: bankPayload.name, archived: false });
+                bankNameById.set(newBankId, bankPayload.name);
+                bankMap[newBankId] = bankPayload;
+                payloadToSave = { ...c.payload, card: { ...c.payload.card, bankId: newBankId } };
+                requiredBankId = newBankId;
+              } else if (!this.vaultKeyB64 || this.state.mode !== "Unlocked") {
+                stoppedByLock = true;
+                break;
+              } else {
+                failed++;
+                if (failedTitles.length < 25) failedTitles.push(c.payload.title);
+                processed = i + 1;
+                onProgress?.(processed, total);
+                continue;
+              }
+            } else {
+              failed++;
+              if (failedTitles.length < 25) failedTitles.push(c.payload.title);
+              processed = i + 1;
+              onProgress?.(processed, total);
+              continue;
+            }
+          }
+        }
+
+        const encoded = this.core.validateAndEncodeVaultEntry(payloadToSave, bankMap, payloadToSave);
+        if (!encoded.ok) {
+          failed++;
+          if (failedTitles.length < 25) failedTitles.push(c.payload.title);
+          processed = i + 1;
+          onProgress?.(processed, total);
+          continue;
+        }
+
+        const entryId = crypto.randomUUID();
+        const res = await this.commitMutation(
+          {
+            kind: "SaveEntryRequested",
+            entryId,
+            opKind: "UpsertEntry",
+            plaintextJson: encoded.value,
+            vaultKey: key,
+            nowUtc: this.isoNow(),
+          },
+          {
+            ...(requiredBankId ? { requiredBankId } : {}),
+            checkCurrent: () => this.checkWritable(session.sessionEpoch, session.generation),
+          },
+        );
+        if (res.ok) {
+          imported++;
+          committedAny = true;
+          existingFingerprints.add(fp);
+        } else if (!this.vaultKeyB64 || this.state.mode !== "Unlocked") {
+          stoppedByLock = true;
+          break;
+        } else {
+          failed++;
+          if (failedTitles.length < 25) failedTitles.push(c.payload.title);
+        }
+        processed = i + 1;
+        onProgress?.(processed, total);
+      }
+
+      const remaining = Math.max(0, total - processed);
+      // If cancel arrived after the final record finished saving, treat as normal completion.
+      if (active.cancelled && remaining === 0) cancelled = false;
+      const code = stoppedByLock
+        ? "vault_locked"
+        : cancelled
+          ? "cancelled"
+          : failed > 0
+            ? "partial_failure"
+            : undefined;
+      return {
+        ok: !stoppedByLock && !cancelled && failed === 0,
+        imported,
+        skipped,
+        failed,
+        remaining,
+        banksCreated,
+        failedTitles,
+        cancelled,
+        stoppedByLock,
+        ...(code ? { code } : {}),
+      };
+    } finally {
+      if (committedAny && this.vaultKeyB64 && this.state.sessionEpoch === session.sessionEpoch && this.state.generation === session.generation) {
+        await this.hydrateUnlockedCache().catch(() => undefined);
+      }
+      this.deferSyncDuringImport = false;
+      if (this.activeMsecureImport === active) {
+        this.activeMsecureImport = null;
+      }
+      if (
+        committedAny &&
+        this.vaultKeyB64 &&
+        this.online &&
+        this.state.mode === "Unlocked" &&
+        this.state.sessionEpoch === session.sessionEpoch &&
+        this.state.generation === session.generation &&
+        !this.state.syncPausedUpdate
+      ) {
+        this.triggerSync();
+      }
     }
-
-    return {
-      ok: !stoppedByLock && failed === 0,
-      imported,
-      skipped,
-      failed,
-      failedTitles,
-      stoppedByLock,
-      ...(stoppedByLock ? { code: "vault_locked" } : failed > 0 ? { code: "partial_failure" } : {}),
-    };
   }
 
   /**
@@ -2974,11 +3168,25 @@ export class VaultRuntime {
             });
             return;
           }
-          if (this.vaultKeyB64) await this.hydrateUnlockedCache().catch(() => undefined);
-          this.dispatch({
-            kind: "IdbCommitFinished", opId: eff.opId, epoch: eff.epoch, ok: true,
-            outboxCount: counts.outboxCount, outboxMaxSeq: counts.outboxMaxSeq,
-          });
+          if (this.deferSyncDuringImport) {
+            // Defer full cache hydration and auto-sync until the entire mSecure import finishes.
+            const savedSyncPaused = this.state.syncPausedUpdate;
+            this.state = { ...this.state, syncPausedUpdate: true };
+            try {
+              this.dispatch({
+                kind: "IdbCommitFinished", opId: eff.opId, epoch: eff.epoch, ok: true,
+                outboxCount: counts.outboxCount, outboxMaxSeq: counts.outboxMaxSeq,
+              });
+            } finally {
+              this.state = { ...this.state, syncPausedUpdate: savedSyncPaused };
+            }
+          } else {
+            if (this.vaultKeyB64) await this.hydrateUnlockedCache().catch(() => undefined);
+            this.dispatch({
+              kind: "IdbCommitFinished", opId: eff.opId, epoch: eff.epoch, ok: true,
+              outboxCount: counts.outboxCount, outboxMaxSeq: counts.outboxMaxSeq,
+            });
+          }
         });
         return;
 

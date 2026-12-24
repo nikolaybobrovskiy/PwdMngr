@@ -1339,6 +1339,10 @@ function openMsecureImportPanel(): void {
       activeMsecureRequest = null;
       send({ type: "msecure_cancel", sessionId });
     },
+    onCancelImport: (sessionId) => {
+      // Keep activeMsecureRequest alive so the terminal msecure_commit_result still renders.
+      send({ type: "msecure_cancel", sessionId });
+    },
     onOpenBackup: () => openBackupPanel(true),
     onClose: clearWorkspace,
   });

@@ -24,11 +24,14 @@ export interface MsecureImportPanelHandle {
     readonly imported: number;
     readonly skipped: number;
     readonly failed: number;
+    readonly remaining?: number;
+    readonly banksCreated?: number;
     readonly failedTitles?: readonly string[];
+    readonly cancelled?: boolean;
     readonly stoppedByLock: boolean;
     readonly code?: string;
   }): void;
-  /** Clears session state and returns to the initial step on lock/sign-out/close. */
+  /** Clears session state and requests active import cancellation on lock/sign-out/close. */
   dispose(): void;
 }
 
@@ -39,6 +42,7 @@ export function renderMsecureImportPanel(opts: {
   readonly onPreviewCsv: (csvText: string, fileName?: string) => void;
   readonly onCommitImport: (sessionId: string, selectedIds: readonly string[]) => void;
   readonly onCancelSession: (sessionId?: string) => void;
+  readonly onCancelImport: (sessionId: string) => void;
   readonly onOpenBackup: () => void;
   readonly onClose: () => void;
 }): MsecureImportPanelHandle {
@@ -50,17 +54,22 @@ export function renderMsecureImportPanel(opts: {
   let step: Step = "intro";
   let disposed = false;
   let sessionId: string | null = null;
+  let cancelling = false;
   let summary: MsecurePreviewSummary | null = null;
   let selectedIds = new Set<string>();
   let errorText = "";
   let progressDone = 0;
   let progressTotal = 0;
+  let progressTextEl: HTMLParagraphElement | null = null;
   let commitResult: {
     readonly ok: boolean;
     readonly imported: number;
     readonly skipped: number;
     readonly failed: number;
+    readonly remaining?: number;
+    readonly banksCreated?: number;
     readonly failedTitles?: readonly string[];
+    readonly cancelled?: boolean;
     readonly stoppedByLock: boolean;
     readonly code?: string;
   } | null = null;
@@ -116,21 +125,30 @@ export function renderMsecureImportPanel(opts: {
     return t("New", "Новая");
   };
 
+  const formatProgressText = (done: number, total: number): string =>
+    t(
+      `Encrypting and saving records: ${done} / ${total}`,
+      `Шифрование и сохранение записей: ${done} / ${total}`,
+    );
+
   const render = (): void => {
     if (disposed) return;
+    progressTextEl = null;
     root.dataset.step = step;
     root.replaceChildren();
 
-    const closeBtn = el("button", { text: t("Back to profile", "Назад в профиль") });
-    closeBtn.dataset.icon = "back";
-    closeBtn.onclick = () => {
-      if (sessionId) {
-        opts.onCancelSession(sessionId);
-        sessionId = null;
-      }
-      opts.onClose();
-    };
-    root.append(closeBtn);
+    if (step !== "importing" && step !== "parsing") {
+      const closeBtn = el("button", { text: t("Back to profile", "Назад в профиль") });
+      closeBtn.dataset.icon = "back";
+      closeBtn.onclick = () => {
+        if (sessionId) {
+          opts.onCancelSession(sessionId);
+          sessionId = null;
+        }
+        opts.onClose();
+      };
+      root.append(closeBtn);
+    }
     root.append(el("h2", { text: t("Import from mSecure", "Импорт из mSecure") }));
 
     if (errorText) {
@@ -232,12 +250,15 @@ export function renderMsecureImportPanel(opts: {
         );
       }
       box.append(countsList);
+      const newBanksPart = summary.newBankCount > 0
+        ? t(` · New banks: ${summary.newBankCount}`, ` · Новых банков: ${summary.newBankCount}`)
+        : "";
       box.append(
         el("p", {
           className: "muted",
           text: t(
-            `New: ${summary.newCount} · Duplicates (skipped by default): ${summary.duplicateCount} · Review conflicts: ${summary.conflictCount}`,
-            `Новых: ${summary.newCount} · Дубликатов (пропускаются по умолчанию): ${summary.duplicateCount} · Требуют проверки: ${summary.conflictCount}`,
+            `New: ${summary.newCount} · Duplicates (skipped by default): ${summary.duplicateCount} · Review conflicts: ${summary.conflictCount}${newBanksPart}`,
+            `Новых: ${summary.newCount} · Дубликатов (пропускаются по умолчанию): ${summary.duplicateCount} · Требуют проверки: ${summary.conflictCount}${newBanksPart}`,
           ),
         }),
       );
@@ -270,7 +291,7 @@ export function renderMsecureImportPanel(opts: {
         if (!sessionId || selectedIds.size === 0 || disposed) return;
         const sid = sessionId;
         const ids = Array.from(selectedIds);
-        sessionId = null;
+        cancelling = false;
         progressDone = 0;
         progressTotal = ids.length;
         step = "importing";
@@ -337,14 +358,38 @@ export function renderMsecureImportPanel(opts: {
     }
 
     if (step === "importing") {
+      progressTextEl = el("p", {
+        text: formatProgressText(progressDone, progressTotal),
+      });
+      progressTextEl.dataset.ms = "progress";
+      root.append(progressTextEl);
+
       root.append(
         el("p", {
+          className: "muted",
           text: t(
-            `Encrypting and saving records: ${progressDone} / ${progressTotal}`,
-            `Шифрование и сохранение записей: ${progressDone} / ${progressTotal}`,
+            "Cancelling stops after the current record. Already saved records stay and will be skipped as duplicates if you import again.",
+            "Отмена остановит импорт после текущей записи. Уже сохранённые записи останутся и при повторном импорте будут пропущены как дубликаты.",
           ),
         }),
       );
+
+      const cancelImportBtn = el("button", {
+        className: "danger msecure-cancel-import",
+        text: cancelling
+          ? t("Cancelling…", "Отмена…")
+          : t("Cancel import", "Отменить импорт"),
+      });
+      cancelImportBtn.dataset.ms = "cancel-import";
+      cancelImportBtn.disabled = cancelling || !sessionId;
+      cancelImportBtn.onclick = () => {
+        if (cancelling || !sessionId || disposed) return;
+        cancelling = true;
+        cancelImportBtn.disabled = true;
+        cancelImportBtn.textContent = t("Cancelling…", "Отмена…");
+        opts.onCancelImport(sessionId);
+      };
+      root.append(cancelImportBtn);
       return;
     }
 
@@ -352,20 +397,39 @@ export function renderMsecureImportPanel(opts: {
       const box = el("div", { className: "msecure-summary" });
       const heading = commitResult.stoppedByLock
         ? t("Import paused because the vault locked", "Импорт остановлен из-за блокировки хранилища")
-        : commitResult.ok
-          ? t("Import finished", "Импорт завершён")
-          : commitResult.imported > 0
-            ? t("Import finished with errors", "Импорт завершён с ошибками")
-            : t("Import failed", "Импорт не выполнен");
+        : commitResult.cancelled
+          ? t("Import cancelled", "Импорт отменён")
+          : commitResult.ok
+            ? t("Import finished", "Импорт завершён")
+            : commitResult.imported > 0
+              ? t("Import finished with errors", "Импорт завершён с ошибками")
+              : t("Import failed", "Импорт не выполнен");
+      const remainingPart = commitResult.remaining && commitResult.remaining > 0
+        ? t(` · Remaining: ${commitResult.remaining}`, ` · Осталось: ${commitResult.remaining}`)
+        : "";
+      const banksPart = commitResult.banksCreated && commitResult.banksCreated > 0
+        ? t(` · Banks created: ${commitResult.banksCreated}`, ` · Создано банков: ${commitResult.banksCreated}`)
+        : "";
       box.append(
         el("strong", { text: heading }),
         el("p", {
           text: t(
-            `Imported: ${commitResult.imported} · Skipped: ${commitResult.skipped} · Failed: ${commitResult.failed}`,
-            `Импортировано: ${commitResult.imported} · Пропущено: ${commitResult.skipped} · Ошибок: ${commitResult.failed}`,
+            `Imported: ${commitResult.imported} · Skipped: ${commitResult.skipped} · Failed: ${commitResult.failed}${banksPart}${remainingPart}`,
+            `Импортировано: ${commitResult.imported} · Пропущено: ${commitResult.skipped} · Ошибок: ${commitResult.failed}${banksPart}${remainingPart}`,
           ),
         }),
       );
+      if (commitResult.cancelled) {
+        box.append(
+          el("p", {
+            className: "muted",
+            text: t(
+              "Already imported records have been kept. You can import the same CSV again to continue.",
+              "Уже импортированные записи сохранены. Можно импортировать тот же CSV снова, чтобы продолжить.",
+            ),
+          }),
+        );
+      }
       if (commitResult.failedTitles && commitResult.failedTitles.length > 0) {
         const failList = el("ul", { className: "msecure-warnings-list" });
         for (const title of commitResult.failedTitles) failList.append(el("li", { text: title }));
@@ -423,11 +487,15 @@ export function renderMsecureImportPanel(opts: {
       if (disposed || step !== "importing") return;
       progressDone = done;
       progressTotal = total;
-      render();
+      // Update text in place so the Cancel button DOM node is never replaced mid-click.
+      if (progressTextEl) {
+        progressTextEl.textContent = formatProgressText(progressDone, progressTotal);
+      }
     },
     showCommitResult(res) {
       if (disposed) return;
       commitResult = res;
+      cancelling = false;
       sessionId = null;
       summary = null;
       selectedIds.clear();
@@ -437,9 +505,12 @@ export function renderMsecureImportPanel(opts: {
     dispose() {
       disposed = true;
       if (sessionId) {
-        opts.onCancelSession(sessionId);
+        if (step === "importing") opts.onCancelImport(sessionId);
+        else opts.onCancelSession(sessionId);
         sessionId = null;
       }
+      cancelling = false;
+      progressTextEl = null;
       summary = null;
       selectedIds.clear();
       root.replaceChildren();

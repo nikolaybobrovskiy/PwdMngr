@@ -131,7 +131,7 @@ test("mSecure legacy semicolon format (mSecure 3/4): parses positional EN/RU tem
     "Unassigned;Заметка;Инструкция;Первая строка\\nВторая строка",
     "Trading;Web Logins;Брокер;Заметка;https://broker.example;12345;alice@example.com;  s3cr3t!  ",
     "Unassigned;Web Logins;Портал;; ;user01;;pass-02",
-    "Unassigned;Credit Cards;Main Card;Travel;4532 0151 1283 0366;8/29;ALICE DOE;012;Nordic Bank;0042;",
+    "Unassigned;Credit Cards;Main Card;Travel;4532 0151 1283 0366;8/29;ALICE DOE;0042;Nordic Bank;017;",
     "Unassigned;ID Document;Паспорт;Кем выдан;4500 123456;01.02.2020;Отдел УФМС;01.02.2030",
   ].join("\r\n");
 
@@ -156,14 +156,16 @@ test("mSecure legacy semicolon format (mSecure 3/4): parses positional EN/RU tem
   assert.equal(login.website?.password, "  s3cr3t!  ");
   assert.ok(login.website?.notes.includes("Tags: Trading"));
 
-  const card = parsed.candidates[3]!.payload;
-  assert.equal(card.entryType, "PaymentCard");
-  assert.equal(card.card?.cardNumber, "4532 0151 1283 0366");
-  assert.equal(card.card?.expiration, "8/29");
-  assert.equal(card.card?.cardholder, "ALICE DOE");
-  assert.equal(card.card?.cvv, "012");
-  assert.equal(card.card?.pin, "0042");
-  assert.ok(card.card?.notes.includes("Bank: Nordic Bank"));
+  const card = parsed.candidates[3]!;
+  assert.equal(card.payload.entryType, "PaymentCard");
+  assert.equal(card.payload.card?.cardNumber, "4532 0151 1283 0366");
+  assert.equal(card.payload.card?.expiration, "8/29");
+  assert.equal(card.payload.card?.cardholder, "ALICE DOE");
+  assert.equal(card.payload.card?.pin, "0042");
+  assert.equal(card.payload.card?.cvv, "017");
+  assert.equal(card.bankName, "Nordic Bank");
+  assert.equal(card.payload.card?.notes.includes("Bank:"), false);
+  assert.ok(card.payload.card?.notes.includes("Travel"));
 
   const idDoc = parsed.candidates[4]!.payload;
   assert.equal(idDoc.entryType, "SecureNote");
