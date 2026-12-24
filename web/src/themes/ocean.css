@@ -1,0 +1,19 @@
+/* CalCalc Ocean Theme — light palette mapped to PwdMngr core variables */
+:root[data-palette="ocean"] {
+  color-scheme: light;
+  --bg: #f5f8fc;
+  --surface: #ffffff;
+  --border: #9fb4cc;
+  --line: #cfd9e6;
+  --text: #14233a;
+  --muted: #4d607a;
+  --accent: #2563eb;
+  --accent-text: #ffffff;
+  --tint: #dbe7ff;
+  --choice: #e6effd;
+  --track: #e8eef6;
+  --danger: #b42318;
+  --ok: var(--accent);
+  --warn-bg: #f6e9cf;
+  --warn-border: #85480e;
+}

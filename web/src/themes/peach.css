@@ -1,0 +1,19 @@
+/* CalCalc Peach Theme — warm light palette (accent deepened from #ff7a59 to #c2410c for AA contrast) */
+:root[data-palette="peach"] {
+  color-scheme: light;
+  --bg: #fff8f2;
+  --surface: #ffffff;
+  --border: #ddb6a6;
+  --line: #f0d9cf;
+  --text: #3b2a28;
+  --muted: #725853;
+  --accent: #c2410c;
+  --accent-text: #ffffff;
+  --tint: #ffe1d6;
+  --choice: #ffebe3;
+  --track: #f8e9e1;
+  --danger: #a4262c;
+  --ok: var(--accent);
+  --warn-bg: #f6e9cf;
+  --warn-border: #85480e;
+}

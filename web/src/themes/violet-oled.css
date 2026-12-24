@@ -1,0 +1,19 @@
+/* CalCalc Violet OLED Theme — true-black palette (accent tuned from #8b6cff to #a790ff for AA contrast) */
+:root[data-palette="violet-oled"] {
+  color-scheme: dark;
+  --bg: #000000;
+  --surface: #16171c;
+  --border: #55596a;
+  --line: #26282f;
+  --text: #f2f2f5;
+  --muted: #a1a6b3;
+  --accent: #a790ff;
+  --accent-text: #120c28;
+  --tint: #241e44;
+  --choice: #211c3b;
+  --track: #1d1f26;
+  --danger: #ff9ea8;
+  --ok: var(--accent);
+  --warn-bg: #3b2f1f;
+  --warn-border: #f0c060;
+}

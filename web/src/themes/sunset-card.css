@@ -1,0 +1,19 @@
+/* CalCalc Sunset Card Theme — dark plum palette mapped to PwdMngr core variables */
+:root[data-palette="sunset-card"] {
+  color-scheme: dark;
+  --bg: #14101f;
+  --surface: #211a33;
+  --border: #625387;
+  --line: #32294a;
+  --text: #f3eefc;
+  --muted: #b5aad0;
+  --accent: #ff5ca8;
+  --accent-text: #1a0a14;
+  --tint: #3b1f3a;
+  --choice: #311d38;
+  --track: #261e3b;
+  --danger: #ff9ea8;
+  --ok: var(--accent);
+  --warn-bg: #3e2d24;
+  --warn-border: #ffcc91;
+}

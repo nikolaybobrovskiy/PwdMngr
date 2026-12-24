@@ -1,0 +1,19 @@
+/* CalCalc Paper Theme — warm light palette mapped to PwdMngr core variables */
+:root[data-palette="paper"] {
+  color-scheme: light;
+  --bg: #faf7f0;
+  --surface: #ffffff;
+  --border: #bdb39f;
+  --line: #d8d0bf;
+  --text: #1c1a17;
+  --muted: #5c564c;
+  --accent: #1c1a17;
+  --accent-text: #faf7f0;
+  --tint: #e6dfcd;
+  --choice: #ede7d8;
+  --track: #f0ebdf;
+  --danger: #9e2a2b;
+  --ok: var(--accent);
+  --warn-bg: #f6e9cf;
+  --warn-border: #85480e;
+}

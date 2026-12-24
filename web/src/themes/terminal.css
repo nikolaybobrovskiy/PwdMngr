@@ -1,0 +1,19 @@
+/* CalCalc Terminal Theme — high-contrast dark green palette mapped to PwdMngr core variables */
+:root[data-palette="terminal"] {
+  color-scheme: dark;
+  --bg: #0b0f0d;
+  --surface: #111a15;
+  --border: #3a694e;
+  --line: #1f3a2b;
+  --text: #c9f5d9;
+  --muted: #7fb093;
+  --accent: #4cff91;
+  --accent-text: #04140a;
+  --tint: #12301f;
+  --choice: #132d1f;
+  --track: #14221a;
+  --danger: #ff9e98;
+  --ok: var(--accent);
+  --warn-bg: #3a301e;
+  --warn-border: #f0c060;
+}

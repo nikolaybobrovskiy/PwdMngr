@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { I18nController } from "../web/src/i18n/messages.ts";
-import { ThemeController } from "../web/src/adapters/theme.ts";
+import { THEME_OPTIONS, ThemeController, type PaletteId } from "../web/src/adapters/theme.ts";
 
 test("blocked storage keeps choices active in this session and reports persistence", () => {
   const storage = { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); }, removeItem: () => {} };
@@ -77,4 +77,46 @@ test("throwing global storage getter is safe and write recovery is reported", ()
   assert.equal(language.isPersisted(), false); assert.equal(theme.isPersisted(), false);
   blocked = false; language.setPreference("en"); theme.setPreference("light");
   assert.equal(language.isPersisted(), true); assert.equal(theme.isPersisted(), true);
+});
+
+test("CalCalc palettes persist, resolve fixed scheme, survive OS change, and reject invalid ids", () => {
+  const map = new Map<string, string>();
+  const storage = { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => { map.set(k, v); }, removeItem: (k: string) => { map.delete(k); } };
+  let osDark = false;
+  let lastResolved = "";
+  let lastPalette: PaletteId | null = null;
+  const make = () => new ThemeController({
+    storage,
+    getSystemDark: () => osDark,
+    applyDom: (resolved, palette) => { lastResolved = resolved; lastPalette = palette; },
+  });
+
+  const ctrl = make();
+  assert.equal(THEME_OPTIONS.length, 9);
+  for (const opt of THEME_OPTIONS) {
+    if (opt.scheme === "system") continue;
+    ctrl.setPreference(opt.id);
+    assert.equal(ctrl.getPreference(), opt.id);
+    assert.equal(ctrl.getResolvedTheme(), opt.scheme);
+    assert.equal(lastResolved, opt.scheme);
+    const expectedPalette = opt.id === "light" || opt.id === "dark" ? null : opt.id;
+    assert.equal(ctrl.getPalette(), expectedPalette);
+    assert.equal(lastPalette, expectedPalette);
+    // Flip OS preference: explicit palette and scheme stay fixed.
+    osDark = !osDark;
+    assert.equal(ctrl.apply(), opt.scheme);
+    assert.equal(lastPalette, expectedPalette);
+    // Reconstruct from storage: choice persists.
+    const reloaded = make();
+    assert.equal(reloaded.getPreference(), opt.id);
+    assert.equal(reloaded.getPalette(), expectedPalette);
+  }
+
+  // Unknown stored theme falls back cleanly to system.
+  map.set("pwdmngr:v1:theme", "nonexistent-palette");
+  osDark = true;
+  const fallback = make();
+  assert.equal(fallback.getPreference(), "system");
+  assert.equal(fallback.getResolvedTheme(), "dark");
+  assert.equal(fallback.getPalette(), null);
 });

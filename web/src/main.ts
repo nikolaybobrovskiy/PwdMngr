@@ -1,6 +1,12 @@
 import "./assets/onest/onest.css";
 import "./ui/icons.css";
 import "./styles.css";
+import "./themes/ocean.css";
+import "./themes/paper.css";
+import "./themes/peach.css";
+import "./themes/sunset-card.css";
+import "./themes/terminal.css";
+import "./themes/violet-oled.css";
 import "./ui/shell.css";
 import "./ui/entries.css";
 import "./ui/authScreens.css";
@@ -33,7 +39,7 @@ import {
 import { DEFAULT_BACKUP_META, type BackupReminderMeta } from "./adapters/idb.ts";
 import { CameraSafetyGuard, SingleAccountProfileGuard, deviceLabel, invitationCode } from "./adapters/profile.ts";
 import { tryAcquireExclusiveUnlockLock, type ExclusiveLockHandle } from "./adapters/tabLock.ts";
-import { ThemeController, type ThemePreference } from "./adapters/theme.ts";
+import { getThemeOption, THEME_OPTIONS, ThemeController, type ThemePreference } from "./adapters/theme.ts";
 import { detectDeviceLocale, I18nController, type LocalePreference } from "./i18n/messages.ts";
 import {
   renderBackupRestorePanel,
@@ -639,7 +645,7 @@ function renderNavigation(): void {
     menuItem(settingsBtn, "lock", i18n.t("timersBtn"), tr("Timers and unlock", "Таймеры и разблокировка"));
     menuItem(devicesBtn, "key", i18n.t("devices"), tr("Signed-in devices", "Подключения к аккаунту"));
     menuItem(familyBtn, "family", i18n.t("family"), tr("Members and invitations", "Участники и приглашения"));
-    menuItem(preferencesBtn, "clock", i18n.t("languageTheme"), `${i18n.getLocale() === "ru" ? "Русский" : "English"} · ${i18n.t(themeCtrl.getResolvedTheme() === "dark" ? "themeDark" : "themeLight")}`);
+    menuItem(preferencesBtn, "clock", i18n.t("languageTheme"), `${i18n.getLocale() === "ru" ? "Русский" : "English"} · ${i18n.t(themeCtrl.getPreference() === "system" ? (themeCtrl.getResolvedTheme() === "dark" ? "themeDark" : "themeLight") : getThemeOption(themeCtrl.getPreference()).labelKey)}`);
     menuItem(aboutBtn, "info", i18n.t("about"), tr("Version and updates", "Версия и обновления"));
   }
   const loadingRestore = latestBackupMeta.loadingRestoreCount != null;
@@ -797,6 +803,12 @@ function renderSettingsChoices(): void {
       const automatic = option.value === "system";
       button.textContent = automatic ? tr(select === langSelect ? "Use device language" : "Use device theme", "Как на устройстве") : option.textContent;
       if (automatic) button.append(el("small", { text: system }));
+      if (select === themeSelect) {
+        button.dataset.themeOption = option.value;
+        const swatch = el("span", { className: "theme-swatch" });
+        swatch.setAttribute("aria-hidden", "true");
+        button.prepend(swatch);
+      }
       button.setAttribute("aria-pressed", String(option.selected));
       button.onclick = () => {
         const index = option.index;
@@ -869,14 +881,10 @@ function populateLocalizedChrome(): void {
 
   const prevTheme = themeCtrl.getPreference();
   themeSelect.replaceChildren();
-  for (const [val, key] of [
-    ["system", "themeSystem"],
-    ["light", "themeLight"],
-    ["dark", "themeDark"],
-  ] as const) {
+  for (const opt of THEME_OPTIONS) {
     const o = document.createElement("option");
-    o.value = val;
-    o.textContent = i18n.t(key);
+    o.value = opt.id;
+    o.textContent = i18n.t(opt.labelKey);
     themeSelect.append(o);
   }
   themeSelect.value = prevTheme;
@@ -974,6 +982,9 @@ function showToast(message: string, duration = 2200, pending = false): void {
     copyToast.dataset.fading = "";
     toastTimer = window.setTimeout(dismissCopyToast, 180);
   }, duration);
+}
+function showCopyToast(message: string, duration = 1800): void {
+  showToast(message, duration, duration === 0);
 }
 const copy = createCopyAction((text) => navigator.clipboard.writeText(text), (state, label) => {
   if (state === "pending") {
