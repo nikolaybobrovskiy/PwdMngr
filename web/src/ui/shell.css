@@ -22,6 +22,9 @@
   gap: 16px;
   min-width: 0;
 }
+.shell-header {
+  background: var(--bg);
+}
 .shell-bar {
   display: grid;
   grid-template-columns: 46px minmax(0, 1fr) 46px;

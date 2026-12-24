@@ -1243,6 +1243,12 @@ async def run_e2e(
             assert filter_check["gapCloseToFirst"] >= 10, f"Filter close overlaps first row: {filter_check}"
             await wait_until(cdp, "filter sheet closed", "!document.querySelector('dialog.filter-sheet[open]')")
             report["filterSheetFocusAndGap"] = filter_check
+            header_check = await cdp.eval_js("""(() => {
+                const s = getComputedStyle(document.querySelector('.shell-header'));
+                return { bg: s.backgroundColor, bgImg: s.backgroundImage, backdrop: s.backdropFilter, mask: s.maskImage || 'none' };
+            })()""")
+            assert header_check["bg"] not in ("transparent", "rgba(0, 0, 0, 0)") and header_check["bgImg"] == "none" and header_check["backdrop"] == "none", f"Bad header style: {header_check}"
+            report["headerOpaque"] = header_check
             # 11c. mSecure CSV import end-to-end (secret-free preview, commit, duplicate re-check, cleanup)
             await cdp.eval_js("press('Profile'); press('Import from mSecure')")
             await wait_until(cdp, "mSecure import intro", "visible(document.querySelector('input[data-ms=file]'))")
@@ -1844,6 +1850,9 @@ async def run_e2e(
                 assert await cdp.eval_js("[...document.querySelectorAll('.family-member')].every(row => !row.textContent.includes('Administrator') || !row.querySelector('button'))"), 'administrator must have no member actions'
                 await cdp.eval_js("press('Create invitation'); press('Create link')")
                 await wait_until(cdp, 'invitation issued', "!!document.querySelector('.family-link')?.value")
+                link_height = await cdp.eval_js("Math.round(document.querySelector('.family-link').getBoundingClientRect().height)")
+                assert 44 <= link_height <= 56, f"Unexpected .family-link height: {link_height}px"
+                report["inviteLinkHeightPx"] = link_height
                 await cdp.eval_js("press('Copy link'); completeWrite()")
                 await wait_until(cdp, 'invitation copy toast only', """document.querySelector('.copy-toast')?.textContent === 'Link copied' &&
                     !document.querySelector('.family-notice') && !!document.querySelector('.family-link')?.value""")
@@ -1851,6 +1860,8 @@ async def run_e2e(
                 await wait_until(cdp, 'active invite in metadata only', "!document.querySelector('.family-link') && !!document.querySelector('.family-cancel-invite:enabled') && visible(document.querySelector('.family-cancel-invite'))")
                 await cdp.eval_js("press('Cancel invitation'); press('Confirm cancellation')")
                 await wait_until(cdp, 'cancelled invite in history', "document.querySelector('.family-invite')?.textContent.includes('Cancelled') && !document.querySelector('.family-cancel-invite')")
+                assert await cdp.eval_js("document.querySelector('.copy-toast')?.textContent === 'Done.' && !document.querySelector('.family-notice')"), 'expected toast Done. with no inline .family-notice'
+                await wait_until(cdp, 'family done toast auto-dismissed', "!document.querySelector('.copy-toast').textContent", timeout_sec=5)
                 report["familyCancelInvitation"] = True
                 # This server is a fresh, in-memory fixture, with exactly one ordinary test member.
                 assert await cdp.eval_js("document.querySelectorAll('.family-remove').length === 1")

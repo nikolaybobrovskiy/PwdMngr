@@ -238,6 +238,7 @@ const statusLine = el("p", { className: "status-message" });
 const bannerEl = el("div", { className: "operation-feedback" });
 const copyToast = el("div", { className: "copy-toast" });
 copyToast.setAttribute("role", "status");
+copyToast.setAttribute("aria-live", "polite");
 copyToast.setAttribute("aria-atomic", "true");
 const enrollment = enrollmentFeedback(i18n, bannerEl);
 bannerEl.setAttribute("role", "status");
@@ -539,7 +540,8 @@ function openAccess(route: NonNullable<typeof accessRoute>, startInvite = false)
     });
     const render = route === "family" ? renderFamilyPanel : renderDevicesPanel;
     activeAccess = render({ ...common, startInvite, accountId: profile.accountId, call,
-      onLinkCopied: () => { if (current()) showCopyToast(tr("Link copied", "Ссылка скопирована")); },
+      onLinkCopied: () => { if (current()) showToast(tr("Link copied", "Ссылка скопирована")); },
+      onToast: (message) => { if (current()) showToast(message); },
       onAccount: () => { if (current()) { clearWorkspace(); navigate("account"); } } });
   }
   workspaceSlot.replaceChildren(activeAccess.element);
@@ -956,13 +958,16 @@ function sendSearch(): void {
 
 let copySource: HTMLButtonElement | null = null;
 let toastTimer: number | undefined;
+let toastIsCopyPending = false;
 function dismissCopyToast(): void {
   window.clearTimeout(toastTimer);
+  toastIsCopyPending = false;
   delete copyToast.dataset.fading;
   copyToast.replaceChildren();
 }
-function showCopyToast(message: string, duration = 1800): void {
+function showToast(message: string, duration = 2200, pending = false): void {
   dismissCopyToast();
+  toastIsCopyPending = pending;
   copyToast.textContent = message;
   if (!duration) return;
   toastTimer = window.setTimeout(() => {
@@ -1025,7 +1030,7 @@ function clearWorkspace(): void {
   closeCardCamera?.();
   closeAccess();
   copy.reset();
-  dismissCopyToast();
+  if (toastIsCopyPending) dismissCopyToast();
   copySource = null;
   bannerEl.replaceChildren();
   delete bannerEl.dataset.error;

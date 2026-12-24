@@ -150,7 +150,13 @@ export function renderFamilyPanel(opts: AccessPanelOptions): AccessPanel {
       return;
     }
     closeDialog();
-    notice = t("Done.", "Готово.");
+    const doneText = t("Done.", "Готово.");
+    if (opts.onToast) {
+      notice = "";
+      opts.onToast(doneText);
+    } else {
+      notice = doneText;
+    }
     await load();
   };
   const state = (i: InviteItem) =>

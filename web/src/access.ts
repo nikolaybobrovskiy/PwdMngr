@@ -49,6 +49,7 @@ export interface AccessPanelOptions {
   onClose(): void;
   onAccount(): void;
   onLinkCopied?(): void;
+  onToast?(message: string): void;
   accountId: string;
   startInvite?: boolean;
 }
