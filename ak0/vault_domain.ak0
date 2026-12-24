@@ -738,10 +738,11 @@ fn bank_name_for_id(bank_id: Option<Uuid>, banks: Map<string, BankPayload>) -> s
     }
 }
 
-/// Strictly allowed searchable text per entry type (R10):
-/// Matches titles, usernames, email addresses, website domains, bank names, SimpleNote text,
-/// and PaymentCard last 4 digits ONLY. NEVER matches passwords, PINs, CVVs, codes,
-/// full card numbers, passport numbers, SecureNote bodies, or private notes.
+/// Strictly allowed searchable text per entry type:
+/// Matches titles, usernames, email addresses, website domains, bank names,
+/// PaymentCard last 4 digits, SimpleNote/SecureNote text, and entry notes.
+/// NEVER matches dedicated password, PIN, CVV, code, full card number,
+/// passport number, or URL query fields.
 fn entry_search_corpus(payload: VaultEntryPayload, banks: Map<string, BankPayload>) -> string {
     let base = crypto_format.normalize_search(payload.title);
     match payload.entry_type {
@@ -751,9 +752,10 @@ fn entry_search_corpus(payload: VaultEntryPayload, banks: Map<string, BankPayloa
                 let dom = extract_url_domain(w.url);
                 let u = crypto_format.normalize_search(w.username);
                 let em = crypto_format.normalize_search(w.email);
+                let n = crypto_format.normalize_search(w.notes);
                 str_concat(
                     str_concat(str_concat(base, " "), str_concat(dom, " ")),
-                    str_concat(str_concat(u, " "), em),
+                    str_concat(str_concat(str_concat(u, " "), str_concat(em, " ")), n),
                 )
             },
         },
@@ -762,15 +764,29 @@ fn entry_search_corpus(payload: VaultEntryPayload, banks: Map<string, BankPayloa
             Option::Some(c) => {
                 let bname = crypto_format.normalize_search(bank_name_for_id(c.bank_id, banks));
                 let last4 = extract_card_last4(c.card_number);
-                str_concat(str_concat(base, " "), str_concat(str_concat(bname, " "), last4))
+                let n = crypto_format.normalize_search(c.notes);
+                str_concat(
+                    str_concat(str_concat(base, " "), str_concat(bname, " ")),
+                    str_concat(str_concat(last4, " "), n),
+                )
             },
         },
         EntryType::Password => match payload.password {
             Option::None => base,
-            Option::Some(p) => str_concat(str_concat(base, " "), crypto_format.normalize_search(p.username)),
+            Option::Some(p) => {
+                let u = crypto_format.normalize_search(p.username);
+                let n = crypto_format.normalize_search(p.notes);
+                str_concat(str_concat(base, " "), str_concat(str_concat(u, " "), n))
+            },
         },
-        EntryType::SecureNote => base,
-        EntryType::Code => base,
+        EntryType::SecureNote => match payload.secure_note {
+            Option::None => base,
+            Option::Some(sn) => str_concat(str_concat(base, " "), crypto_format.normalize_search(sn.body)),
+        },
+        EntryType::Code => match payload.code {
+            Option::None => base,
+            Option::Some(cd) => str_concat(str_concat(base, " "), crypto_format.normalize_search(cd.notes)),
+        },
         EntryType::Passport => base,
         EntryType::SimpleNote => match payload.simple_note {
             Option::None => base,

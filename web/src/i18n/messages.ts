@@ -73,7 +73,7 @@ const EN = {
   themeSunsetCard: "Sunset card",
   themeTerminal: "Terminal",
   themeVioletOled: "Violet OLED",
-  searchPlaceholder: "Search titles, domains, usernames, banks, last 4 digits, simple notes…",
+  searchPlaceholder: "Search titles, domains, usernames, banks, last 4 digits, notes…",
   allTypes: "All types",
   favoritesOnly: "Favorites only",
   newEntry: "New entry",

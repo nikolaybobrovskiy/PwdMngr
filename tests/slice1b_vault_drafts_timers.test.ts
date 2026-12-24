@@ -663,6 +663,17 @@ test("Slice 1B: In-WASM EN/RU search index, strict secret exclusion, favorites-f
         placeOfBirth: "KAZAN",
       },
     });
+    const passwordId = await add({
+      schemaVersion: 1,
+      entryType: "Password",
+      title: "Router Admin",
+      favorite: false,
+      password: {
+        username: "admin_user",
+        password: "NEVER_MATCH_ROUTER_PASSWORD",
+        notes: "Чердак этаж 2, заметка про Ёж\nДополнительная строка в конце",
+      },
+    });
     const simpleNoteId = await add({
       schemaVersion: 1,
       entryType: "SimpleNote",
@@ -671,7 +682,7 @@ test("Slice 1B: In-WASM EN/RU search index, strict secret exclusion, favorites-f
       simpleNote: { body: "Мука, яблоки, сахар и корица Ёлка" },
     });
 
-    // 1. Positive matches across ALL allowed fields (EN + RU + multi-token + last 4 digits)
+    // 1. Positive matches across ALL allowed fields (EN + RU + multi-token + last 4 digits + entry notes/SecureNote body)
     assert.equal(dev.rt.searchVault({ searchText: "mail.family-demo.example" }).items[0]?.entryId, loginId);
     assert.equal(dev.rt.searchVault({ searchText: "ivan_petrov" }).items[0]?.entryId, loginId);
     assert.equal(dev.rt.searchVault({ searchText: "ivan@family-demo" }).items[0]?.entryId, loginId);
@@ -679,21 +690,25 @@ test("Slice 1B: In-WASM EN/RU search index, strict secret exclusion, favorites-f
     assert.equal(dev.rt.searchVault({ searchText: "ЁЛКА 9876" }).items[0]?.entryId, cardId);
     assert.equal(dev.rt.searchVault({ searchText: "яблоки корица" }).items[0]?.entryId, simpleNoteId);
     assert.equal(dev.rt.searchVault({ searchText: "alpha secure" }).items[0]?.entryId, secureNoteId);
+    assert.equal(dev.rt.searchVault({ searchText: "never_match_login_notes" }).items[0]?.entryId, loginId);
+    assert.equal(dev.rt.searchVault({ searchText: "never_match_card_notes" }).items[0]?.entryId, cardId);
+    assert.equal(dev.rt.searchVault({ searchText: "never_match_secure_note_body_xyz" }).items[0]?.entryId, secureNoteId);
+    assert.equal(dev.rt.searchVault({ searchText: "never_match_code_notes" }).items[0]?.entryId, codeId);
+    assert.equal(dev.rt.searchVault({ searchText: "ёж дополнительная" }).items[0]?.entryId, passwordId);
+    assert.equal(dev.rt.searchVault({ searchText: "never_match_card_notes", typeFilter: "PaymentCard" }).items[0]?.entryId, cardId);
+    assert.equal(dev.rt.searchVault({ searchText: "never_match_card_notes", typeFilter: "WebsiteLogin" }).items.length, 0);
 
-    // 2. STRICT NEGATIVE SECURITY CHECKS: NEVER match passwords, PINs, CVVs, first-12 card digits, codes, passport numbers, SecureNote bodies, notes, or URL query!
+    // 2. STRICT NEGATIVE SECURITY CHECKS: NEVER match dedicated passwords, PINs, CVVs, first-12 card digits, codes, passport numbers, or URL query!
     for (const forbidden of [
       "NEVER_MATCH_THIS_PASSWORD",
-      "NEVER_MATCH_LOGIN_NOTES",
+      "NEVER_MATCH_ROUTER_PASSWORD",
       "LEAK_URL_QUERY",
       "4111",
       "2222",
       "3333",
       "654",
       "7890",
-      "NEVER_MATCH_CARD_NOTES",
-      "NEVER_MATCH_SECURE_NOTE_BODY_XYZ",
       "99887766",
-      "NEVER_MATCH_CODE_NOTES",
       "4509",
       "112233",
     ]) {
@@ -704,13 +719,14 @@ test("Slice 1B: In-WASM EN/RU search index, strict secret exclusion, favorites-f
       );
     }
 
-    // 3. List item subtitle masking check
+    // 3. List item subtitle masking check (matching on notes must never leak note text into subtitles)
     const all = dev.rt.searchVault({});
     const byId = new Map(all.items.map((i) => [i.entryId, i]));
     assert.equal(byId.get(secureNoteId)?.subtitle, "", "SecureNote shows title ONLY in list");
     assert.equal(byId.get(codeId)?.subtitle, "", "Code shows title ONLY in list");
     assert.equal(byId.get(passportId)?.subtitle, "", "Passport shows title ONLY in list");
     assert.equal(byId.get(cardId)?.subtitle, "Тинькофф Ёлка · •••• 9876");
+    assert.equal(byId.get(passwordId)?.subtitle.includes("Чердак"), false, "Password subtitle must not expose notes");
     assert.ok(byId.get(simpleNoteId)?.subtitle.includes("яблоки"), "SimpleNote shows preview in list");
 
     // 4. Favorites-first alphabetical ordering
@@ -721,6 +737,7 @@ test("Slice 1B: In-WASM EN/RU search index, strict secret exclusion, favorites-f
       "Apple Pay Card",    // non-fav, A
       "Door Code",         // non-fav, D
       "Internal Passport", // non-fav, I
+      "Router Admin",      // non-fav, R
       "Рецепт пирога",     // non-fav, Cyrillic
     ]);
     assert.equal(dev.rt.searchVault({ favoritesOnly: true }).items.length, 2);
