@@ -512,6 +512,22 @@ function stopTimers(): void {
   }
 }
 
+/** A separate task, so a save waiting for the current batch does not wait for the whole queue. */
+function sendNextBatch(owner: VaultRuntime): void {
+  const { sessionEpoch } = owner.getState();
+  setTimeout(async () => {
+    const current = () => owner === runtime && owner.isUnlockedInMemory() && owner.getState().sessionEpoch === sessionEpoch;
+    if (!current()) return;
+    try {
+      owner.triggerSync();
+      await owner.whenIdle();
+      if (current()) await postFullView();
+    } catch {
+      if (current()) self.postMessage({ type: "error", code: "local_storage_error" } satisfies WorkerMessage);
+    }
+  }, 0);
+}
+
 function scheduleNextPoll(): void {
   if (pollTimerId !== null) {
     clearTimeout(pollTimerId);
@@ -761,6 +777,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         initialState,
         ocrEngine: new DisposableWorkerCardOcrEngine(),
         onStateChange: () => postSnapshot(),
+        onMoreToSend: sendNextBatch,
         onNotify: () => postSnapshot(),
         onOcrSuggestion: (suggestion, metrics) => {
           self.postMessage({
@@ -948,6 +965,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         initialPendingSignature: meta.pendingOp?.signature ?? null,
         ocrEngine: new DisposableWorkerCardOcrEngine(),
         onStateChange: () => postSnapshot(),
+        onMoreToSend: sendNextBatch,
         onNotify: () => postSnapshot(),
         onOcrSuggestion: (suggestion, metrics) => {
           self.postMessage({
@@ -1084,6 +1102,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
         initialPendingSignature: meta.pendingOp?.signature ?? null,
         ocrEngine: new DisposableWorkerCardOcrEngine(),
         onStateChange: () => postSnapshot(),
+        onMoreToSend: sendNextBatch,
         onNotify: () => postSnapshot(),
         onOcrSuggestion: (suggestion, metrics) => {
           self.postMessage({

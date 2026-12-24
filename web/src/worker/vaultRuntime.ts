@@ -134,6 +134,8 @@ export interface VaultRuntimeConfig {
   readonly ocrEngine?: CardOcrEngine;
   readonly onNotify?: (code: string) => void;
   readonly onStateChange?: (state: ClientState) => void;
+  /** One sync sends at most one batch. Called when a batch was accepted and more changes are waiting. */
+  readonly onMoreToSend?: (runtime: VaultRuntime) => void;
   readonly onOcrSuggestion?: (
     suggestion: card_ocr_CardOcrSuggestion | null,
     metrics?: { readonly inferenceMs: number; readonly peakWorkingBytes: number; readonly engineName: string },
@@ -264,6 +266,8 @@ export class VaultRuntime {
     cancelled: boolean;
   } | null = null;
   private deferSyncDuringImport = false;
+  private readonly onMoreToSend?: (runtime: VaultRuntime) => void;
+  private pushAccepted = false;
   private pendingA18Restore: {
     readonly currentContentRevision: number;
     readonly ticket: protocol_OpTicket;
@@ -302,6 +306,7 @@ export class VaultRuntime {
     this.ocrEngine = config.ocrEngine ?? new InProcessOfflineCardOcrEngine();
     this.onNotify = config.onNotify;
     this.onStateChange = config.onStateChange;
+    this.onMoreToSend = config.onMoreToSend;
     this.onOcrSuggestion = config.onOcrSuggestion;
     this.onOcrStatus = config.onOcrStatus;
     this.onDeviceAuthEnrollRequested = config.onDeviceAuthEnrollRequested;
@@ -3472,7 +3477,9 @@ export class VaultRuntime {
 
       case "CommitPushResults":
         this.enqueueStorage(async () => {
+          this.pushAccepted = false;
           await this.store.commitPushResults(eff.ackedOpIds, eff.maxAppliedSeq);
+          this.pushAccepted = eff.ackedOpIds.length > 0;
         });
         return;
 
@@ -3481,7 +3488,15 @@ export class VaultRuntime {
           try {
             await this.store.commitPullPage(eff.rows, eff.nextSeq);
             if (this.vaultKeyB64) await this.hydrateUnlockedCache();
-            if (finalPull) this.completeSync(eff.epoch);
+            if (finalPull) {
+              this.completeSync(eff.epoch);
+              const s = this.state;
+              // Without progress wait for the next poll: a rejected batch must not loop.
+              const more = this.pushAccepted && s.outboxCount > 0 && s.sessionEpoch === eff.epoch && s.mode === "Unlocked" &&
+                !s.syncPausedUpdate && s.activeSyncOpId == null && this.online;
+              this.pushAccepted = false;
+              if (more) this.onMoreToSend?.(this);
+            }
           } catch {
             // A7: Atomic pull page failed (e.g., storage full / crash) — cancel chained pull and roll back cursor
             this.recordSyncFailure(eff.epoch, "PULL_COMMIT_FAILED");

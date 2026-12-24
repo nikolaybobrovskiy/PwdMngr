@@ -113,7 +113,7 @@ async function createTestHarness(initialNow = "2026-07-01T10:00:00Z") {
     });
     rt.unlockWithVaultKey(vk);
     await rt.hydrateUnlockedCache();
-    return { rt, store, accountId: data.accountId, deviceAuthId: data.deviceAuthId, vaultKeyB64: vk };
+    return { rt, store, accountId: data.accountId, deviceAuthId: data.deviceAuthId, vaultKeyB64: vk, token: data.token };
   }
 
   return {
@@ -1459,5 +1459,37 @@ test("Clear vault: deletes only confirmed entries matching type and any tag, wit
     a.rt.lock();
     assert.equal((await a.rt.clearEntries([late], { types: [], tagIds: [] }, true)).code, "vault_locked");
     assert.deepEqual(a.rt.listClearCandidates(), []);
+  } finally { h.close(); }
+});
+
+test("Sync: a long queue asks for the next batch until empty, and stops without progress", async () => {
+  const h = await createTestHarness();
+  try {
+    const a = await h.bootstrapDevice("queue A");
+    let asked = 0, fail = "";
+    const rt = new VaultRuntime({
+      core: h.clientCore, store: a.store, apiBaseUrl: "https://pwdmngr.test", bearerToken: a.token, initialState: { ...a.rt.getState(), mode: "Locked" },
+      now: () => new Date(h.getNowMs()), onMoreToSend: () => { asked++; },
+      fetchFn: async (input, init) => {
+        if (fail && String(input).includes("/api/sync/push")) {
+          if (fail === "offline") throw new Error("offline");
+          const { ops } = JSON.parse(String(init?.body));
+          return Response.json({ generationMismatch: null, results: ops.map((o: any) => ({ opId: o.opId, status: fail, changeSeq: null })) });
+        }
+        return h.fetchFn(input, init);
+      },
+    });
+    rt.unlockWithVaultKey(a.vaultKeyB64);
+    await rt.hydrateUnlockedCache();
+    rt.setOnline(false);
+    for (let i = 0; i < 120; i++) assert.ok((await rt.saveTag({ name: `Tag ${i}` })).ok);
+    rt.setOnline(true);
+    const round = async () => { rt.triggerSyncNow(); await rt.whenIdle(); return [rt.getState().outboxCount, asked]; };
+    for (fail of ["offline", "Rejected"]) assert.deepEqual(await round(), [120, 0], fail);
+    fail = "";
+    assert.deepEqual(await round(), [70, 1]);
+    assert.deepEqual(await round(), [20, 2]);
+    assert.deepEqual(await round(), [0, 2]);
+    assert.equal((await a.store.readOutbox(200)).length, 0);
   } finally { h.close(); }
 });

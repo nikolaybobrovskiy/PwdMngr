@@ -1417,6 +1417,32 @@ async def run_e2e(
             await wait_until(cdp, "profile after clearing", "visible(document.querySelector('.profile-menu'))")
             await cdp.eval_js("press('Back')")
             await wait_until(cdp, "restored 1 entry row after mSecure cleanup", "document.querySelectorAll('li.entry-row').length === 1")
+            # More than two batches of 50 must leave without pressing Sync or waiting for the 60 s poll.
+            bulk_csv = "mSecure6 CSV export file\n" + "".join(f"MS Bulk {i},Bank Account,,,Account|6|{i}\n" for i in range(120))
+            await cdp.eval_js("press('Profile'); press('Import from mSecure')")
+            await wait_until(cdp, "bulk import intro", "visible(document.querySelector('input[data-ms=file]'))")
+            await cdp.eval_js("""((csv) => {
+                const input = document.querySelector('input[data-ms=file]'), dt = new DataTransfer();
+                dt.items.add(new File([csv], 'bulk.csv', { type: 'text/csv' }));
+                input.files = dt.files; input.dispatchEvent(new Event('change', { bubbles: true }));
+            })(""" + json.dumps(bulk_csv) + ")")
+            await wait_until(cdp, "bulk preview", "visible(document.querySelector('button[data-ms=confirm]'))")
+            await cdp.eval_js("document.querySelector('button[data-ms=confirm]').click()")
+            await wait_until(cdp, "bulk import finished", "document.querySelector('.msecure-import-panel')?.dataset.step === 'done'", timeout_sec=30)
+            await wait_until(cdp, "bulk queue sent by itself", "!testState.pending && !testState.busy", timeout_sec=20)
+            await cdp.eval_js("press('Done')")
+            await wait_until(cdp, "profile after bulk import", "visible(document.querySelector('.profile-menu'))")
+            await cdp.eval_js("press('Backup & Restore'); bk('open-clear').click()")
+            await wait_until(cdp, "bulk clear list", "bk('clear-scope').textContent.includes('121')")
+            await cdp.eval_js("[...document.querySelectorAll('[data-step-panel=clear] .tag-chip')].filter(c => /note/i.test(c.textContent)).forEach(c => c.click()); bk('clear-next').click()")
+            await cdp.eval_js(f"fillField('[data-bk=clear-master-pw]', {json.dumps(SYNTHETIC_MASTER)}); bk('clear-ack').click(); bk('clear-submit').click()")
+            await wait_until(cdp, "bulk entries cleared", "visible(bk('clear-done')) && bk('clear-done').textContent === 'Deleted: 120 entries.'", timeout_sec=30)
+            await wait_until(cdp, "bulk deletions sent by themselves", "!testState.pending && !testState.busy", timeout_sec=20)
+            report["queueDrainedAutomatically"] = True
+            await cdp.eval_js("press('Close')")
+            await wait_until(cdp, "profile after bulk sync", "visible(document.querySelector('.profile-menu'))")
+            await cdp.eval_js("press('Back')")
+            await wait_until(cdp, "1 entry row after bulk sync", "document.querySelectorAll('li.entry-row').length === 1")
             report["msecureImportE2E"] = {"imported": 3, "duplicatesDetected": 3, "previewSecretFree": True, "cleanedUp": True}
             # 12. Local diagnostics, without the canary
             await cdp.eval_js("press('Profile'); press('Synchronization'); press('Diagnostics')")
