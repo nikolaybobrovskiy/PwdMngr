@@ -169,6 +169,8 @@ def start_backend(backend: str, explicit_url: str | None) -> tuple[str, subproce
                 "--env",
                 "staging",
                 "--local",
+                "--var",
+                "ALLOW_TEST_BOOTSTRAP:true",  # off in the staging config
                 "--ip",
                 "127.0.0.1",
                 "--port",

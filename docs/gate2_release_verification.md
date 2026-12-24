@@ -69,7 +69,7 @@ For each native Windows provider use a separate synthetic test, select the inten
    ```powershell
    npx --prefix worker wrangler login
    ```
-2. **Set a random staging HMAC secret & deploy `pwdmngr-staging` (`ALLOW_TEST_BOOTSTRAP="true"`, synthetic data ONLY):**
+2. **Set a random staging HMAC secret & deploy `pwdmngr-staging` (`ALLOW_TEST_BOOTSTRAP="false"`, synthetic data ONLY):**
    ```powershell
    Push-Location worker
    npx wrangler secret put TICKET_HMAC_KEY --env staging
@@ -77,14 +77,14 @@ For each native Windows provider use a separate synthetic test, select the inten
    Pop-Location
    ```
    > **Public URL Notice:** `https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev` is public by default unless placed behind Cloudflare Access. Use synthetic test data only; never enter real family credentials on staging.
-3. **Verify live staging Worker + D1 + Chrome + Edge automatically:**
+3. **Verify a Worker + D1 + Chrome + Edge automatically:** these commands create test accounts, so they need test bootstrap. It is off on live staging; run them against `wrangler dev --env staging --local --var ALLOW_TEST_BOOTSTRAP:true` instead.
    ```powershell
-   npm run smoke:staging -- https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev
-   python tests/pwa_e2e_chrome.py --browser chrome --url https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev
-   python tests/pwa_e2e_chrome.py --browser edge --url https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev
+   npm run smoke:staging -- http://127.0.0.1:8787
+   python tests/pwa_e2e_chrome.py --browser chrome --backend workerd
+   python tests/pwa_e2e_chrome.py --browser edge --backend workerd
    ```
 4. **Physical-device synthetic checklist (iPhone/iPad Home Screen PWA, Android Chrome PWA, macOS Safari/Chrome):**
    * Open the HTTPS staging URL, install to Home Screen / Install App, verify icons (`icon-192.png`/`icon-512.png`) and standalone window.
-   * Tap **Bootstrap Synthetic Account** (or expand **Online Sign-In / Invite Register** to join the same synthetic vault across two devices) and **Unlock**; record Argon2id timing and verify iOS memory stays stable after disposable KDF drop.
+   * Sign in to a synthetic account, or register one with an invitation, and **Unlock**; record Argon2id timing and verify iOS memory stays stable after disposable KDF drop.
    * Enable **Airplane Mode**, force-close and relaunch the installed PWA, verify offline unlock, search, card photo/camera scan (verifying camera stops immediately on app switch), and encrypted backup export/validation.
    * Reconnect and verify two-device delta sync and privacy-safe Diagnostics (zero secrets).

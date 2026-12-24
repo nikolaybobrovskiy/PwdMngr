@@ -40,7 +40,7 @@
       "workers_dev": true,
       "vars": {
         "MIN_SYNC_VERSION": "2",
-        "ALLOW_TEST_BOOTSTRAP": "true"
+        "ALLOW_TEST_BOOTSTRAP": "false"
       },
       "d1_databases": [
         {
