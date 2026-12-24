@@ -843,6 +843,37 @@ function mapLegacySemicolonRow(
   };
 }
 
+function tryParseCsvRows(text: string, delimiter: string): string[][] | null {
+  try {
+    return parseCsvRows(text, delimiter);
+  } catch {
+    return null;
+  }
+}
+
+function isMsecureHeaderRow(row: readonly string[] | undefined): boolean {
+  return row?.length === 1 && /^msecure\d*\s+csv\s+export\s+file$/i.test(row[0]!.trim());
+}
+
+function hasTypedField(row: readonly string[]): boolean {
+  return row.slice(4).some((cell) => typeof parseMsecureFieldCell(cell)?.typeCode === "number");
+}
+
+/**
+ * mSecure 6 writes the same labeled layout with either `,` or `;` between columns.
+ * Without the header, most rows must have typed fields, so a legacy positional file with a `|8|`
+ * inside one password is not mistaken for this layout.
+ */
+function usesLabeledSemicolons(commaRows: string[][] | null, semiRows: string[][] | null): boolean {
+  if (!semiRows) return false;
+  if (!isMsecureHeaderRow(semiRows[0])) {
+    return semiRows.filter(hasTypedField).length * 2 > semiRows.length;
+  }
+  const score = (rows: string[][]) =>
+    rows.filter((r) => r.length >= 4 && (hasTypedField(r) || isKnownMsecureTemplate(r[1]!))).length;
+  return score(semiRows) > (commaRows ? score(commaRows) : 0);
+}
+
 /** Parses an mSecure 5/6 CSV export OR legacy mSecure 3/4 semicolon-delimited export. */
 export function parseMsecureCsv(
   csvText: string,
@@ -861,10 +892,11 @@ export function parseMsecureCsv(
     return { ok: false, code: "unsupported_binary" };
   }
 
-  let rows: string[][];
-  try {
-    rows = parseCsvRows(csvText, ",");
-  } catch {
+  const commaRows = tryParseCsvRows(csvText, ",");
+  const semiRows = tryParseCsvRows(csvText, ";");
+  const labeledSemicolons = usesLabeledSemicolons(commaRows, semiRows);
+  const rows = labeledSemicolons ? semiRows : commaRows;
+  if (!rows) {
     return { ok: false, code: "invalid_csv" };
   }
   if (rows.length === 0) {
@@ -873,17 +905,13 @@ export function parseMsecureCsv(
 
   let formatDetected: "msecure6_header" | "msecure_csv_no_header" | "msecure_legacy_semicolon" = "msecure_csv_no_header";
   let startIndex = 0;
-  const firstRow = rows[0]!;
-  if (
-    firstRow.length === 1 &&
-    /^msecure\d*\s+csv\s+export\s+file$/i.test(firstRow[0]!.trim())
-  ) {
+  if (isMsecureHeaderRow(rows[0])) {
     formatDetected = "msecure6_header";
     startIndex = 1;
   }
 
   // Detect legacy mSecure 3/4 semicolon-delimited positional export when there is no mSecure6 header.
-  if (formatDetected === "msecure_csv_no_header") {
+  if (formatDetected === "msecure_csv_no_header" && !labeledSemicolons) {
     const looksLikeCommaMsecure = rows.some((row) => {
       if (row.length < 4) return false;
       const hasFieldTuple = row.slice(4).some((cell) => parseMsecureFieldCell(cell) !== null);
@@ -891,12 +919,7 @@ export function parseMsecureCsv(
       return hasFieldTuple || (tpl !== "" && classifyTemplate(tpl) !== "SecureNote");
     });
     if (!looksLikeCommaMsecure) {
-      let semiRows: string[][];
-      try {
-        semiRows = parseCsvRows(csvText, ";");
-      } catch {
-        return { ok: false, code: "invalid_csv" };
-      }
+      if (!semiRows) return { ok: false, code: "invalid_csv" };
       const looksLikeLegacySemicolon =
         semiRows.length > 0 &&
         semiRows.every((r) => r.length >= 4) &&

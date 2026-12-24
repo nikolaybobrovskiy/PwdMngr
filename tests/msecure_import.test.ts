@@ -178,3 +178,46 @@ test("mSecure legacy semicolon format (mSecure 3/4): parses positional EN/RU tem
   // Arbitrary semicolon CSV with unknown templates is rejected.
   assert.deepEqual(parseMsecureCsv("col1;col2;col3;col4\na;b;c;d\n"), { ok: false, code: "invalid_csv" });
 });
+
+test("mSecure 6 semicolon format: parses labeled fields with and without the header", () => {
+  const rows = [
+    "Forum|1700000001;Login;Work/Dev;;Website|2|forum.example;Username|7|alice;Password|8|a-b:c,d9;E-mail|5|alice@example.com",
+    'Shop|1700000002;Login;;;Website|2|;Username|7|bob;"Password|8|""#a;b,c""d";App Name|1|;Login URL|2|;E-mail|5|',
+    "Card|1700000003;Credit Card;;;Card Number|12|4532015112830366;Expiration Date|11|08/29;Name|0|ALICE DOE;PIN|9|0042;Bank|0|Nordic Bank;Security Code|9|017",
+    "Memo|1700000004;Note;;one, two, three, four",
+  ];
+  for (const header of [["mSecure6 CSV export file"], []]) {
+    const parsed = parseMsecureCsv([...header, ...rows, ""].join("\r\n"), "export.csv");
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.equal(parsed.formatDetected, header.length ? "msecure6_header" : "msecure_csv_no_header");
+    assert.deepEqual(parsed.rowErrors, []);
+    const [forum, shop, card, memo] = parsed.candidates;
+    assert.equal(parsed.candidates.length, 4);
+    assert.equal(forum!.payload.title, "Forum");
+    assert.deepEqual(forum!.tagNames, ["Work/Dev"]);
+    assert.deepEqual(forum!.payload.website, {
+      url: "https://forum.example", username: "alice", email: "alice@example.com", password: "a-b:c,d9", notes: "",
+    });
+    assert.equal(shop!.payload.website?.password, '"#a;b,c"d');
+    assert.equal(card!.bankName, "Nordic Bank");
+    assert.equal(card!.payload.card?.pin, "0042");
+    assert.equal(card!.payload.card?.cvv, "017");
+    assert.equal(memo!.payload.secureNote?.body, "one, two, three, four");
+  }
+});
+
+test("mSecure delimiter detection: semicolons in comma values and typed text in legacy passwords change nothing", () => {
+  const comma = parseMsecureCsv("mSecure6 CSV export file\nSite,Login,,,Username|7|bob,Password|8|a;b;c;d;e|8|f", "c.csv");
+  assert.equal(comma.ok && comma.candidates[0]!.payload.website?.password, "a;b;c;d;e|8|f");
+
+  const legacy = parseMsecureCsv([
+    "Unassigned;Web Logins;One;;one.example;bob;;x|8|y",
+    "Unassigned;Web Logins;Two;;two.example;bob;;plain",
+  ].join("\n"), "l.csv");
+  assert.equal(legacy.ok && legacy.formatDetected, "msecure_legacy_semicolon");
+  assert.equal(legacy.ok && legacy.candidates[0]!.payload.website?.password, "x|8|y");
+
+  assert.deepEqual(
+    parseMsecureCsv('mSecure6 CSV export file\nBroken,Login,,"unterminated', "b.csv").ok, false);
+});
