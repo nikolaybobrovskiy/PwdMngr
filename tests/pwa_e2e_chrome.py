@@ -1017,7 +1017,9 @@ async def run_e2e(
                 "Entry editor rendered",
                 "(() => !!document.querySelector('.form-grid > input[required]'))()",
             )
-            await check_icon_center(cdp, ".entry-editor .field-eye", ".entry-editor input[type=password]")
+            assert await cdp.eval_js(
+                "!document.querySelector('.entry-editor input[type=password]') && document.querySelector('.form-grid input[data-secret=true]')?.type === 'text'"
+            ), "Secret editor fields must stay unmasked in edit mode"
             await cdp.eval_js("window.failOnce='save_draft'; fillField('.form-grid > input[required]', 'Draft test')")
             await wait_until(cdp, "latest edits only in form", "document.querySelector('.operation-feedback').textContent.includes('Draft not updated')")
             assert await cdp.eval_js("document.querySelector('.form-grid > input[required]').value === 'Draft test' && !window.savedDraft")
@@ -1064,13 +1066,13 @@ async def run_e2e(
                 cdp,
                 "Password applied to editor input and dialog closed",
                 f"""(() => {{
-                    const pwInp = document.querySelector('.form-grid input[type="password"]');
-                    return !document.querySelector('dialog[open]') && pwInp && pwInp.value === {json.dumps(canary_pw)};
+                    const pwInp = document.querySelector('.form-grid input[data-secret="true"]');
+                    return !document.querySelector('dialog[open]') && pwInp && pwInp.type === 'text' && pwInp.value === {json.dumps(canary_pw)};
                 }})()""",
             )
             await cdp.eval_js("window.failOnce='save_draft_entry'; press('Save')")
             await wait_until(cdp, "entry rejected, draft confirmed", "document.querySelector('.operation-feedback').textContent.includes('Your draft is saved')")
-            assert await cdp.eval_js(f"""document.querySelector('.form-grid input[type=password]').value === {json.dumps(canary_pw)} &&
+            assert await cdp.eval_js(f"""document.querySelector('.form-grid input[data-secret=true]').value === {json.dumps(canary_pw)} &&
                 !document.querySelector('.entry-row') && testState.pending === 0 && testState.seq === 0 &&
                 [...document.querySelectorAll('button')].some(b => visible(b) && b.textContent === 'Retry saving' && !b.disabled)""")
             await cdp.eval_js("press('Retry saving')")
@@ -1166,8 +1168,8 @@ async def run_e2e(
             # History appears only after a different saved password, never after typing alone.
             assert await cdp.eval_js("!document.querySelector('.password-history-open')")
             await cdp.eval_js("press('Edit')")
-            await wait_until(cdp, "edit login", "visible(document.querySelector('.form-grid input[type=password]'))")
-            await cdp.eval_js("fillField('.form-grid input[type=password]', crypto.randomUUID()); press('Save')")
+            await wait_until(cdp, "edit login", "visible(document.querySelector('.form-grid input[data-secret=true]'))")
+            await cdp.eval_js("fillField('.form-grid input[data-secret=true]', crypto.randomUUID()); press('Save')")
             await wait_until(cdp, "replacement committed", "!document.querySelector('.form-grid') && testState.seq >= 2 && !testState.pending")
             await cdp.eval_js("document.querySelector('li.entry-row button').click()")
             await wait_until(cdp, "password history button", "visible(document.querySelector('.password-history-open'))")
@@ -1646,13 +1648,12 @@ async def run_e2e(
                         .find(l => l.textContent.trim() === 'Card number');
                     const inp = lbl ? document.getElementById(lbl.htmlFor) : null;
                     if (!inp) return null;
-                    const eye = inp.parentElement?.querySelector('.field-eye');
-                    eye?.click();
+                    const noEye = !inp.parentElement?.querySelector('.field-eye');
                     inp.focus();
                     inp.value = '4532015112830366';
                     inp.setSelectionRange(16, 16);
                     inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
-                    const afterPaste = { value: inp.value, start: inp.selectionStart, type: inp.type, inputMode: inp.inputMode };
+                    const afterPaste = { value: inp.value, start: inp.selectionStart, type: inp.type, inputMode: inp.inputMode, noEye };
                     // Insert a digit right before the first space and verify caret moves after it
                     inp.value = '45329 0151 1283 0366';
                     inp.setSelectionRange(5, 5);
@@ -1668,7 +1669,7 @@ async def run_e2e(
                 })()"""
             )
             assert card_fmt_input == {
-                "afterPaste": {"value": "4532 0151 1283 0366", "start": 19, "type": "text", "inputMode": "numeric"},
+                "afterPaste": {"value": "4532 0151 1283 0366", "start": 19, "type": "text", "inputMode": "numeric", "noEye": True},
                 "afterMidInsert": {"value": "4532 9015 1128 3036 6", "start": 6},
                 "finalVal": "4532 0151 1283 0366",
             }, f"Unexpected card number input formatting: {card_fmt_input}"

@@ -660,7 +660,6 @@ export function renderEntryEditor(opts: {
   }
 
   const form = el("div", { className: "form-grid" });
-  const secretInputs: HTMLInputElement[] = [];
   const history = passwordHistory(draft.entry);
   let activePasswordInput: HTMLInputElement | null = null;
   let cardBankSelect: HTMLSelectElement | null = null;
@@ -738,38 +737,30 @@ export function renderEntryEditor(opts: {
       ta.id = label.htmlFor;
       ta.rows = kind.endsWith("Note") ? 11 : 4;
       ta.value = value;
+      if (fieldOpts.sensitive) {
+        ta.dataset.secret = "true";
+        ta.spellcheck = false;
+        ta.setAttribute("autocorrect", "off");
+      }
       ta.addEventListener("input", () => {
         onChange(ta.value);
         emitChange();
       });
-      if (!fieldOpts.sensitive) {
-        target.append(ta);
-        return ta;
-      }
-      // Secure multiline text: masked until explicit Reveal (CSS hook class).
-      const row = el("div", { className: "row" });
-      const toggleBtn = track(el("button", { text: t("reveal") }));
-      toggleBtn.type = "button";
-      toggleBtn.className = "icon-only field-eye";
-      toggleBtn.dataset.icon = "eye";
-      const setMasked = (masked: boolean) => {
-        ta.className = masked ? "secure-text-masked" : "";
-        ta.style.setProperty?.("-webkit-text-security", masked ? "disc" : "none");
-        toggleBtn.dataset.icon = masked ? "eye" : "hide";
-        toggleBtn.textContent = masked ? t("reveal") : t("hide");
-      };
-      setMasked(true);
-      maskers.push(() => setMasked(true));
-      toggleBtn.addEventListener("click", () => setMasked(!ta.className.includes("secure-text-masked")));
-      row.append(ta, toggleBtn);
-      target.append(row);
+      target.append(ta);
       return ta;
     }
     const row = el("div", { className: "row" });
-    const inp = track(el("input", { type: fieldOpts?.sensitive ? "password" : "text", value }));
+    const inp = track(el("input", { type: "text", value }));
     if (fieldOpts?.pair) row.dataset.pair = fieldOpts.pair;
     inp.id = label.htmlFor;
     if (fieldOpts?.required) inp.required = true;
+    if (fieldOpts?.sensitive) {
+      inp.dataset.secret = "true";
+      inp.autocomplete = "off";
+      inp.spellcheck = false;
+      inp.setAttribute("autocorrect", "off");
+      inp.setAttribute("autocapitalize", "none");
+    }
     let lastReportedValue = fieldOpts?.initialRawValue ?? value;
     inp.addEventListener("input", (ev) => {
       if (fieldOpts?.formatInput) {
@@ -800,26 +791,6 @@ export function renderEntryEditor(opts: {
       emitChange();
     });
     row.append(inp);
-    if (fieldOpts?.sensitive) {
-      secretInputs.push(inp);
-      const toggleBtn = track(el("button", { text: t("reveal") }));
-      toggleBtn.type = "button";
-      toggleBtn.className = "icon-only field-eye";
-      toggleBtn.dataset.icon = "eye";
-      toggleBtn.addEventListener("click", () => {
-        const showing = inp.type === "text";
-        inp.type = showing ? "password" : "text";
-        toggleBtn.dataset.icon = showing ? "eye" : "hide";
-        toggleBtn.textContent = showing ? t("reveal") : t("hide");
-        if (showing) for (const mask of maskers) mask();
-      });
-      maskers.push(() => {
-        inp.type = "password";
-        toggleBtn.dataset.icon = "eye";
-        toggleBtn.textContent = t("reveal");
-      });
-      row.append(toggleBtn);
-    }
     if (fieldOpts?.withGenerator) {
       activePasswordInput = inp;
       const genBtn = track(el("button", { text: t("generate") }));
@@ -974,10 +945,6 @@ export function renderEntryEditor(opts: {
       }) as HTMLInputElement;
       cardNumberInput.placeholder = ru ? "Номер или 4 цифры" : "Number or last 4 digits";
       cardNumberInput.inputMode = "numeric";
-      cardNumberInput.autocomplete = "off";
-      cardNumberInput.spellcheck = false;
-      cardNumberInput.setAttribute("autocorrect", "off");
-      cardNumberInput.setAttribute("autocapitalize", "none");
       cardExpirationInput = addTextField(ru ? "Срок действия" : t("expirationMmYy"), c.expiration,
         (expiration) => update({ expiration }), { pair: "left" }) as HTMLInputElement;
       cardExpirationInput.placeholder = ru ? "ММ / ГГ" : "MM / YY";
@@ -986,8 +953,10 @@ export function renderEntryEditor(opts: {
         (cardholder) => update({ cardholder })) as HTMLInputElement;
       cardHolderInput.placeholder = ru ? "Как на карте" : "As printed on the card";
       target = extras;
-      addTextField(t("cvv"), c.cvv, (cvv) => update({ cvv }), { sensitive: true });
-      addTextField(t("pin"), c.pin, (pin) => update({ pin }), { sensitive: true });
+      const cardCvvInput = addTextField(t("cvv"), c.cvv, (cvv) => update({ cvv }), { sensitive: true }) as HTMLInputElement;
+      cardCvvInput.inputMode = "numeric";
+      const cardPinInput = addTextField(t("pin"), c.pin, (pin) => update({ pin }), { sensitive: true }) as HTMLInputElement;
+      cardPinInput.inputMode = "numeric";
       addTextField(t("notes"), c.notes, (notes) => update({ notes }), { multiline: true });
       break;
     }

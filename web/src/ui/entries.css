@@ -96,13 +96,9 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 0;
 }
-.form-grid .row:has(.field-eye) :is(input:not([type="checkbox"]), textarea) {
+.form-grid .row:has(.password-history) input:not([type="checkbox"]) {
   padding-right: 52px;
 }
-.form-grid .row:has(.password-history) input:not([type="checkbox"]) {
-  padding-right: 95px;
-}
-.form-grid .row .field-eye,
 .form-grid .password-history-open {
   position: absolute;
   top: 3px;
@@ -110,9 +106,6 @@
   height: 44px;
   width: 44px;
   color: var(--muted);
-}
-.form-grid .password-history-open {
-  right: 48px;
 }
 .entry-editor .form-grid .checkbox-row {
   width: 46px;

@@ -245,14 +245,16 @@ test("detail: passport shows combined series/number formatted, copies raw", () =
   assert.equal(d.copies[0][0], "4510123456");
 });
 
-test("B5–B16: all seven forms share the editor header, title and save dock", () => {
+test("B5–B16: all seven forms share the editor header, title and save dock without masking inputs", () => {
   for (const { id } of forms.ENTRY_TYPES) {
     const e = editor(payload(id, { title: "Sample" }));
     assert.equal(e.root.dataset.entryType, id);
     assert.ok(e.root.all().some(n => n.className === "editor-status"));
     assert.ok(e.root.all().some(n => n.className.includes("editor-dock")));
     assert.equal(e.root.all().filter(n => n.id === "entry-title").length, 1);
-    if (id === "Passport") assert.ok(!e.root.all().some(n => n.type === "password"));
+    assert.ok(!e.root.all().some(n => n.type === "password"), `${id}: editor fields must not mask with password dots`);
+    assert.ok(!e.root.all().some(n => n.className.includes("secure-text-masked")), `${id}: editor textarea must not mask`);
+    assert.ok(!e.root.all().some(n => n.className.includes("field-eye")), `${id}: editor must not render eye toggle`);
   }
 });
 
@@ -320,14 +322,13 @@ test("editor: setSaving disables save + inputs and allows retry", () => {
   assert.equal(e.saved.length, 1);
 });
 
-test("editor: secure note masked w/ reveal, simple note visible; generator + RU", () => {
+test("editor: secret fields stay visible without asterisks in edit mode; generator + RU", () => {
   const sec = editor(payload("SecureNote", { secureNote: { body: "b" } }));
   const ta = sec.root.querySelectorAll("textarea")[0];
-  assert.ok(ta.className.includes("secure-text-masked"));
-  btn(sec.root, "Reveal").click();
   assert.ok(!ta.className.includes("secure-text-masked"));
+  assert.equal(ta.dataset.secret, "true");
   sec.h.maskAllSecrets();
-  assert.ok(ta.className.includes("secure-text-masked"));
+  assert.ok(!ta.className.includes("secure-text-masked"));
 
   const sn = editor(payload("SimpleNote", { simpleNote: { body: "b" } }));
   assert.ok(!sn.root.querySelectorAll("textarea")[0].className.includes("secure-text-masked"));
@@ -335,7 +336,10 @@ test("editor: secure note masked w/ reveal, simple note visible; generator + RU"
   const w = editor(payload("WebsiteLogin", { title: "T" }), { i18n: ru() });
   assert.ok(allText(w.root).includes("Сохранить"));
   assert.ok(!/A16|\(manual\)/.test(allText(w.root)));
+  const pwInp = w.root.all().find((n) => n.tagName === "INPUT" && n.dataset.secret === "true")!;
+  assert.equal(pwInp.type, "text");
   w.h.applyGeneratedPassword("gen-pw");
+  assert.equal(pwInp.value, "gen-pw");
   btn(w.root, "Сохранить запись").click();
   assert.equal(w.saved[0].entry.website?.password, "gen-pw");
 });
@@ -437,7 +441,8 @@ test("editor: payment card number formats initial value and live input into 4-di
   const existingLabel = existing.root.all().find((n) => n.tagName === "LABEL" && n.textContent === "Card number")!;
   const existingInput = existing.root.all().find((n) => n.tagName === "INPUT" && n.id === existingLabel.attrs.for || n.id === (existingLabel as unknown as { htmlFor?: string }).htmlFor)!;
   assert.equal(existingInput.value, "4532 0151 1283 0366");
-  assert.equal(existingInput.type, "password");
+  assert.equal(existingInput.type, "text");
+  assert.equal(existingInput.dataset.secret, "true");
   assert.equal(existingInput.inputMode, "numeric");
   assert.equal(existingInput.autocomplete, "off");
   assert.equal(draftChanges, 0, "initial display formatting must not mark draft dirty");

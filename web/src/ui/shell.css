@@ -874,18 +874,6 @@
 .bank-delete-warning button {
   margin: 0.25rem 0.4rem 0.25rem 0;
 }
-/* Do not render readable text on engines without text-security. */
-@supports not (-webkit-text-security: disc) {
-  .workspace textarea.secure-text-masked {
-    color: transparent;
-    caret-color: var(--text);
-    text-shadow: none;
-    forced-color-adjust: none;
-  }
-  .workspace textarea.secure-text-masked::selection {
-    color: transparent;
-  }
-}
 .shell-header .status-message[data-loading="true"] {
   text-align: center;
   background: none;
