@@ -230,8 +230,6 @@ function passwordHistory(entry: vault_domain_VaultEntryPayload): readonly Histor
 function createHistory(items: readonly HistoryItem[], i18n?: EntryLocaleSource): { element: HTMLElement; mask: () => void } {
   const t = entryTranslator(i18n);
   const container = el("span", { className: "password-history" });
-  container.addEventListener("copy", (event) => event.preventDefault());
-  container.addEventListener("cut", (event) => event.preventDefault());
   const open = el("button", { className: "password-history-open", text: "◷" });
   open.dataset.icon = "clock";
   open.type = "button";
@@ -536,8 +534,6 @@ export function renderEntryEditor(opts: {
       : value === "pending" ? (ru ? "Сохраняем черновик…" : "Saving draft…") : (ru ? "Черновик не обновлён" : "Draft not updated");
   }
   const typeLabel = localizedEntryType(draft.entry.entryType, opts.i18n);
-  wrap.addEventListener("copy", (event) => event.preventDefault());
-  wrap.addEventListener("cut", (event) => event.preventDefault());
   const heading = ru ? draft.targetEntryId ? "Изменить запись" : titles[kind] : t(draft.targetEntryId ? "editHeading" : "newHeading", { type: typeLabel });
   status.textContent = draft.targetEntryId ? typeLabel : kind === "Password" || kind === "Code"
     ? (ru ? `Название и ${kind === "Code" ? "код" : "пароль"} обязательны` : `Title and ${kind.toLowerCase()} are required`)

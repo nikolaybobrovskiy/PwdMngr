@@ -573,13 +573,26 @@ test("read-only banks have no edit controls and deletion busy permits retry", ()
   assert.equal(d.deleted(), 1);
 });
 
-test("editor and history block copy and cut events", () => {
-  const p = payload("Password", { password: { username: "", password: "current", notes: "", passwordHistory: [{ value: "previous", replacedAt: "2026-01-02T03:04:00Z" }] } as never });
-  for (const root of [detail(p).root.all().find(n => n.className === "password-history")!, editor(p).root]) {
+test("editor fields and password history allow copy and cut events", () => {
+  const withHistory = payload("Password", {
+    password: {
+      username: "user",
+      password: "current",
+      notes: "note",
+      passwordHistory: [{ value: "previous", replacedAt: "2026-01-02T03:04:00Z" }],
+    } as never,
+  });
+  const detailHistory = detail(withHistory).root.all().find((n) => n.className === "password-history")!;
+  const targets: FakeNode[] = [detailHistory, ...detailHistory.all()];
+  for (const { id } of forms.ENTRY_TYPES) {
+    const e = id === "Password" ? editor(withHistory) : editor(payload(id, { title: "Sample" }));
+    targets.push(e.root, ...e.root.all());
+  }
+  for (const node of targets) {
     for (const type of ["copy", "cut"]) {
       let blocked = false;
-      root.dispatchEvent({ type, preventDefault: () => { blocked = true; } } as never);
-      assert.equal(blocked, true, `${type} must be blocked`);
+      node.dispatchEvent({ type, preventDefault: () => { blocked = true; } } as never);
+      assert.equal(blocked, false, `${type} must not be blocked on ${node.tagName}.${node.className}`);
     }
   }
 });

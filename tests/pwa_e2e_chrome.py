@@ -1020,6 +1020,20 @@ async def run_e2e(
             assert await cdp.eval_js(
                 "!document.querySelector('.entry-editor input[type=password]') && document.querySelector('.form-grid input[data-secret=true]')?.type === 'text'"
             ), "Secret editor fields must stay unmasked in edit mode"
+            assert await cdp.eval_js(
+                """(() => {
+                    const fields = [
+                        document.querySelector('.form-grid > input[required]'),
+                        document.querySelector('.form-grid input[data-secret=true]'),
+                    ];
+                    return fields.every(f => {
+                        if (!f || getComputedStyle(f).userSelect === 'none') return false;
+                        return ['copy', 'cut'].every(type =>
+                            f.dispatchEvent(new ClipboardEvent(type, { bubbles: true, cancelable: true }))
+                        );
+                    });
+                })()"""
+            ), "Editor fields must allow copy and cut events"
             await cdp.eval_js("window.failOnce='save_draft'; fillField('.form-grid > input[required]', 'Draft test')")
             await wait_until(cdp, "latest edits only in form", "document.querySelector('.operation-feedback').textContent.includes('Draft not updated')")
             assert await cdp.eval_js("document.querySelector('.form-grid > input[required]').value === 'Draft test' && !window.savedDraft")
@@ -1180,6 +1194,9 @@ async def run_e2e(
                 if (!visible(panel) || !panel.querySelector('time').textContent || panel.textContent.includes(old)) return false;
                 panel.querySelector('button').click();
                 if (!panel.textContent.includes(old)) return false;
+                const val = panel.querySelector('.password-history-value');
+                if (!val || getComputedStyle(val).userSelect === 'none') return false;
+                if (!['copy', 'cut'].every(type => val.dispatchEvent(new ClipboardEvent(type, {{ bubbles: true, cancelable: true }})))) return false;
                 press('Password history');
                 return !visible(panel) && !panel.textContent.includes(old) && testWrites === 2;
             }})()""")
