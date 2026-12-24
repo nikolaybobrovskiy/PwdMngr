@@ -78,6 +78,8 @@ export function renderMsecureImportPanel(opts: {
         );
       case "too_many_records":
         return t("Too many records in one CSV (limit 5000).", "Слишком много записей в одном CSV (лимит 5000).");
+      case "invalid_encoding":
+        return t("The file is not valid UTF-8 text. Re-export the CSV from mSecure as UTF-8.", "Файл не в кодировке UTF-8. Переэкспортируйте CSV из mSecure в UTF-8.");
       case "invalid_csv":
         return t("Could not parse the CSV file. Check that it is a valid UTF-8 export from mSecure.", "Не удалось разобрать CSV-файл. Убедитесь, что это корректный UTF-8 экспорт из mSecure.");
       case "no_records":
@@ -195,7 +197,7 @@ export function renderMsecureImportPanel(opts: {
           if (disposed) return;
           opts.onPreviewCsv(text, file.name);
         } catch {
-          errorText = errorMessage("invalid_csv");
+          errorText = errorMessage("invalid_encoding");
           step = "intro";
           render();
         } finally {

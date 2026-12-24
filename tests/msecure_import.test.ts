@@ -125,3 +125,51 @@ test("mSecure CSV: ambiguous type 9 field on card stays in notes instead of gues
   assert.equal(card.card?.pin, "");
   assert.ok(card.card?.notes.includes("MysteryCode: 1234"));
 });
+
+test("mSecure legacy semicolon format (mSecure 3/4): parses positional EN/RU templates losslessly", () => {
+  const csv = [
+    "Unassigned;Заметка;Инструкция;Первая строка\\nВторая строка",
+    "Trading;Web Logins;Брокер;Заметка;https://broker.example;12345;alice@example.com;  s3cr3t!  ",
+    "Unassigned;Web Logins;Портал;; ;user01;;pass-02",
+    "Unassigned;Credit Cards;Main Card;Travel;4532 0151 1283 0366;8/29;ALICE DOE;012;Nordic Bank;0042;",
+    "Unassigned;ID Document;Паспорт;Кем выдан;4500 123456;01.02.2020;Отдел УФМС;01.02.2030",
+  ].join("\r\n");
+
+  const parsed = parseMsecureCsv(csv, "legacy.csv");
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  assert.equal(parsed.formatDetected, "msecure_legacy_semicolon");
+  assert.equal(parsed.candidates.length, 5);
+  assert.equal(parsed.rowErrors.length, 0);
+
+  const note = parsed.candidates[0]!.payload;
+  assert.equal(note.entryType, "SecureNote");
+  assert.equal(note.title, "Инструкция");
+  assert.ok(note.secureNote?.body.includes("Первая строка\nВторая строка"));
+  assert.equal(note.secureNote?.body.includes("Tags: Unassigned"), false);
+
+  const login = parsed.candidates[1]!.payload;
+  assert.equal(login.entryType, "WebsiteLogin");
+  assert.equal(login.website?.url, "https://broker.example");
+  assert.equal(login.website?.username, "12345");
+  assert.equal(login.website?.email, "alice@example.com");
+  assert.equal(login.website?.password, "  s3cr3t!  ");
+  assert.ok(login.website?.notes.includes("Tags: Trading"));
+
+  const card = parsed.candidates[3]!.payload;
+  assert.equal(card.entryType, "PaymentCard");
+  assert.equal(card.card?.cardNumber, "4532 0151 1283 0366");
+  assert.equal(card.card?.expiration, "8/29");
+  assert.equal(card.card?.cardholder, "ALICE DOE");
+  assert.equal(card.card?.cvv, "012");
+  assert.equal(card.card?.pin, "0042");
+  assert.ok(card.card?.notes.includes("Bank: Nordic Bank"));
+
+  const idDoc = parsed.candidates[4]!.payload;
+  assert.equal(idDoc.entryType, "SecureNote");
+  assert.ok(idDoc.secureNote?.body.includes("4500 123456"));
+  assert.ok(idDoc.secureNote?.body.includes("Отдел УФМС"));
+
+  // Arbitrary semicolon CSV with unknown templates is rejected.
+  assert.deepEqual(parseMsecureCsv("col1;col2;col3;col4\na;b;c;d\n"), { ok: false, code: "invalid_csv" });
+});

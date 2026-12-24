@@ -53,13 +53,13 @@ export interface MsecurePreviewSummary {
   readonly countsByType: Readonly<Partial<Record<vault_domain_EntryType, number>>>;
   readonly warnings: readonly string[];
   readonly rowErrors: readonly string[];
-  readonly formatDetected: "msecure6_header" | "msecure_csv_no_header";
+  readonly formatDetected: "msecure6_header" | "msecure_csv_no_header" | "msecure_legacy_semicolon";
   readonly candidates: readonly MsecurePreviewCandidate[];
 }
 
 export interface MsecureParseResult {
   readonly ok: true;
-  readonly formatDetected: "msecure6_header" | "msecure_csv_no_header";
+  readonly formatDetected: "msecure6_header" | "msecure_csv_no_header" | "msecure_legacy_semicolon";
   readonly candidates: readonly MsecureParsedCandidate[];
   readonly warnings: readonly string[];
   readonly rowErrors: readonly string[];
@@ -73,7 +73,7 @@ export interface MsecureParseFailure {
 const KNOWN_BINARY_EXT = /\.(msim|msb|msix|zip|7z|rar|pdf|png|jpe?g)$/i;
 
 /** RFC-4180 CSV parser preserving multiline quoted fields, escaped quotes, and exact whitespace. */
-export function parseCsvRows(input: string): string[][] {
+export function parseCsvRows(input: string, delimiter = ","): string[][] {
   let text = input;
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   const rows: string[][] = [];
@@ -103,7 +103,7 @@ export function parseCsvRows(input: string): string[][] {
       } else {
         field += ch;
       }
-    } else if (ch === ",") {
+    } else if (ch === delimiter) {
       row.push(field);
       field = "";
     } else if (ch === "\r" || ch === "\n") {
@@ -598,7 +598,202 @@ function mapRowToCandidate(
   };
 }
 
-/** Parses an mSecure 5/6 CSV export string into typed PwdMngr candidate payloads. */
+const KNOWN_LEGACY_TEMPLATES = new Set([
+  "login", "logins", "web login", "web logins", "вход", "вход на сайт", "логин",
+  "email account", "email accounts", "email", "электронная почта", "почта",
+  "credit card", "credit cards", "debit card", "payment card",
+  "кредитная карта", "дебетовая карта", "банковская карта",
+  "password", "пароль",
+  "pin", "pin code", "combination", "code", "код", "пин", "пин-код",
+  "passport", "паспорт",
+  "note", "notes", "secure note", "secure notes", "заметка", "заметки", "защищённая заметка",
+  "id document", "id documents", "identity", "bank account", "bank accounts",
+  "software license", "membership", "frequent flyer", "calling card",
+  "social security", "insurance", "vehicle info", "voice mail", "wireless router",
+]);
+
+function isKnownMsecureTemplate(template: string): boolean {
+  return KNOWN_LEGACY_TEMPLATES.has(normalizeText(template));
+}
+
+function mapLegacySemicolonRow(
+  row: readonly string[],
+  rowIndex: number,
+): { candidate?: MsecureParsedCandidate; error?: string } {
+  if (row.length < 4) {
+    return { error: `Row ${rowIndex}: fewer than 4 columns` };
+  }
+  const group = (row[0] ?? "").trim();
+  const template = (row[1] ?? "").trim();
+  const rawTitle = (row[2] ?? "").trim();
+  const rawNote = unescapeInlineNewlines(row[3] ?? "");
+  const title = rawTitle || template || `Entry ${rowIndex}`;
+  const warnings: string[] = [];
+  if (!rawTitle) warnings.push("missing_title_fallback");
+
+  const entryType = classifyTemplate(template);
+  const tagNote = group && normalizeText(group) !== "unassigned" ? `Tags: ${group}` : "";
+
+  if (entryType === "WebsiteLogin") {
+    const url = normalizeUrlIfBare(row[4] ?? "");
+    const username = row[5] ?? "";
+    let email = "";
+    let password = "";
+    const extras: string[] = [];
+    if (tagNote) extras.push(tagNote);
+    if (row.length >= 8) {
+      email = row[6] ?? "";
+      password = row[7] ?? "";
+      for (let i = 8; i < row.length; i++) {
+        appendExtra(extras, `Field ${i - 3}`, row[i] ?? "");
+      }
+    } else if (row.length === 7) {
+      password = row[6] ?? "";
+    }
+    if (rawNote) extras.push(rawNote);
+    return {
+      candidate: {
+        id: `ms_${rowIndex}`,
+        rowNumber: rowIndex,
+        originalTemplate: template || "Web Logins",
+        warnings,
+        payload: {
+          schemaVersion: 1,
+          entryType: "WebsiteLogin",
+          title,
+          favorite: false,
+          website: { url, username, email, password, notes: extras.join("\n") },
+        },
+      },
+    };
+  }
+
+  if (entryType === "PaymentCard") {
+    // Legacy mSecure 3/4 Credit Cards layout:
+    // Group;Type;Title;Note;CardNumber;Expiration;Cardholder;CVV;Bank;PIN;Extra...
+    const cardNumber = (row[4] ?? "").trim();
+    const expiration = (row[5] ?? "").trim();
+    const cardholder = (row[6] ?? "").trim();
+    const cvv = row[7] ?? "";
+    const bank = (row[8] ?? "").trim();
+    const pin = row[9] ?? "";
+    const extras: string[] = [];
+    if (tagNote) extras.push(tagNote);
+    if (bank) extras.push(`Bank: ${bank}`);
+    for (let i = 10; i < row.length; i++) {
+      appendExtra(extras, `Field ${i - 3}`, row[i] ?? "");
+    }
+    if (rawNote) extras.push(rawNote);
+    if (bank || row.slice(10).some((c) => c)) warnings.push("extra_fields_in_notes");
+    return {
+      candidate: {
+        id: `ms_${rowIndex}`,
+        rowNumber: rowIndex,
+        originalTemplate: template || "Credit Cards",
+        warnings,
+        payload: {
+          schemaVersion: 1,
+          entryType: "PaymentCard",
+          title,
+          favorite: false,
+          card: {
+            bankId: null,
+            cardholder,
+            cardNumber,
+            expiration,
+            cvv,
+            pin,
+            notes: extras.join("\n"),
+          },
+        },
+      },
+    };
+  }
+
+  if (entryType === "Password") {
+    const username = row[4] ?? "";
+    const password = row[5] ?? "";
+    if (password) {
+      const extras: string[] = [];
+      if (tagNote) extras.push(tagNote);
+      for (let i = 6; i < row.length; i++) {
+        appendExtra(extras, `Field ${i - 3}`, row[i] ?? "");
+      }
+      if (rawNote) extras.push(rawNote);
+      return {
+        candidate: {
+          id: `ms_${rowIndex}`,
+          rowNumber: rowIndex,
+          originalTemplate: template || "Password",
+          warnings,
+          payload: {
+            schemaVersion: 1,
+            entryType: "Password",
+            title,
+            favorite: false,
+            password: { username, password, notes: extras.join("\n") },
+          },
+        },
+      };
+    }
+  }
+
+  if (entryType === "Code") {
+    const code = row[4] ?? "";
+    if (code) {
+      const extras: string[] = [];
+      if (tagNote) extras.push(tagNote);
+      for (let i = 5; i < row.length; i++) {
+        appendExtra(extras, `Field ${i - 3}`, row[i] ?? "");
+      }
+      if (rawNote) extras.push(rawNote);
+      return {
+        candidate: {
+          id: `ms_${rowIndex}`,
+          rowNumber: rowIndex,
+          originalTemplate: template || "Code",
+          warnings,
+          payload: {
+            schemaVersion: 1,
+            entryType: "Code",
+            title,
+            favorite: false,
+            code: { code, notes: extras.join("\n") },
+          },
+        },
+      };
+    }
+  }
+
+  // Note / ID Document / Bank Account / custom templates -> SecureNote (lossless)
+  const fields: MsecureParsedField[] = [];
+  for (let i = 4; i < row.length; i++) {
+    const v = row[i] ?? "";
+    if (!v) continue;
+    fields.push({ label: `Field ${i - 3}`, typeCode: null, value: v });
+  }
+  const tplNorm = normalizeText(template);
+  if (tplNorm && tplNorm !== "note" && tplNorm !== "secure note" && tplNorm !== "заметка" && tplNorm !== "защищённая заметка") {
+    warnings.push("mapped_to_secure_note");
+  }
+  return {
+    candidate: {
+      id: `ms_${rowIndex}`,
+      rowNumber: rowIndex,
+      originalTemplate: template || "Secure Note",
+      warnings,
+      payload: {
+        schemaVersion: 1,
+        entryType: "SecureNote",
+        title,
+        favorite: false,
+        secureNote: { body: buildSecureNoteBody(template, group, rawNote, fields) },
+      },
+    },
+  };
+}
+
+/** Parses an mSecure 5/6 CSV export OR legacy mSecure 3/4 semicolon-delimited export. */
 export function parseMsecureCsv(
   csvText: string,
   fileName?: string,
@@ -618,7 +813,7 @@ export function parseMsecureCsv(
 
   let rows: string[][];
   try {
-    rows = parseCsvRows(csvText);
+    rows = parseCsvRows(csvText, ",");
   } catch {
     return { ok: false, code: "invalid_csv" };
   }
@@ -626,7 +821,7 @@ export function parseMsecureCsv(
     return { ok: false, code: "empty_file" };
   }
 
-  let formatDetected: "msecure6_header" | "msecure_csv_no_header" = "msecure_csv_no_header";
+  let formatDetected: "msecure6_header" | "msecure_csv_no_header" | "msecure_legacy_semicolon" = "msecure_csv_no_header";
   let startIndex = 0;
   const firstRow = rows[0]!;
   if (
@@ -635,6 +830,56 @@ export function parseMsecureCsv(
   ) {
     formatDetected = "msecure6_header";
     startIndex = 1;
+  }
+
+  // Detect legacy mSecure 3/4 semicolon-delimited positional export when there is no mSecure6 header.
+  if (formatDetected === "msecure_csv_no_header") {
+    const looksLikeCommaMsecure = rows.some((row) => {
+      if (row.length < 4) return false;
+      const hasFieldTuple = row.slice(4).some((cell) => parseMsecureFieldCell(cell) !== null);
+      const tpl = normalizeText(row[1] ?? "");
+      return hasFieldTuple || (tpl !== "" && classifyTemplate(tpl) !== "SecureNote");
+    });
+    if (!looksLikeCommaMsecure) {
+      let semiRows: string[][];
+      try {
+        semiRows = parseCsvRows(csvText, ";");
+      } catch {
+        return { ok: false, code: "invalid_csv" };
+      }
+      const looksLikeLegacySemicolon =
+        semiRows.length > 0 &&
+        semiRows.every((r) => r.length >= 4) &&
+        semiRows.some((r) => isKnownMsecureTemplate(r[1] ?? ""));
+      if (!looksLikeLegacySemicolon) {
+        return { ok: false, code: "invalid_csv" };
+      }
+      if (semiRows.length > MSECURE_MAX_RECORDS) {
+        return { ok: false, code: "too_many_records" };
+      }
+      const candidates: MsecureParsedCandidate[] = [];
+      const rowErrors: string[] = [];
+      const warningSet = new Set<string>();
+      for (let i = 0; i < semiRows.length; i++) {
+        const res = mapLegacySemicolonRow(semiRows[i]!, i + 1);
+        if (res.error) {
+          rowErrors.push(res.error);
+          continue;
+        }
+        if (res.candidate) {
+          candidates.push(res.candidate);
+          for (const w of res.candidate.warnings) warningSet.add(w);
+        }
+      }
+      if (candidates.length === 0) return { ok: false, code: "no_records" };
+      return {
+        ok: true,
+        formatDetected: "msecure_legacy_semicolon",
+        candidates,
+        warnings: Array.from(warningSet),
+        rowErrors,
+      };
+    }
   }
 
   if (rows.length - startIndex > MSECURE_MAX_RECORDS) {
@@ -659,19 +904,6 @@ export function parseMsecureCsv(
 
   if (candidates.length === 0) {
     return { ok: false, code: "no_records" };
-  }
-
-  if (formatDetected === "msecure_csv_no_header") {
-    const looksLikeMsecure = rows.slice(startIndex).some((row) => {
-      if (row.length < 4) return false;
-      const hasFieldTuple = row.slice(4).some((cell) => parseMsecureFieldCell(cell) !== null);
-      const tpl = normalizeText(row[1] ?? "");
-      const knownTemplate = tpl !== "" && classifyTemplate(tpl) !== "SecureNote";
-      return hasFieldTuple || knownTemplate;
-    });
-    if (!looksLikeMsecure) {
-      return { ok: false, code: "invalid_csv" };
-    }
   }
 
   return {
