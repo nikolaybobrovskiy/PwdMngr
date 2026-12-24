@@ -1,0 +1,78 @@
+.msecure-import-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+.msecure-warning {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--warn-bg);
+  color: var(--text);
+  line-height: 1.45;
+}
+.msecure-error {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--warn-bg);
+  color: var(--danger);
+  line-height: 1.45;
+}
+.msecure-steps,
+.msecure-summary {
+  display: grid;
+  gap: 8px;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.msecure-picker {
+  display: grid;
+  gap: 8px;
+  font-weight: 600;
+}
+.msecure-counts,
+.msecure-warnings-list {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 4px;
+}
+.msecure-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.msecure-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.msecure-item {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.msecure-item[data-status="duplicate"] {
+  opacity: 0.72;
+}
+.msecure-item[data-status="conflict"] {
+  border-color: var(--accent);
+}
+.msecure-item-label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+.msecure-item-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}

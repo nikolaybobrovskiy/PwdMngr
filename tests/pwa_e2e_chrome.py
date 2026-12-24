@@ -1243,6 +1243,80 @@ async def run_e2e(
             assert filter_check["gapCloseToFirst"] >= 10, f"Filter close overlaps first row: {filter_check}"
             await wait_until(cdp, "filter sheet closed", "!document.querySelector('dialog.filter-sheet[open]')")
             report["filterSheetFocusAndGap"] = filter_check
+            # 11c. mSecure CSV import end-to-end (secret-free preview, commit, duplicate re-check, cleanup)
+            await cdp.eval_js("press('Profile'); press('Import from mSecure')")
+            await wait_until(cdp, "mSecure import intro", "visible(document.querySelector('input[data-ms=file]'))")
+            ms_csv = (
+                "mSecure6 CSV export file\n"
+                "MS E2E Login,Login,,,Website|2|https://ms.example.test,Username|7|msuser,Password|8||ms-secret-pipe\n"
+                "MS E2E Card,Credit Card,,,Card Number|12|4532015112830366,MysteryCode|9|1234\n"
+                "MS E2E Note,Bank Account,,,Account|6|000777\n"
+            )
+            await cdp.eval_js(
+                """((csv) => {
+                    const input = document.querySelector('input[data-ms=file]');
+                    const dt = new DataTransfer();
+                    dt.items.add(new File([csv], 'msecure-e2e.csv', { type: 'text/csv' }));
+                    input.files = dt.files;
+                    input.dispatchEvent(new Event('change', { bubbles: true }));
+                })(""" + json.dumps(ms_csv) + ")"
+            )
+            await wait_until(cdp, "mSecure preview rendered", "visible(document.querySelector('button[data-ms=confirm]'))")
+            ms_preview_text = await cdp.eval_js("document.querySelector('.msecure-import-panel').innerText")
+            assert "ms-secret-pipe" not in ms_preview_text, "mSecure preview leaked password!"
+            assert "4532015112830366" not in ms_preview_text, "mSecure preview leaked card number!"
+            assert "000777" not in ms_preview_text, "mSecure preview leaked account number!"
+            assert "3" in ms_preview_text, f"Unexpected mSecure preview summary: {ms_preview_text}"
+            await cdp.eval_js("document.querySelector('button[data-ms=confirm]').click()")
+            await wait_until(cdp, "mSecure import finished", "document.querySelector('.msecure-import-panel')?.dataset.step === 'done'", timeout_sec=15)
+            ms_done_text = await cdp.eval_js("document.querySelector('.msecure-import-panel').innerText")
+            assert "Imported: 3" in ms_done_text and "Skipped: 0" in ms_done_text and "Failed: 0" in ms_done_text, f"Unexpected mSecure import result: {ms_done_text}"
+            await cdp.eval_js("press('Done')")
+            await wait_until(cdp, "back to profile after mSecure import", "visible(document.querySelector('.profile-menu'))")
+            # Re-import same CSV: all 3 should now be classified as disabled duplicates
+            await cdp.eval_js("press('Import from mSecure')")
+            await wait_until(cdp, "mSecure re-import intro", "visible(document.querySelector('input[data-ms=file]'))")
+            await cdp.eval_js(
+                """((csv) => {
+                    const input = document.querySelector('input[data-ms=file]');
+                    const dt = new DataTransfer();
+                    dt.items.add(new File([csv], 'msecure-e2e.csv', { type: 'text/csv' }));
+                    input.files = dt.files;
+                    input.dispatchEvent(new Event('change', { bubbles: true }));
+                })(""" + json.dumps(ms_csv) + ")"
+            )
+            await wait_until(cdp, "mSecure re-import preview", "visible(document.querySelector('button[data-ms=confirm]'))")
+            dup_check = await cdp.eval_js("""(() => {
+                const cbs = [...document.querySelectorAll('.msecure-item input[type=checkbox]')];
+                const btn = document.querySelector('button[data-ms=confirm]');
+                return {
+                    count: cbs.length,
+                    allDisabledAndUnchecked: cbs.length === 3 && cbs.every(cb => cb.disabled && !cb.checked),
+                    confirmDisabled: !!btn && btn.disabled,
+                };
+            })()""")
+            assert dup_check == {"count": 3, "allDisabledAndUnchecked": True, "confirmDisabled": True}, f"Bad mSecure duplicate check: {dup_check}"
+            await cdp.eval_js("press('Cancel'); press('Back to profile')")
+            await wait_until(cdp, "profile after mSecure duplicate check", "visible(document.querySelector('.profile-menu'))")
+            # Verify search finds imported login, then delete all 3 synthetic imported entries
+            await cdp.eval_js("document.querySelector('.shell-bar [data-icon=back]').click()")
+            await wait_until(cdp, "vault with imported entries", "document.querySelectorAll('li.entry-row').length === 4")
+            await cdp.eval_js("fillField('input[type=search]', 'MS E2E Login')")
+            await wait_until(cdp, "mSecure imported login searchable", "document.querySelectorAll('li.entry-row').length === 1")
+            await cdp.eval_js("fillField('input[type=search]', '')")
+            await wait_until(cdp, "reset after mSecure search", "document.querySelectorAll('li.entry-row').length === 4")
+            for ms_title in ["MS E2E Login", "MS E2E Card", "MS E2E Note"]:
+                await cdp.eval_js(f"""(() => {{
+                    const row = [...document.querySelectorAll('li.entry-row button')].find(b => b.textContent.includes({json.dumps(ms_title)}));
+                    if (row) row.click();
+                }})()""")
+                await wait_until(cdp, f"opened {ms_title}", "visible(document.querySelector('.entry-detail'))")
+                await cdp.eval_js("press('Delete')")
+                await wait_until(cdp, f"confirm delete {ms_title}", "visible(document.querySelector('.entry-delete-confirm'))")
+                await cdp.eval_js("document.querySelector('.entry-delete-confirm').click()")
+                await wait_until(cdp, f"deleted {ms_title}", "!document.querySelector('.entry-detail') && !testState.pending")
+            await wait_until(cdp, "restored 1 entry row after mSecure cleanup", "document.querySelectorAll('li.entry-row').length === 1")
+            report["msecureImportE2E"] = {"imported": 3, "duplicatesDetected": 3, "previewSecretFree": True, "cleanedUp": True}
             # 12. Local diagnostics, without the canary
             await cdp.eval_js("press('Profile'); press('Synchronization'); press('Diagnostics')")
             diag_text = await wait_until(

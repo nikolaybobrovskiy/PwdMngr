@@ -205,7 +205,20 @@ export type WorkerCommand =
       readonly panelId: number;
       readonly environmentVerified: boolean;
       readonly mode: "encrypted" | "plaintext";
-    };
+    }
+  | {
+      readonly type: "msecure_preview";
+      readonly requestId: number;
+      readonly csvText: string;
+      readonly fileName?: string;
+    }
+  | {
+      readonly type: "msecure_commit";
+      readonly requestId: number;
+      readonly sessionId: string;
+      readonly selectedIds: readonly string[];
+    }
+  | { readonly type: "msecure_cancel"; readonly sessionId?: string };
 
 export type WorkerMessage =
   | { readonly type: "backup_confirmation"; readonly panelId: number; readonly exportId: number;
@@ -217,6 +230,31 @@ export type WorkerMessage =
   | { readonly type: "password_result"; readonly requestId: number; readonly ok: boolean; readonly code?: string;
       readonly quickUnlockDisabled?: boolean; readonly profile?: UnlockProfile }
   | { readonly type: "mutation_result"; readonly requestId: number; readonly ok: boolean; readonly code?: string }
+  | {
+      readonly type: "msecure_preview_result";
+      readonly requestId: number;
+      readonly ok: boolean;
+      readonly sessionId?: string;
+      readonly summary?: import("../adapters/msecureImport.ts").MsecurePreviewSummary;
+      readonly code?: string;
+    }
+  | {
+      readonly type: "msecure_commit_progress";
+      readonly requestId: number;
+      readonly done: number;
+      readonly total: number;
+    }
+  | {
+      readonly type: "msecure_commit_result";
+      readonly requestId: number;
+      readonly ok: boolean;
+      readonly imported: number;
+      readonly skipped: number;
+      readonly failed: number;
+      readonly failedTitles?: readonly string[];
+      readonly stoppedByLock: boolean;
+      readonly code?: string;
+    }
   | {
       readonly type: "state";
       readonly isAdmin?: boolean;
@@ -1681,6 +1719,55 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
             code: res.code,
           } satisfies WorkerMessage);
         }
+        return;
+      }
+
+      case "msecure_preview": {
+        const owner = runtime;
+        const res = await owner.previewMsecureCsv(cmd.csvText, cmd.fileName);
+        if (owner !== runtime) return;
+        if (res.ok) {
+          self.postMessage({
+            type: "msecure_preview_result",
+            requestId: cmd.requestId,
+            ok: true,
+            sessionId: res.sessionId,
+            summary: res.summary,
+          } satisfies WorkerMessage);
+        } else {
+          self.postMessage({
+            type: "msecure_preview_result",
+            requestId: cmd.requestId,
+            ok: false,
+            code: res.code,
+          } satisfies WorkerMessage);
+        }
+        return;
+      }
+
+      case "msecure_commit": {
+        const owner = runtime;
+        const res = await owner.commitMsecureImport(cmd.sessionId, cmd.selectedIds, (done, total) => {
+          if (owner !== runtime) return;
+          self.postMessage({
+            type: "msecure_commit_progress",
+            requestId: cmd.requestId,
+            done,
+            total,
+          } satisfies WorkerMessage);
+        });
+        if (owner !== runtime) return;
+        self.postMessage({
+          type: "msecure_commit_result",
+          requestId: cmd.requestId,
+          ...res,
+        } satisfies WorkerMessage);
+        await postFullView();
+        return;
+      }
+
+      case "msecure_cancel": {
+        runtime.cancelMsecureImport(cmd.sessionId);
         return;
       }
     }

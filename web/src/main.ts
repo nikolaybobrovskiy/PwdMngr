@@ -57,6 +57,11 @@ import { registerAppWorker, runningVersion } from "./adapters/appUpdate.ts";
 import { renderAboutPanel } from "./ui/aboutPanel.ts";
 import "./ui/aboutPanel.css";
 import "./ui/backupPanels.css";
+import {
+  renderMsecureImportPanel,
+  type MsecureImportPanelHandle,
+} from "./ui/msecureImportPanel.ts";
+import "./ui/msecureImportPanel.css";
 
 getAppInstallController();
 void registerAppWorker().catch(() => undefined);
@@ -145,6 +150,8 @@ let detailRefresh: { id: number; generation: number; accept: (detail: EntryDetai
 let favoriteChanged = false;
 let activeEditorHandle: EntryEditorHandle | null = null;
 let activeBackupHandle: BackupPanelHandle | null = null;
+let activeMsecureHandle: MsecureImportPanelHandle | null = null;
+let activeMsecureRequest: number | null = null;
 let backupPanelRevision = 0;
 let showingBankManager = false;
 let showingSettings = false;
@@ -264,6 +271,7 @@ const lockBtn = el("button", { text: i18n.t("lockBtn") });
 const syncBtn = el("button", { text: i18n.t("syncNow") });
 const banksBtn = el("button", { text: i18n.t("banksBtn") });
 const backupBtn = el("button", { text: i18n.t("backupBtn") });
+const importMsecureBtn = el("button", { className: "import-msecure" });
 const deviceAuthBtn = el("button", { text: i18n.t("deviceAuthBtn") });
 const settingsBtn = el("button", { text: i18n.t("timersBtn") });
 const diagBtn = el("button", { text: i18n.t("diagnosticsBtn") });
@@ -624,6 +632,7 @@ function renderNavigation(): void {
     const user = profileGuard.getActiveProfile()?.username ?? "";
     menuItem(accountBtn, "person", i18n.t("account"), [user, roleLabel.textContent].filter(Boolean).join(" · "));
     menuItem(backupBtn, "SimpleNote", i18n.t("backupBtn"), tr("Create and restore", "Создание и восстановление"));
+    menuItem(importMsecureBtn, "key", tr("Import from mSecure", "Импорт из mSecure"), tr("Local CSV import", "Локальный импорт CSV"));
     menuItem(banksBtn, "PaymentCard", i18n.t("banksBtn"), tr("Personal list", "Личный справочник"));
     menuItem(settingsBtn, "lock", i18n.t("timersBtn"), tr("Timers and unlock", "Таймеры и разблокировка"));
     menuItem(devicesBtn, "key", i18n.t("devices"), tr("Signed-in devices", "Подключения к аккаунту"));
@@ -668,7 +677,7 @@ function navigate(next: Page): void {
   bannerEl.replaceChildren();
   profilePage.replaceChildren();
   if (page === "profile") {
-    profileMenu.replaceChildren(accountBtn, syncPageBtn, backupBtn, banksBtn, settingsBtn, devicesBtn, familyBtn, preferencesBtn, aboutBtn);
+    profileMenu.replaceChildren(accountBtn, syncPageBtn, backupBtn, importMsecureBtn, banksBtn, settingsBtn, devicesBtn, familyBtn, preferencesBtn, aboutBtn);
     updateAccountActions();
     profilePage.append(profileMenu);
   } else if (page === "account") {
@@ -1046,6 +1055,11 @@ function clearWorkspace(): void {
     activeBackupHandle.dispose();
     activeBackupHandle = null;
   }
+  if (activeMsecureHandle) {
+    activeMsecureRequest = null;
+    activeMsecureHandle.dispose();
+    activeMsecureHandle = null;
+  }
   showingBankManager = false;
   showingSettings = false;
   showingDeviceAuthPanel = false;
@@ -1284,6 +1298,37 @@ backupBtn.addEventListener("click", () => {
   if (!isUnlocked) return;
   openBackupPanel();
 });
+
+importMsecureBtn.addEventListener("click", () => {
+  if (!isUnlocked) return;
+  openMsecureImportPanel();
+});
+
+function openMsecureImportPanel(): void {
+  if (!isUnlocked) return;
+  clearWorkspace();
+  activeMsecureHandle = renderMsecureImportPanel({
+    i18n,
+    onPreviewCsv: (csvText, fileName) => {
+      const requestId = ++nextRequest;
+      activeMsecureRequest = requestId;
+      send({ type: "msecure_preview", requestId, csvText, fileName });
+    },
+    onCommitImport: (sessionId, selectedIds) => {
+      const requestId = ++nextRequest;
+      activeMsecureRequest = requestId;
+      send({ type: "msecure_commit", requestId, sessionId, selectedIds });
+    },
+    onCancelSession: (sessionId) => {
+      activeMsecureRequest = null;
+      send({ type: "msecure_cancel", sessionId });
+    },
+    onOpenBackup: () => openBackupPanel(true),
+    onClose: clearWorkspace,
+  });
+  workspaceSlot.replaceChildren(activeMsecureHandle.element);
+  renderNavigation();
+}
 
 deviceAuthBtn.addEventListener("click", () => {
   if (!isUnlocked) return;
@@ -1814,6 +1859,28 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
 
   if (msg.type === "restore_result") {
     activeBackupHandle?.showRestoreResult(msg.result);
+    return;
+  }
+
+  if (msg.type === "msecure_preview_result") {
+    if (msg.requestId !== activeMsecureRequest || !activeMsecureHandle) {
+      if (msg.ok && msg.sessionId) send({ type: "msecure_cancel", sessionId: msg.sessionId });
+      return;
+    }
+    activeMsecureHandle.showPreviewResult(msg);
+    return;
+  }
+
+  if (msg.type === "msecure_commit_progress") {
+    if (msg.requestId !== activeMsecureRequest || !activeMsecureHandle) return;
+    activeMsecureHandle.showProgress(msg.done, msg.total);
+    return;
+  }
+
+  if (msg.type === "msecure_commit_result") {
+    if (msg.requestId !== activeMsecureRequest || !activeMsecureHandle) return;
+    activeMsecureRequest = null;
+    activeMsecureHandle.showCommitResult(msg);
     return;
   }
 

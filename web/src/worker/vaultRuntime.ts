@@ -58,6 +58,14 @@ import {
   type CardOcrEngineResult,
   type CardOcrImageBuffer,
 } from "../adapters/cardOcr.ts";
+import {
+  canonicalEntryFingerprint,
+  classifyMsecureCandidates,
+  parseMsecureCsv,
+  type MsecureParseErrorCode,
+  type MsecureParsedCandidate,
+  type MsecurePreviewSummary,
+} from "../adapters/msecureImport.ts";
 import type { AccessRequest, AccessResult } from "../access.ts";
 import { executeAccess } from "./accessService.ts";
 import type { StoredDeviceAuthEnrollment } from "../adapters/deviceAuth.ts";
@@ -230,6 +238,12 @@ export class VaultRuntime {
     readonly watermark: protocol_BackupWatermark;
     readonly createdAt: string;
   } | null = null;
+  private pendingMsecureImport: {
+    readonly sessionId: string;
+    readonly sessionEpoch: number;
+    readonly generation: number;
+    readonly candidates: ReadonlyMap<string, MsecureParsedCandidate>;
+  } | null = null;
   private pendingA18Restore: {
     readonly currentContentRevision: number;
     readonly ticket: protocol_OpTicket;
@@ -314,6 +328,7 @@ export class VaultRuntime {
     this.recentEntryIds.length = 0;
     this.lastGeneratedPasswordPreview = null;
     this.pendingExportConfirmation = null;
+    this.pendingMsecureImport = null;
     this.pendingA18Restore = null;
     this.submittingRestore = null;
     this.pendingDeviceAuthEnrollOp = null;
@@ -523,6 +538,186 @@ export class VaultRuntime {
       });
     }
     return out;
+  }
+
+  cancelMsecureImport(sessionId?: string): void {
+    if (!sessionId || this.pendingMsecureImport?.sessionId === sessionId) {
+      this.pendingMsecureImport = null;
+    }
+  }
+
+  /**
+   * Parses an mSecure CSV strictly in worker memory, compares against existing vault entries,
+   * stores typed candidates only in `pendingMsecureImport`, and returns a secret-free summary.
+   */
+  async previewMsecureCsv(
+    csvText: string,
+    fileName?: string,
+  ): Promise<
+    | { readonly ok: true; readonly sessionId: string; readonly summary: MsecurePreviewSummary }
+    | { readonly ok: false; readonly code: MsecureParseErrorCode | "vault_locked" | "local_storage_error" }
+  > {
+    if (!this.vaultKeyB64 || this.state.mode !== "Unlocked") {
+      return { ok: false, code: "vault_locked" };
+    }
+    const parsed = parseMsecureCsv(csvText, fileName);
+    if (!parsed.ok) return parsed;
+
+    const { sessionEpoch, generation } = this.state;
+    try {
+      const existingRows = await this.decryptStoredEntries();
+      if (!this.vaultKeyB64 || this.state.sessionEpoch !== sessionEpoch || this.state.generation !== generation) {
+        return { ok: false, code: "vault_locked" };
+      }
+      const existingPayloads: vault_domain_VaultEntryPayload[] = [];
+      for (const r of existingRows) {
+        if (r.opKind !== "UpsertEntry") continue;
+        const decoded = this.core.decodeVaultEntry(r.plaintextJson);
+        if (decoded.ok) existingPayloads.push(decoded.value);
+      }
+
+      const { summary } = classifyMsecureCandidates(parsed, existingPayloads);
+      const map = new Map<string, MsecureParsedCandidate>();
+      for (const c of parsed.candidates) map.set(c.id, c);
+      const sessionId = crypto.randomUUID();
+      this.pendingMsecureImport = {
+        sessionId,
+        sessionEpoch,
+        generation,
+        candidates: map,
+      };
+      return { ok: true, sessionId, summary };
+    } catch {
+      return { ok: false, code: "local_storage_error" };
+    }
+  }
+
+  /**
+   * Commits selected candidates from an active in-memory mSecure preview session
+   * using the standard encrypted save path. Re-checks exact duplicates right before write.
+   */
+  async commitMsecureImport(
+    sessionId: string,
+    selectedIds: readonly string[],
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<{
+    readonly ok: boolean;
+    readonly imported: number;
+    readonly skipped: number;
+    readonly failed: number;
+    readonly failedTitles: readonly string[];
+    readonly stoppedByLock: boolean;
+    readonly code?: string;
+  }> {
+    const session = this.pendingMsecureImport;
+    if (!session || session.sessionId !== sessionId) {
+      return { ok: false, imported: 0, skipped: 0, failed: 0, failedTitles: [], stoppedByLock: false, code: "no_import_session" };
+    }
+    // Single-use session: clear before starting writes so retries cannot replay accidentally.
+    this.pendingMsecureImport = null;
+
+    if (
+      !this.vaultKeyB64 ||
+      this.state.mode !== "Unlocked" ||
+      this.state.sessionEpoch !== session.sessionEpoch ||
+      this.state.generation !== session.generation
+    ) {
+      return { ok: false, imported: 0, skipped: 0, failed: 0, failedTitles: [], stoppedByLock: true, code: "vault_locked" };
+    }
+
+    const toImport: MsecureParsedCandidate[] = [];
+    const seenIds = new Set<string>();
+    for (const id of selectedIds) {
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      const c = session.candidates.get(id);
+      if (c) toImport.push(c);
+    }
+
+    const existingFingerprints = new Set<string>();
+    try {
+      const existingRows = await this.decryptStoredEntries();
+      for (const r of existingRows) {
+        if (r.opKind !== "UpsertEntry") continue;
+        const decoded = this.core.decodeVaultEntry(r.plaintextJson);
+        if (decoded.ok) existingFingerprints.add(canonicalEntryFingerprint(decoded.value));
+      }
+    } catch {
+      return { ok: false, imported: 0, skipped: 0, failed: 0, failedTitles: [], stoppedByLock: false, code: "local_storage_error" };
+    }
+
+    const bankMap = this.buildBankPayloadMap();
+    let imported = 0;
+    let skipped = 0;
+    let failed = 0;
+    const failedTitles: string[] = [];
+    let stoppedByLock = false;
+    const total = toImport.length;
+
+    for (let i = 0; i < total; i++) {
+      const c = toImport[i]!;
+      const key = this.vaultKeyB64;
+      if (
+        !key ||
+        this.state.mode !== "Unlocked" ||
+        this.state.sessionEpoch !== session.sessionEpoch ||
+        this.state.generation !== session.generation
+      ) {
+        stoppedByLock = true;
+        break;
+      }
+
+      const fp = canonicalEntryFingerprint(c.payload);
+      if (existingFingerprints.has(fp)) {
+        skipped++;
+        onProgress?.(i + 1, total);
+        continue;
+      }
+
+      const encoded = this.core.validateAndEncodeVaultEntry(c.payload, bankMap, c.payload);
+      if (!encoded.ok) {
+        failed++;
+        if (failedTitles.length < 25) failedTitles.push(c.payload.title);
+        onProgress?.(i + 1, total);
+        continue;
+      }
+
+      const entryId = crypto.randomUUID();
+      const res = await this.commitMutation(
+        {
+          kind: "SaveEntryRequested",
+          entryId,
+          opKind: "UpsertEntry",
+          plaintextJson: encoded.value,
+          vaultKey: key,
+          nowUtc: this.isoNow(),
+        },
+        {
+          checkCurrent: () => this.checkWritable(session.sessionEpoch, session.generation),
+        },
+      );
+      if (res.ok) {
+        imported++;
+        existingFingerprints.add(fp);
+      } else if (!this.vaultKeyB64 || this.state.mode !== "Unlocked") {
+        stoppedByLock = true;
+        break;
+      } else {
+        failed++;
+        if (failedTitles.length < 25) failedTitles.push(c.payload.title);
+      }
+      onProgress?.(i + 1, total);
+    }
+
+    return {
+      ok: !stoppedByLock && failed === 0,
+      imported,
+      skipped,
+      failed,
+      failedTitles,
+      stoppedByLock,
+      ...(stoppedByLock ? { code: "vault_locked" } : failed > 0 ? { code: "partial_failure" } : {}),
+    };
   }
 
   /**
