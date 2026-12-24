@@ -1,8 +1,9 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "pwdmngr-worker",
+  "name": "pwdmngr",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-21",
+  "workers_dev": true,
   "observability": {
     "enabled": true,
     "traces": {
@@ -17,13 +18,14 @@
   },
   "vars": {
     "MIN_SYNC_VERSION": "2",
-    "ALLOW_TEST_BOOTSTRAP": "false"
+    "ALLOW_TEST_BOOTSTRAP": "false",
+    "CORS_ORIGIN": "https://pwdmngr.nikolay-bobrovskiy.workers.dev"
   },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "pwdmngr-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "d3282fe4-0b4a-4efc-9333-d1e304ba57e0",
       "migrations_dir": "migrations"
     }
   ],
@@ -40,7 +42,8 @@
       "workers_dev": true,
       "vars": {
         "MIN_SYNC_VERSION": "2",
-        "ALLOW_TEST_BOOTSTRAP": "false"
+        "ALLOW_TEST_BOOTSTRAP": "false",
+        "CORS_ORIGIN": "https://pwdmngr-staging.nikolay-bobrovskiy.workers.dev"
       },
       "d1_databases": [
         {
