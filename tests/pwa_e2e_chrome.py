@@ -1633,16 +1633,78 @@ async def run_e2e(
                     inp.value = 'Test Card';
                     inp.dispatchEvent(new Event('input'));
                     const err = document.getElementById('entry-error-title');
-                    const ok = err?.hidden === true && !inp.hasAttribute('aria-invalid');
-                    const back = [...document.querySelectorAll('.vault-shell button')].find(b => b.textContent.trim() === 'Back' || b.classList.contains('screen-back'));
-                    back?.click();
-                    const discard = [...document.querySelectorAll('dialog button.danger')][0];
-                    discard?.click();
-                    return ok;
+                    return err?.hidden === true && !inp.hasAttribute('aria-invalid');
                 })()"""
             )
             assert inline_err_cleared, "Inline error did not clear after filling Title"
             report["inlineValidationScroll"] = True
+
+            # 12b3. Card number 4-digit block formatting during input and detail display
+            card_fmt_input = await cdp.eval_js(
+                """(() => {
+                    const lbl = [...document.querySelectorAll('.form-grid label')]
+                        .find(l => l.textContent.trim() === 'Card number');
+                    const inp = lbl ? document.getElementById(lbl.htmlFor) : null;
+                    if (!inp) return null;
+                    const eye = inp.parentElement?.querySelector('.field-eye');
+                    eye?.click();
+                    inp.focus();
+                    inp.value = '4532015112830366';
+                    inp.setSelectionRange(16, 16);
+                    inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
+                    const afterPaste = { value: inp.value, start: inp.selectionStart, type: inp.type, inputMode: inp.inputMode };
+                    // Insert a digit right before the first space and verify caret moves after it
+                    inp.value = '45329 0151 1283 0366';
+                    inp.setSelectionRange(5, 5);
+                    inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '9' }));
+                    const afterMidInsert = { value: inp.value, start: inp.selectionStart };
+                    // Restore final 16-digit card number and save
+                    inp.value = '4532015112830366';
+                    inp.setSelectionRange(16, 16);
+                    inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
+                    const save = document.querySelector('.editor-dock button.primary');
+                    save?.click();
+                    return { afterPaste, afterMidInsert, finalVal: inp.value };
+                })()"""
+            )
+            assert card_fmt_input == {
+                "afterPaste": {"value": "4532 0151 1283 0366", "start": 19, "type": "text", "inputMode": "numeric"},
+                "afterMidInsert": {"value": "4532 9015 1128 3036 6", "start": 6},
+                "finalVal": "4532 0151 1283 0366",
+            }, f"Unexpected card number input formatting: {card_fmt_input}"
+            await wait_until(
+                cdp,
+                "Test Card saved and closed editor",
+                "!document.querySelector('.entry-editor') && [...document.querySelectorAll('li.entry-row button')].some(b => b.textContent.includes('Test Card'))",
+            )
+            await cdp.eval_js(
+                """(() => {
+                    const row = [...document.querySelectorAll('li.entry-row button')].find(b => b.textContent.includes('Test Card'));
+                    row?.click();
+                })()"""
+            )
+            await wait_until(cdp, "Test Card detail opened", "visible(document.querySelector('.entry-detail'))")
+            card_fmt_detail = await cdp.eval_js(
+                """(() => {
+                    const row = [...document.querySelectorAll('.entry-detail .detail-row')]
+                        .find(r => r.querySelector('.detail-label')?.textContent.trim() === 'Card number');
+                    if (!row) return null;
+                    const val = row.querySelector('.detail-val');
+                    const masked = val?.textContent ?? '';
+                    const revealBtn = [...row.querySelectorAll('button')].find(b => b.textContent.trim() === 'Reveal');
+                    revealBtn?.click();
+                    const revealed = val?.textContent ?? '';
+                    return { masked, revealed };
+                })()"""
+            )
+            assert card_fmt_detail is not None and "4532" not in card_fmt_detail["masked"] and card_fmt_detail["revealed"] == "4532 0151 1283 0366", (
+                f"Unexpected card number detail formatting: {card_fmt_detail}"
+            )
+            await cdp.eval_js("press('Delete')")
+            await wait_until(cdp, "confirm delete Test Card", "visible(document.querySelector('.entry-delete-confirm'))")
+            await cdp.eval_js("document.querySelector('.entry-delete-confirm').click()")
+            await wait_until(cdp, "deleted Test Card", "!document.querySelector('.entry-detail') && !testState.pending")
+            report["cardNumberGrouping"] = True
 
             # 12c. Gate 2 Real Browser WebAuthn PRF Device Auth Enrollment (A14/A15)!
             await cdp.eval_js("press('Profile'); press('Lock settings'); press('Quick unlock')")

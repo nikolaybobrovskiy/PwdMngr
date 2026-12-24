@@ -218,3 +218,60 @@ export function formatPassportSeriesNumber(raw: string): string {
   if (/^\d{10}$/.test(compact)) return `${compact.slice(0, 4)} ${compact.slice(4)}`;
   return raw;
 }
+
+/** Display/initial-value: group ASCII digits into 4-digit blocks separated by spaces; leave non-numeric text unchanged. */
+export function formatCardNumber(raw: string): string {
+  if (!/^[\d\s\-\u2010-\u2015]+$/.test(raw)) return raw;
+  const digits = raw.replace(/\D/g, "");
+  if (!digits) return raw;
+  return digits.replace(/(\d{4})(?=\d)/g, "$1 ");
+}
+
+export interface CardNumberInputEdit {
+  readonly value: string;
+  readonly selectionStart: number | null;
+  readonly selectionEnd: number | null;
+}
+
+/**
+ * Input formatter: keeps ASCII digits grouped into 4-digit blocks separated by spaces,
+ * preserving caret/selection positions across inserted/removed spaces and ignored non-digits.
+ */
+export function formatCardNumberInput(
+  rawValue: string,
+  selectionStart: number | null,
+  selectionEnd: number | null,
+  opts?: { readonly inputType?: string },
+): CardNumberInputEdit {
+  const digits = rawValue.replace(/\D/g, "");
+  const formatted = digits.replace(/(\d{4})(?=\d)/g, "$1 ");
+
+  const mapPos = (rawPos: number | null): number | null => {
+    if (rawPos === null) return null;
+    const clamped = Math.max(0, Math.min(rawPos, rawValue.length));
+    let digitsBefore = 0;
+    for (let i = 0; i < clamped; i++) {
+      const code = rawValue.charCodeAt(i);
+      if (code >= 48 && code <= 57) digitsBefore++;
+    }
+    if (digitsBefore === 0) return 0;
+    return digitsBefore + Math.floor((digitsBefore - 1) / 4);
+  };
+
+  let nextStart = mapPos(selectionStart);
+  let nextEnd = mapPos(selectionEnd);
+
+  // When pressing forward Delete right before a formatting space (e.g. "1234| 5678"),
+  // step the caret across the space so repeated Delete never stalls.
+  if (
+    opts?.inputType === "deleteContentForward" &&
+    nextStart !== null &&
+    nextStart === nextEnd &&
+    formatted[nextStart] === " "
+  ) {
+    nextStart += 1;
+    nextEnd += 1;
+  }
+
+  return { value: formatted, selectionStart: nextStart, selectionEnd: nextEnd };
+}

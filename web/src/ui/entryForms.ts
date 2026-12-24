@@ -13,8 +13,11 @@ import type {
 } from "../../../generated/ak0/ClientCore/ClientCore.ts";
 import {
   entryTranslator,
+  formatCardNumber,
+  formatCardNumberInput,
   formatPassportSeriesNumber,
   localizedEntryType,
+  type CardNumberInputEdit,
   type EntryLocaleSource,
 } from "./entryLabels.ts";
 import { createTagStrip, type TagAccess } from "./tags.ts";
@@ -145,7 +148,13 @@ export function extractDetailFields(
       return [
         { label: t("bank"), value: bankLabel, sensitive: false, copyable: false },
         { label: t("cardholder"), value: c.cardholder, sensitive: false, copyable: true },
-        { label: t("cardNumber"), value: c.cardNumber, sensitive: true, copyable: true },
+        {
+          label: t("cardNumber"),
+          value: c.cardNumber,
+          display: formatCardNumber(c.cardNumber),
+          sensitive: true,
+          copyable: true,
+        },
         { label: t("expiration"), value: c.expiration, sensitive: false, copyable: true },
         { label: t("cvv"), value: c.cvv, sensitive: true, copyable: true },
         // PIN: reveal only, never copy.
@@ -704,7 +713,21 @@ export function renderEntryEditor(opts: {
     labelText: string,
     value: string,
     onChange: (v: string) => void,
-    fieldOpts?: { sensitive?: boolean; multiline?: boolean; withGenerator?: boolean; required?: boolean; pair?: "left" | "right"; errorKey?: EntryFieldKey },
+    fieldOpts?: {
+      sensitive?: boolean;
+      multiline?: boolean;
+      withGenerator?: boolean;
+      required?: boolean;
+      pair?: "left" | "right";
+      errorKey?: EntryFieldKey;
+      initialRawValue?: string;
+      formatInput?: (
+        rawValue: string,
+        selectionStart: number | null,
+        selectionEnd: number | null,
+        opts?: { readonly inputType?: string },
+      ) => CardNumberInputEdit;
+    },
   ): HTMLInputElement | HTMLTextAreaElement => {
     const label = el("label", { text: labelText });
     label.htmlFor = `entry-field-${++fieldNumber}`;
@@ -747,7 +770,32 @@ export function renderEntryEditor(opts: {
     if (fieldOpts?.pair) row.dataset.pair = fieldOpts.pair;
     inp.id = label.htmlFor;
     if (fieldOpts?.required) inp.required = true;
-    inp.addEventListener("input", () => {
+    let lastReportedValue = fieldOpts?.initialRawValue ?? value;
+    inp.addEventListener("input", (ev) => {
+      if (fieldOpts?.formatInput) {
+        const raw = inp.value;
+        const selStart = typeof inp.selectionStart === "number" ? inp.selectionStart : null;
+        const selEnd = typeof inp.selectionEnd === "number" ? inp.selectionEnd : null;
+        const inputType = typeof (ev as InputEvent)?.inputType === "string" ? (ev as InputEvent).inputType : undefined;
+        const next = fieldOpts.formatInput(raw, selStart, selEnd, { inputType });
+        if (inp.value !== next.value) inp.value = next.value;
+        if (
+          typeof document !== "undefined" &&
+          document.activeElement === inp &&
+          typeof inp.setSelectionRange === "function" &&
+          next.selectionStart !== null &&
+          next.selectionEnd !== null &&
+          (raw !== next.value || next.selectionStart !== selStart || next.selectionEnd !== selEnd)
+        ) {
+          inp.setSelectionRange(next.selectionStart, next.selectionEnd);
+        }
+        if (next.value !== lastReportedValue) {
+          lastReportedValue = next.value;
+          onChange(next.value);
+          emitChange();
+        }
+        return;
+      }
       onChange(inp.value);
       emitChange();
     });
@@ -919,10 +967,17 @@ export function renderEntryEditor(opts: {
       });
       sel.id = "entry-bank";
       sel.dataset.pair = "right";
-      cardNumberInput = addTextField(t("cardNumber"), c.cardNumber, (cardNumber) => update({ cardNumber }), {
+      cardNumberInput = addTextField(t("cardNumber"), formatCardNumber(c.cardNumber), (cardNumber) => update({ cardNumber }), {
         sensitive: true,
+        initialRawValue: c.cardNumber,
+        formatInput: formatCardNumberInput,
       }) as HTMLInputElement;
       cardNumberInput.placeholder = ru ? "Номер или 4 цифры" : "Number or last 4 digits";
+      cardNumberInput.inputMode = "numeric";
+      cardNumberInput.autocomplete = "off";
+      cardNumberInput.spellcheck = false;
+      cardNumberInput.setAttribute("autocorrect", "off");
+      cardNumberInput.setAttribute("autocapitalize", "none");
       cardExpirationInput = addTextField(ru ? "Срок действия" : t("expirationMmYy"), c.expiration,
         (expiration) => update({ expiration }), { pair: "left" }) as HTMLInputElement;
       cardExpirationInput.placeholder = ru ? "ММ / ГГ" : "MM / YY";
@@ -1089,7 +1144,10 @@ export function renderEntryEditor(opts: {
     const parts: string[] = [];
     if (suggestion.bankNameHint) parts.push(`${t("bank")}: ${suggestion.bankNameHint}`);
     if (suggestion.cardholder) parts.push(`${t("cardholder")}: ${suggestion.cardholder}`);
-    if (suggestion.cardNumber) parts.push(`${t("cardNumber")}: •••• ${suggestion.cardNumber.slice(-4)}`);
+    if (suggestion.cardNumber) {
+      const digits = suggestion.cardNumber.replace(/\D/g, "");
+      parts.push(`${t("cardNumber")}: •••• ${(digits.length >= 4 ? digits : suggestion.cardNumber).slice(-4)}`);
+    }
     if (suggestion.expiration) parts.push(`${t("expiration")}: ${suggestion.expiration}`);
 
     ocrBannerEl.append(

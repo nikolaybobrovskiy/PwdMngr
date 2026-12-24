@@ -8,6 +8,7 @@ import type {
   vault_domain_VaultEntryPayload,
 } from "../generated/ak0/ClientCore/ClientCore.ts";
 import { I18nController } from "../web/src/i18n/messages.ts";
+import { formatCardNumber, formatCardNumberInput } from "../web/src/ui/entryLabels.ts";
 
 // ---------- minimal fake DOM (no dependencies) ----------
 class FakeNode {
@@ -24,6 +25,11 @@ class FakeNode {
   hidden = false;
   rows = 0;
   accept = "";
+  inputMode = "";
+  autocomplete = "";
+  spellcheck = true;
+  selectionStart: number | null = null;
+  selectionEnd: number | null = null;
   ariaLabel: string | null = null;
   files: unknown[] | null = null;
   required = false;
@@ -88,7 +94,13 @@ class FakeNode {
   close() {
     this.open = false;
   }
-  focus() {}
+  focus() {
+    fakeDocument.activeElement = this;
+  }
+  setSelectionRange(start: number, end: number) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
   all(): FakeNode[] {
     return this.children.flatMap((c) => [c, ...c.all()]);
   }
@@ -97,9 +109,11 @@ class FakeNode {
     return this.all().filter((n) => n.tagName === tag);
   }
 }
-(globalThis as unknown as { document: unknown }).document = {
+const fakeDocument: { createElement: (tag: string) => FakeNode; activeElement: FakeNode | null } = {
   createElement: (tag: string) => new FakeNode(tag),
+  activeElement: null,
 };
+(globalThis as unknown as { document: unknown }).document = fakeDocument;
 
 const forms = await import("../web/src/ui/entryForms.ts");
 
@@ -333,9 +347,137 @@ test("editor: card OCR apply still fills fields, never CVV/PIN", () => {
   btn(e.root, "Save").click();
   const c = e.saved[0].entry.card!;
   assert.equal(c.cardholder, "IVAN P");
-  assert.equal(c.cardNumber, "4111111111111111");
+  assert.equal(c.cardNumber, "4111 1111 1111 1111");
   assert.equal(c.cvv, "");
   assert.equal(c.pin, "");
+});
+
+test("card number: formatCardNumber groups digits into 4-digit blocks and preserves non-numeric text", () => {
+  assert.equal(formatCardNumber(""), "");
+  assert.equal(formatCardNumber("   "), "   ");
+  assert.equal(formatCardNumber("4242"), "4242");
+  assert.equal(formatCardNumber("42421"), "4242 1");
+  assert.equal(formatCardNumber("4111111111111111"), "4111 1111 1111 1111");
+  assert.equal(formatCardNumber("4532 0151 1283 0366"), "4532 0151 1283 0366");
+  assert.equal(formatCardNumber("4532-0151-1283-0366"), "4532 0151 1283 0366");
+  assert.equal(formatCardNumber("4532–0151\u00a01283  0366"), "4532 0151 1283 0366");
+  assert.equal(formatCardNumber("3782 822463 10005"), "3782 8224 6310 005");
+  assert.equal(formatCardNumber("2200123456789012345"), "2200 1234 5678 9012 345");
+  assert.equal(formatCardNumber("**** 1234"), "**** 1234");
+  assert.equal(formatCardNumber("•••• 1234"), "•••• 1234");
+  assert.equal(formatCardNumber("Card 1234"), "Card 1234");
+});
+
+test("card number: formatCardNumberInput splits 4-digit blocks and preserves caret across edits", () => {
+  // Typing past 4-digit boundary
+  assert.deepEqual(formatCardNumberInput("4532", 4, 4), { value: "4532", selectionStart: 4, selectionEnd: 4 });
+  assert.deepEqual(formatCardNumberInput("45320", 5, 5), { value: "4532 0", selectionStart: 6, selectionEnd: 6 });
+  assert.deepEqual(formatCardNumberInput("4532 01511", 10, 10), { value: "4532 0151 1", selectionStart: 11, selectionEnd: 11 });
+  // Inserting in the middle right before a space
+  assert.deepEqual(formatCardNumberInput("12349 5678", 5, 5), { value: "1234 9567 8", selectionStart: 6, selectionEnd: 6 });
+  // Pasting into the middle
+  assert.deepEqual(formatCardNumberInput("1111 222233334444", 13, 13), {
+    value: "1111 2222 3333 4444",
+    selectionStart: 14,
+    selectionEnd: 14,
+  });
+  // Ignoring stray non-digit characters
+  assert.deepEqual(formatCardNumberInput("4532a 0151", 5, 5), { value: "4532 0151", selectionStart: 4, selectionEnd: 4 });
+  // Backspace removing last digit after a space
+  assert.deepEqual(formatCardNumberInput("1234 ", 5, 5, { inputType: "deleteContentBackward" }), {
+    value: "1234",
+    selectionStart: 4,
+    selectionEnd: 4,
+  });
+  // Backspace on the formatting space moves caret before space
+  assert.deepEqual(formatCardNumberInput("12345678", 4, 4, { inputType: "deleteContentBackward" }), {
+    value: "1234 5678",
+    selectionStart: 4,
+    selectionEnd: 4,
+  });
+  // Forward Delete on or after formatting space advances past space so Delete never stalls
+  assert.deepEqual(formatCardNumberInput("12345678", 4, 4, { inputType: "deleteContentForward" }), {
+    value: "1234 5678",
+    selectionStart: 5,
+    selectionEnd: 5,
+  });
+  assert.deepEqual(formatCardNumberInput("1234 678", 5, 5, { inputType: "deleteContentForward" }), {
+    value: "1234 678",
+    selectionStart: 5,
+    selectionEnd: 5,
+  });
+});
+
+test("detail: payment card number stays masked until reveal, shows 4-digit blocks, copies stored value", () => {
+  const card = payload("PaymentCard", {
+    card: { bankId: null, cardholder: "A B", cardNumber: "4111222233334444", expiration: "12/30", cvv: "123", pin: "9999", notes: "" },
+  });
+  const d = detail(card);
+  assert.ok(!allText(d.root).includes("4111 2222 3333 4444"), "must stay masked before reveal");
+  assert.ok(!allText(d.root).includes("4111222233334444"), "raw number must not leak before reveal");
+  const cardRow = d.root.all().find((n) => n.className.includes("detail-row") && n.textContent.includes("Card number"))!;
+  btn(cardRow, "Copy").click();
+  assert.equal(d.copies[0]?.[0], "4111222233334444");
+  btn(cardRow, "Reveal").click();
+  assert.ok(cardRow.textContent.includes("4111 2222 3333 4444"), "revealed number must be split into 4-digit blocks");
+  btn(cardRow, "Hide").click();
+  assert.ok(!cardRow.textContent.includes("4111 2222 3333 4444"), "hide must re-mask number");
+});
+
+test("editor: payment card number formats initial value and live input into 4-digit blocks with caret tracking", () => {
+  fakeDocument.activeElement = null;
+  let draftChanges = 0;
+  const existing = editor(
+    payload("PaymentCard", {
+      title: "Card",
+      card: { bankId: null, cardholder: "", cardNumber: "4532015112830366", expiration: "", cvv: "", pin: "", notes: "" },
+    }),
+    { onDraftChanged: () => void draftChanges++ },
+  );
+  const existingLabel = existing.root.all().find((n) => n.tagName === "LABEL" && n.textContent === "Card number")!;
+  const existingInput = existing.root.all().find((n) => n.tagName === "INPUT" && n.id === existingLabel.attrs.for || n.id === (existingLabel as unknown as { htmlFor?: string }).htmlFor)!;
+  assert.equal(existingInput.value, "4532 0151 1283 0366");
+  assert.equal(existingInput.type, "password");
+  assert.equal(existingInput.inputMode, "numeric");
+  assert.equal(existingInput.autocomplete, "off");
+  assert.equal(draftChanges, 0, "initial display formatting must not mark draft dirty");
+
+  let freshChanges = 0;
+  const fresh = editor(payload("PaymentCard", { title: "New Card" }), { onDraftChanged: () => void freshChanges++ });
+  const cardLbl = fresh.root.all().find((n) => n.tagName === "LABEL" && n.textContent === "Card number") as unknown as { htmlFor: string };
+  const cardInp = fresh.root.all().find((n) => n.tagName === "INPUT" && n.id === cardLbl.htmlFor)!;
+  cardInp.focus();
+
+  // Typing only non-digits into empty field keeps it empty without spurious draft changes
+  cardInp.value = "abc";
+  cardInp.selectionStart = 3;
+  cardInp.selectionEnd = 3;
+  cardInp.dispatchEvent({ type: "input" });
+  assert.equal(cardInp.value, "");
+  assert.equal(cardInp.selectionStart, 0);
+  assert.equal(freshChanges, 0);
+
+  // Typing 5 digits inserts space and moves caret to index 6
+  cardInp.value = "45320";
+  cardInp.selectionStart = 5;
+  cardInp.selectionEnd = 5;
+  cardInp.dispatchEvent({ type: "input" });
+  assert.equal(cardInp.value, "4532 0");
+  assert.equal(cardInp.selectionStart, 6);
+  assert.equal(cardInp.selectionEnd, 6);
+  assert.equal(fresh.h.getCurrentDraft().entry.card?.cardNumber, "4532 0");
+  assert.equal(freshChanges, 1);
+
+  // Pasting hyphenated 16-digit number formats into 4-digit blocks and saves cleanly
+  cardInp.value = "4532-0151-1283-0366";
+  cardInp.selectionStart = 19;
+  cardInp.selectionEnd = 19;
+  cardInp.dispatchEvent({ type: "input" });
+  assert.equal(cardInp.value, "4532 0151 1283 0366");
+  assert.equal(cardInp.selectionStart, 19);
+  btn(fresh.root, "Save").click();
+  assert.equal(fresh.saved[0].entry.card?.cardNumber, "4532 0151 1283 0366");
+  fakeDocument.activeElement = null;
 });
 
 test("bank manager: RU, no technical labels", () => {
