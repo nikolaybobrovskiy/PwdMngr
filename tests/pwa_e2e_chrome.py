@@ -2113,14 +2113,37 @@ async def run_e2e(
                     const reply = await fetch('/__e2e/next-build', {method:'POST'});
                     return reply.ok;
                 })()""")
-                await cdp.eval_js("press('Check for updates')")
-                await wait_until(cdp, 'new build waiting', "visible(document.querySelector('.about-restart'))", timeout_sec=25)
+                # Return to vault home and simulate reconnect; background watcher must surface the update automatically.
+                await cdp.eval_js("""(() => {
+                    press('Close');
+                    document.querySelector('.shell-bar [data-icon=back]').click();
+                    window.dispatchEvent(new Event('offline'));
+                    window.dispatchEvent(new Event('online'));
+                })()""")
+                await wait_until(
+                    cdp,
+                    'automatic update banner on vault home',
+                    "visible(document.querySelector('.update-banner .update-open')) && document.querySelector('.shell-bar button[data-attention=true]') !== null",
+                    timeout_sec=25,
+                )
+                assert await cdp.eval_js("testState.mode === 'Unlocked' && !document.querySelector('meta[name=pwdmngr-build]').content.includes('ba5eba11cafe')")
+                await cdp.eval_js("document.querySelector('.update-banner .update-open').click()")
+                await wait_until(cdp, 'about opened directly into ready update', "visible(document.querySelector('.about-restart'))", timeout_sec=10)
                 await cdp.eval_js("press('Later')")
-                await wait_until(cdp, 'profile after deferral', "visible(document.querySelector('.profile-menu .about-app'))")
+                await wait_until(
+                    cdp,
+                    'deferred update hides home banner while keeping profile attention',
+                    "visible(document.querySelector('.vault-home')) && !visible(document.querySelector('.update-banner')) && document.querySelector('.shell-bar button[data-attention=true]') !== null",
+                )
+                await cdp.eval_js("press('Profile')")
+                await wait_until(
+                    cdp,
+                    'profile shows waiting update hint',
+                    "visible(document.querySelector('.profile-menu .about-app[data-attention=true]')) && document.querySelector('.profile-menu .about-app').textContent.includes('Update available')",
+                )
                 await cdp.eval_js("press('About')")
                 assert await cdp.eval_js("testState.mode === 'Unlocked' && !document.querySelector('.about-version').textContent.includes('ba5eba11cafe')")
-                await cdp.eval_js("press('Check for updates')")
-                await wait_until(cdp, 'reopen deferred update', "visible(document.querySelector('.about-restart'))")
+                await wait_until(cdp, 'reopen deferred update ready without re-checking', "visible(document.querySelector('.about-restart'))")
                 # Hold activation after the vault worker has acknowledged locking. The old
                 # document must not offer unlock while activation is still outstanding.
                 await cdp.eval_js("""(() => {
@@ -2138,9 +2161,10 @@ async def run_e2e(
                 await cdp.eval_js('releaseActivation()')
                 await wait_until(cdp, 'new build starts locked', """!window.oldBuildStillOpen &&
                     document.querySelector('meta[name=pwdmngr-build]')?.content === 'ba5eba11cafe' &&
-                    window.testState?.mode === 'Locked' && visible(document.querySelector('[name=master]'))""", timeout_sec=25)
+                    window.testState?.mode === 'Locked' && visible(document.querySelector('[name=master]')) &&
+                    !visible(document.querySelector('.locked-update-banner'))""", timeout_sec=25)
                 await cdp.eval_js("fillField('[name=master]',nextFixtureValue()); press('Unlock')")
-                await wait_until(cdp, 'draft retained on update', "testState.mode === 'Unlocked' && testState.drafts === 1 && document.querySelectorAll('.entry-row').length === 1")
+                await wait_until(cdp, 'draft retained on update', "testState.mode === 'Unlocked' && testState.drafts === 1 && document.querySelectorAll('.entry-row').length === 1 && !visible(document.querySelector('.update-banner'))")
                 report["updateDeferredAndRestartedLocked"] = True
 
                 # B24: only this disposable account and a generated in-memory file; never write a file.

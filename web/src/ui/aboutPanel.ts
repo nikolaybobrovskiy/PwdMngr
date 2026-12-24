@@ -1,9 +1,20 @@
 import { detectInstallPlatform, getAppInstallController, type AppInstallState } from "../adapters/appInstall.ts";
-import { checkUpdate, installUpdate, registerAppWorker, runningVersion, type UpdateResult } from "../adapters/appUpdate.ts";
+import {
+  checkUpdate,
+  installUpdate,
+  isUpdateCandidateValid,
+  registerAppWorker,
+  runningVersion,
+  type ReadyUpdate,
+  type UpdateResult,
+} from "../adapters/appUpdate.ts";
 
 export function renderAboutPanel(opts: {
   locale: "ru" | "en";
   online: boolean;
+  initialReady?: ReadyUpdate | null;
+  onUpdateChecked?: (result: UpdateResult) => void;
+  onDefer?: (build: string) => void;
   onClose: () => void;
   beforeRestart: () => Promise<boolean>;
   onRestartFailed?: () => void;
@@ -45,7 +56,12 @@ export function renderAboutPanel(opts: {
     check.disabled = !online || state === "checking" || applying;
     back.disabled = applying;
   }
-  back.onclick = later.onclick = () => { if (!disposed && !applying) opts.onClose(); };
+  back.onclick = () => { if (!disposed && !applying) opts.onClose(); };
+  later.onclick = () => {
+    if (disposed || applying) return;
+    if (result?.state === "ready") opts.onDefer?.(result.build);
+    opts.onClose();
+  };
   check.onclick = async () => {
     if (disposed || check.disabled || check.hidden) return;
     const id = ++revision;
@@ -53,6 +69,7 @@ export function renderAboutPanel(opts: {
     const checked = await checkUpdate(await registerAppWorker());
     if (disposed || id !== revision) return;
     result = checked;
+    opts.onUpdateChecked?.(checked);
     render(checked.state);
   };
   restart.onclick = async () => {
@@ -64,6 +81,7 @@ export function renderAboutPanel(opts: {
     if (ok) { window.location.reload(); return; }
     applying = false;
     result = null;
+    opts.onUpdateChecked?.({ state: "failed" });
     render("failed");
     opts.onRestartFailed?.();
   };
@@ -129,7 +147,13 @@ export function renderAboutPanel(opts: {
   } else {
     renderInstall("standalone");
   }
-  render(online ? "idle" : "offline");
+  const initialReady = opts.initialReady && isUpdateCandidateValid(opts.initialReady) ? opts.initialReady : null;
+  if (online && initialReady) {
+    result = initialReady;
+    render("ready");
+  } else {
+    render(online ? "idle" : "offline");
+  }
   return {
     element: root,
     setOnline(value: boolean) {
@@ -138,6 +162,16 @@ export function renderAboutPanel(opts: {
       revision++;
       result = null;
       render(online ? "idle" : "offline");
+    },
+    setReadyUpdate(candidate: ReadyUpdate | null) {
+      if (disposed || applying || !online || root.dataset.update === "checking") return;
+      if (candidate && isUpdateCandidateValid(candidate)) {
+        result = candidate;
+        render("ready");
+      } else if (result?.state === "ready" && !isUpdateCandidateValid(result)) {
+        result = null;
+        render("idle");
+      }
     },
     dispose() {
       disposed = true;

@@ -38,13 +38,19 @@ export async function registerAppWorker(): Promise<ServiceWorkerRegistration | n
   }
 }
 
-type Ready = {
+export type ReadyUpdate = {
   state: "ready";
   worker: ServiceWorker;
   build: string;
   registration: ServiceWorkerRegistration;
 };
-export type UpdateResult = Ready | { state: "current" | "failed" };
+export type UpdateResult = ReadyUpdate | { state: "current" | "failed" };
+
+export function isUpdateCandidateValid(candidate: ReadyUpdate | null | undefined): boolean {
+  if (!candidate) return false;
+  const { registration: reg, worker } = candidate;
+  return (reg.waiting ?? reg.active) === worker && !reg.installing;
+}
 
 function bounded<T>(operation: Promise<T>, ms = 15000): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -81,6 +87,23 @@ async function waitFor(target: EventTarget, name: string, done: () => boolean): 
   } finally { target.removeEventListener(name, handle); }
 }
 
+export async function inspectUpdate(
+  reg: ServiceWorkerRegistration | null,
+  running = runningVersion(),
+): Promise<ReadyUpdate | null> {
+  if (!reg || !buildPattern.test(running) || reg.installing) return null;
+  try {
+    const worker = reg.waiting ?? reg.active;
+    if (!worker) return null;
+    const build = await getBuild(worker);
+    if ((reg.waiting ?? reg.active) !== worker || reg.installing) return null;
+    if (build === running) return null;
+    return { state: "ready", worker, build, registration: reg };
+  } catch {
+    return null;
+  }
+}
+
 export async function checkUpdate(reg: ServiceWorkerRegistration | null, running = runningVersion()): Promise<UpdateResult> {
   if (!reg || !buildPattern.test(running)) return { state: "failed" };
   try {
@@ -100,7 +123,7 @@ export async function checkUpdate(reg: ServiceWorkerRegistration | null, running
 }
 
 export async function installUpdate(
-  candidate: Ready, browser: ServiceWorkerContainer, beforeRestart: () => Promise<boolean>,
+  candidate: ReadyUpdate, browser: ServiceWorkerContainer, beforeRestart: () => Promise<boolean>,
 ): Promise<boolean> {
   const { registration: reg, worker, build } = candidate;
   const selected = () => (reg.waiting ?? reg.active) === worker && !reg.installing;
@@ -110,4 +133,260 @@ export async function installUpdate(
     await waitFor(browser, "controllerchange", () => browser.controller === worker);
     return await getBuild(worker) === build && reg.active === worker && browser.controller === worker;
   } catch { return false; }
+}
+
+export interface UpdateWatcher {
+  getReady(): ReadyUpdate | null;
+  subscribe(listener: (ready: ReadyUpdate | null) => void): () => void;
+  checkNow(opts?: { readonly force?: boolean }): Promise<ReadyUpdate | null>;
+  reportResult(result: UpdateResult): void;
+  dispose(): void;
+}
+
+export interface UpdateWatcherOptions {
+  readonly getRegistration?: () => Promise<ServiceWorkerRegistration | null>;
+  readonly getRunningVersion?: () => string;
+  readonly getServiceWorkerContainer?: () => EventTarget | null;
+  readonly isOnline?: () => boolean;
+  readonly isVisible?: () => boolean;
+  readonly onOnline?: (cb: () => void) => () => void;
+  readonly onOffline?: (cb: () => void) => () => void;
+  readonly onVisibilityChange?: (cb: () => void) => () => void;
+  readonly minIntervalMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly now?: () => number;
+  readonly setIntervalFn?: (cb: () => void, ms: number) => ReturnType<typeof setInterval>;
+  readonly clearIntervalFn?: (id: ReturnType<typeof setInterval>) => void;
+}
+
+export function createUpdateWatcher(opts: UpdateWatcherOptions = {}): UpdateWatcher {
+  const getRegistration = opts.getRegistration ?? registerAppWorker;
+  const getRunning = opts.getRunningVersion ?? runningVersion;
+  const getContainer = opts.getServiceWorkerContainer ?? (() => (
+    typeof navigator !== "undefined" && navigator.serviceWorker ? navigator.serviceWorker : null
+  ));
+  const isOnline = opts.isOnline ?? (() => (typeof navigator === "undefined" ? true : navigator.onLine !== false));
+  const isVisible = opts.isVisible ?? (() => (typeof document === "undefined" ? true : document.visibilityState === "visible"));
+  const minIntervalMs = opts.minIntervalMs ?? 60_000;
+  const pollIntervalMs = opts.pollIntervalMs ?? 30 * 60_000;
+  const now = opts.now ?? (() => Date.now());
+  const setIntervalFn = opts.setIntervalFn ?? ((cb, ms) => setInterval(cb, ms));
+  const clearIntervalFn = opts.clearIntervalFn ?? ((id) => clearInterval(id));
+
+  let disposed = false;
+  let ready: ReadyUpdate | null = null;
+  let lastCheckAt = 0;
+  let sawOffline = !isOnline();
+  let inspectSeq = 0;
+  let inFlight: Promise<ReadyUpdate | null> | null = null;
+  let boundReg: ServiceWorkerRegistration | null = null;
+  let boundInstalling: ServiceWorker | null = null;
+  let installingHandler: (() => void) | null = null;
+  const listeners = new Set<(ready: ReadyUpdate | null) => void>();
+  const cleanups: Array<() => void> = [];
+
+  const publish = (next: ReadyUpdate | null) => {
+    if (disposed) return;
+    if (ready?.build === next?.build && ready?.worker === next?.worker && ready?.registration === next?.registration) {
+      return;
+    }
+    ready = next;
+    for (const listener of [...listeners]) listener(ready);
+  };
+
+  const unbindInstalling = () => {
+    if (boundInstalling && installingHandler) {
+      boundInstalling.removeEventListener("statechange", installingHandler);
+    }
+    boundInstalling = null;
+    installingHandler = null;
+  };
+
+  const inspectAndPublish = async (reg: ServiceWorkerRegistration | null): Promise<ReadyUpdate | null> => {
+    const seq = ++inspectSeq;
+    const running = getRunning();
+    if (!reg || !buildPattern.test(running)) {
+      if (!disposed && seq === inspectSeq) publish(null);
+      return ready;
+    }
+    if (reg.installing) {
+      bindInstalling(reg, reg.installing);
+      return ready;
+    }
+    const found = await inspectUpdate(reg, running);
+    if (!disposed && seq === inspectSeq) publish(found);
+    return ready;
+  };
+
+  const bindInstalling = (reg: ServiceWorkerRegistration, worker: ServiceWorker | null) => {
+    if (!worker || worker === boundInstalling) return;
+    unbindInstalling();
+    boundInstalling = worker;
+    installingHandler = () => {
+      if (disposed || worker.state === "installing") return;
+      unbindInstalling();
+      void inspectAndPublish(reg);
+    };
+    worker.addEventListener("statechange", installingHandler);
+    if (worker.state !== "installing") installingHandler();
+  };
+
+  const onUpdateFound = () => {
+    if (disposed || !boundReg) return;
+    if (boundReg.installing) bindInstalling(boundReg, boundReg.installing);
+    else void inspectAndPublish(boundReg);
+  };
+
+  const bindRegistration = (reg: ServiceWorkerRegistration | null) => {
+    if (disposed || !reg || reg === boundReg) return;
+    if (boundReg) boundReg.removeEventListener("updatefound", onUpdateFound);
+    unbindInstalling();
+    boundReg = reg;
+    boundReg.addEventListener("updatefound", onUpdateFound);
+    if (boundReg.installing) bindInstalling(boundReg, boundReg.installing);
+  };
+
+  const checkNow = (checkOpts?: { readonly force?: boolean }): Promise<ReadyUpdate | null> => {
+    if (disposed || !buildPattern.test(getRunning())) return Promise.resolve(null);
+    if (inFlight) return inFlight;
+    const run = (async () => {
+      let reg: ServiceWorkerRegistration | null = boundReg;
+      try {
+        reg = await getRegistration();
+      } catch {
+        reg = boundReg;
+      }
+      if (disposed) return null;
+      bindRegistration(reg);
+      if (!reg) return ready;
+
+      const force = checkOpts?.force === true;
+      const elapsed = lastCheckAt > 0 ? now() - lastCheckAt : Infinity;
+      const shouldFetch = isOnline() && (force || elapsed >= minIntervalMs);
+      if (shouldFetch) {
+        try {
+          await bounded(reg.update());
+          if (disposed) return null;
+          lastCheckAt = now();
+          const incoming = reg.installing;
+          if (incoming) {
+            bindInstalling(reg, incoming);
+            await waitFor(incoming, "statechange", () => incoming.state !== "installing");
+          }
+        } catch {
+          // Background checks fail silently; keep any already-waiting candidate valid.
+        }
+      }
+      if (disposed) return null;
+      return await inspectAndPublish(reg);
+    })().finally(() => {
+      if (inFlight === run) inFlight = null;
+    });
+    inFlight = run;
+    return run;
+  };
+
+  const subscribeWindowEvent = (
+    override: ((cb: () => void) => () => void) | undefined,
+    target: EventTarget | null | undefined,
+    eventName: string,
+    cb: () => void,
+  ) => {
+    if (override) {
+      cleanups.push(override(cb));
+    } else if (target) {
+      target.addEventListener(eventName, cb);
+      cleanups.push(() => target.removeEventListener(eventName, cb));
+    }
+  };
+
+  if (buildPattern.test(getRunning())) {
+    const container = getContainer();
+    if (container) {
+      const onControllerChange = () => {
+        if (disposed || !boundReg) return;
+        void inspectAndPublish(boundReg);
+      };
+      container.addEventListener("controllerchange", onControllerChange);
+      cleanups.push(() => container.removeEventListener("controllerchange", onControllerChange));
+    }
+    subscribeWindowEvent(
+      opts.onVisibilityChange,
+      typeof document !== "undefined" ? document : null,
+      "visibilitychange",
+      () => {
+        if (disposed || !isVisible()) return;
+        void checkNow();
+      },
+    );
+    subscribeWindowEvent(
+      opts.onOffline,
+      typeof window !== "undefined" ? window : null,
+      "offline",
+      () => { sawOffline = true; },
+    );
+    subscribeWindowEvent(
+      opts.onOnline,
+      typeof window !== "undefined" ? window : null,
+      "online",
+      () => {
+        if (disposed) return;
+        const reconnect = sawOffline || lastCheckAt === 0;
+        sawOffline = false;
+        void checkNow({ force: reconnect });
+      },
+    );
+    if (pollIntervalMs > 0) {
+      const timer = setIntervalFn(() => {
+        if (disposed || !isVisible() || !isOnline()) return;
+        void checkNow();
+      }, pollIntervalMs);
+      cleanups.push(() => clearIntervalFn(timer));
+    }
+    if (isVisible()) void checkNow();
+    else {
+      // Even if opened hidden, inspect any already-waiting worker without network traffic.
+      void getRegistration().then((reg) => {
+        if (disposed) return;
+        bindRegistration(reg);
+        return inspectAndPublish(reg);
+      }).catch(() => undefined);
+    }
+  }
+
+  return {
+    getReady: () => ready,
+    subscribe(listener) {
+      listeners.add(listener);
+      listener(ready);
+      return () => { listeners.delete(listener); };
+    },
+    checkNow,
+    reportResult(result) {
+      if (disposed) return;
+      inspectSeq++;
+      if (result.state === "ready") {
+        bindRegistration(result.registration);
+        lastCheckAt = now();
+        publish(result);
+      } else if (result.state === "current") {
+        lastCheckAt = now();
+        publish(null);
+      } else if (ready && !isUpdateCandidateValid(ready)) {
+        publish(null);
+      }
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      unbindInstalling();
+      if (boundReg) {
+        boundReg.removeEventListener("updatefound", onUpdateFound);
+        boundReg = null;
+      }
+      for (const cleanup of cleanups) cleanup();
+      cleanups.length = 0;
+      listeners.clear();
+    },
+  };
 }

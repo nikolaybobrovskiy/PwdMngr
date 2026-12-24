@@ -63,7 +63,13 @@ import type { TagSummary } from "./worker/vaultRuntime.ts";
 import { createTagPicker, entryCount, removableChip, renderTagManager, tagNames, toggleChip,
   type TagAccess, type TagManagerHandle, type TagReply } from "./ui/tags.ts";
 
-import { registerAppWorker, runningVersion } from "./adapters/appUpdate.ts";
+import {
+  createUpdateWatcher,
+  installUpdate,
+  isUpdateCandidateValid,
+  runningVersion,
+  type ReadyUpdate,
+} from "./adapters/appUpdate.ts";
 import { renderAboutPanel } from "./ui/aboutPanel.ts";
 import "./ui/aboutPanel.css";
 import "./ui/backupPanels.css";
@@ -74,7 +80,7 @@ import {
 import "./ui/msecureImportPanel.css";
 
 getAppInstallController();
-void registerAppWorker().catch(() => undefined);
+const updateWatcher = createUpdateWatcher();
 
 const rootEl = document.getElementById("app")!;
 function createVaultWorker(): Worker {
@@ -372,6 +378,18 @@ a17Banner.hidden = true;
 const reminderBanner = el("div", { className: "reminder-banner" });
 reminderBanner.hidden = true;
 
+// B26 Unobtrusive app update notices (vault home + locked screen)
+const updateBanner = el("div", { className: "update-banner" });
+updateBanner.setAttribute("role", "status");
+updateBanner.hidden = true;
+const lockedUpdateBanner = el("div", { className: "update-banner locked-update-banner" });
+lockedUpdateBanner.setAttribute("role", "status");
+lockedUpdateBanner.hidden = true;
+let readyUpdate: ReadyUpdate | null = null;
+let dismissedUpdateBuild: string | null = null;
+let renderedHomeUpdateKey = "";
+let renderedLockedUpdateKey = "";
+
 const home = el("section", { className: "vault-home" });
 const profileBtn = el("button");
 const backBtn = el("button");
@@ -512,11 +530,11 @@ expandBtn.addEventListener("click", () => {
 });
 const entryList = el("ul", { className: "list" });
 const workspaceSlot = el("div", { className: "workspace" });
-home.append(emptyIntro, searchCard, syncNotice, reminderBanner, safeArt, emptyMessage, emptyHint, expandBtn, entryList, actions);
+home.append(emptyIntro, searchCard, syncNotice, updateBanner, reminderBanner, safeArt, emptyMessage, emptyHint, expandBtn, entryList, actions);
 vaultShell.append(a17Banner, home, profilePage, draftsCard, workspaceSlot);
 headerTop.append(profileBtn, backBtn, h1, lockBtn);
 header.append(prefBar);
-rootEl.append(header, bannerEl, auth.element, vaultShell, copyToast);
+rootEl.append(header, bannerEl, lockedUpdateBanner, auth.element, vaultShell, copyToast);
 type Page = "vault" | "profile" | "account" | "languageTheme" | "syncTitle" | "drafts";
 let page: Page = "vault";
 let pendingCount = 0;
@@ -654,6 +672,66 @@ function renderHome(): void {
   renderEntryListRows(entryList, rows);
 }
 
+function renderUpdateNotices(): void {
+  if (readyUpdate && !isUpdateCandidateValid(readyUpdate)) readyUpdate = null;
+  const available = Boolean(readyUpdate && isOnline);
+  const showPrompt = available && readyUpdate!.build !== dismissedUpdateBuild;
+  profileBtn.dataset.attention = String(isUnlocked && available);
+
+  const showHome = isUnlocked && showPrompt && !updateRequired && currentMode !== "RestoreReadOnly";
+  updateBanner.hidden = !showHome;
+  const homeKey = showHome ? `${i18n.getLocale()}:${readyUpdate!.build}` : "";
+  if (homeKey !== renderedHomeUpdateKey) {
+    renderedHomeUpdateKey = homeKey;
+    if (showHome) {
+      const openBtn = el("button", { className: "text-action update-open", text: tr("Update", "Обновить") });
+      openBtn.type = "button";
+      openBtn.onclick = openAboutPanel;
+      const dismissBtn = el("button", { className: "text-action update-dismiss", text: tr("Later", "Позже") });
+      dismissBtn.type = "button";
+      dismissBtn.onclick = () => {
+        if (readyUpdate) dismissedUpdateBuild = readyUpdate.build;
+        renderUpdateNotices();
+      };
+      const row = el("div", { className: "row" });
+      row.append(openBtn, dismissBtn);
+      updateBanner.replaceChildren(
+        el("span", { text: tr("App update available", "Доступно обновление приложения") }),
+        row,
+      );
+    } else {
+      updateBanner.replaceChildren();
+    }
+  }
+
+  const showLocked = !isUnlocked && currentMode === "Locked" && !authInFlight && !restarting &&
+    !initializingProfile && !profileGuard.readBlocked && showPrompt;
+  lockedUpdateBanner.hidden = !showLocked;
+  const lockedKey = showLocked ? `${i18n.getLocale()}:${readyUpdate!.build}` : "";
+  if (lockedKey !== renderedLockedUpdateKey) {
+    renderedLockedUpdateKey = lockedKey;
+    if (showLocked) {
+      const applyBtn = el("button", { className: "text-action locked-update-apply", text: tr("Update", "Обновить") });
+      applyBtn.type = "button";
+      applyBtn.onclick = () => void applyLockedUpdate();
+      const dismissBtn = el("button", { className: "text-action locked-update-dismiss", text: tr("Later", "Позже") });
+      dismissBtn.type = "button";
+      dismissBtn.onclick = () => {
+        if (readyUpdate) dismissedUpdateBuild = readyUpdate.build;
+        renderUpdateNotices();
+      };
+      const row = el("div", { className: "row" });
+      row.append(applyBtn, dismissBtn);
+      lockedUpdateBanner.replaceChildren(
+        el("span", { text: tr("App update available", "Доступно обновление приложения") }),
+        row,
+      );
+    } else {
+      lockedUpdateBanner.replaceChildren();
+    }
+  }
+}
+
 function renderNavigation(): void {
   const panel = workspaceSlot.childElementCount > 0;
   rootEl.dataset.screen = !isUnlocked ? "access" : panel ? "panel" : page;
@@ -669,6 +747,7 @@ function renderNavigation(): void {
   h1.textContent = !isUnlocked ? "PwdMngr" : panel ? "" : page === "drafts" ? tr("Drafts", "Черновики") : i18n.t(page);
   prefBar.hidden = isUnlocked && (page !== "languageTheme" || panel);
   if (!isUnlocked && prefBar.parentElement !== header) header.append(prefBar);
+  renderUpdateNotices();
   if (!isUnlocked) return;
   const sub = !panel && page !== "vault";
   if (sub) {
@@ -686,7 +765,9 @@ function renderNavigation(): void {
     menuItem(devicesBtn, "key", i18n.t("devices"), tr("Signed-in devices", "Подключения к аккаунту"));
     menuItem(familyBtn, "family", i18n.t("family"), tr("Members and invitations", "Участники и приглашения"));
     menuItem(preferencesBtn, "clock", i18n.t("languageTheme"), `${i18n.getLocale() === "ru" ? "Русский" : "English"} · ${i18n.t(themeCtrl.getPreference() === "system" ? (themeCtrl.getResolvedTheme() === "dark" ? "themeDark" : "themeLight") : getThemeOption(themeCtrl.getPreference()).labelKey)}`);
-    menuItem(aboutBtn, "info", i18n.t("about"), tr("Version and updates", "Версия и обновления"));
+    const updateAvailable = Boolean(readyUpdate && isOnline && isUpdateCandidateValid(readyUpdate));
+    menuItem(aboutBtn, "info", i18n.t("about"), updateAvailable ? tr("Update available", "Доступно обновление") : tr("Version and updates", "Версия и обновления"));
+    aboutBtn.dataset.attention = String(updateAvailable);
   }
   const loadingRestore = latestBackupMeta.loadingRestoreCount != null;
   const loadNotice = i18n.getLocale() === "ru"
@@ -751,11 +832,50 @@ familyBtn.onclick = () => openAccess("family");
 inviteBtn.onclick = () => openAccess("family", true);
 syncPageBtn.onclick = syncNotice.onclick = () => navigate("syncTitle");
 preferencesBtn.onclick = () => navigate("languageTheme");
-aboutBtn.onclick = syncUpdateBtn.onclick = () => {
+async function applyLockedUpdate(): Promise<void> {
+  if (
+    restarting || authInFlight || isUnlocked || currentMode !== "Locked" ||
+    !isOnline || !readyUpdate || !isUpdateCandidateValid(readyUpdate) ||
+    typeof navigator === "undefined" || !navigator.serviceWorker
+  ) {
+    return;
+  }
+  const candidate = readyUpdate;
+  automaticEpoch = null;
+  cancelDeviceUnlock();
+  bannerEl.replaceChildren();
+  restarting = true;
+  syncControlVisibility();
+  const ok = await installUpdate(
+    candidate,
+    navigator.serviceWorker,
+    async () => !isUnlocked && currentMode === "Locked" && !authInFlight,
+  );
+  if (ok) {
+    window.location.reload();
+    return;
+  }
+  restarting = false;
+  updateWatcher.reportResult({ state: "failed" });
+  void updateWatcher.checkNow({ force: false });
+  syncControlVisibility();
+  bannerEl.textContent = i18n.getLocale() === "ru"
+    ? "Не удалось завершить обновление. Повторите попытку."
+    : "Could not finish the update. Try again.";
+}
+
+function openAboutPanel(): void {
   if (!isUnlocked || workspaceSlot.childElementCount) return;
   clearWorkspace();
   const panel = renderAboutPanel({
-    locale: i18n.getLocale(), online: isOnline,
+    locale: i18n.getLocale(),
+    online: isOnline,
+    initialReady: readyUpdate,
+    onUpdateChecked: (checked) => updateWatcher.reportResult(checked),
+    onDefer: (build) => {
+      dismissedUpdateBuild = build;
+      renderUpdateNotices();
+    },
     onClose: () => { if (activeAbout === panel) clearWorkspace(); },
     onRestartFailed: () => {
       if (!restarting) return;
@@ -807,7 +927,16 @@ aboutBtn.onclick = syncUpdateBtn.onclick = () => {
   });
   activeAbout = panel;
   workspaceSlot.replaceChildren(panel.element);
-};
+}
+aboutBtn.onclick = syncUpdateBtn.onclick = openAboutPanel;
+updateWatcher.subscribe((candidate) => {
+  readyUpdate = candidate;
+  if (candidate && dismissedUpdateBuild && dismissedUpdateBuild !== candidate.build) {
+    dismissedUpdateBuild = null;
+  }
+  activeAbout?.setReadyUpdate(candidate);
+  renderNavigation();
+});
 draftsBtn.onclick = () => navigate("drafts");
 restoreBtn.onclick = () => openBackupPanel();
 backBtn.onclick = () => navigate(page === "profile" || page === "drafts" ? "vault" : "profile");
@@ -1200,7 +1329,7 @@ function onAutomaticReturn(): void {
   const epoch = automaticEpoch;
   automaticEpoch = null;
   if (epoch !== currentSessionEpoch || currentMode !== "Locked" || !deviceAuthEnrolled ||
-      !deviceAuthProbe.verified || authInFlight || passInput.value) return;
+      !deviceAuthProbe.verified || authInFlight || restarting || passInput.value) return;
   void beginDeviceUnlock();
 }
 
@@ -1248,6 +1377,7 @@ window.addEventListener("online", () => {
   isOnline = true;
   activeAccess?.setOnline(true);
   activeAbout?.setOnline(true);
+  activeAbout?.setReadyUpdate(readyUpdate);
   syncControlVisibility();
   if (workerInitialized) send({ type: "set_online", online: true });
 });
@@ -1309,7 +1439,7 @@ bootstrapBtn.addEventListener("click", async () => {
 });
 
 unlockBtn.addEventListener("click", async () => {
-  if (authInFlight) return;
+  if (authInFlight || restarting) return;
   bannerEl.textContent = "";
   if (!passInput.value) return;
   automaticEpoch = null;
@@ -1318,7 +1448,7 @@ unlockBtn.addEventListener("click", async () => {
 });
 
 async function beginDeviceUnlock(): Promise<void> {
-  if (authInFlight || currentMode !== "Locked" || !deviceAuthEnrolled || !deviceAuthProbe.verified ||
+  if (authInFlight || restarting || currentMode !== "Locked" || !deviceAuthEnrolled || !deviceAuthProbe.verified ||
       document.visibilityState !== "visible") return;
   automaticEpoch = null;
   bannerEl.textContent = "";

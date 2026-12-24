@@ -46,11 +46,23 @@
   padding-inline: 0;
 }
 .shell-bar button {
+  position: relative;
   grid-area: 1/1;
   display: grid;
   place-items: center;
   min-height: 46px;
   padding: 0;
+}
+.shell-bar button[data-attention="true"]::after {
+  content: "";
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  pointer-events: none;
 }
 .shell-bar button:first-child {
   background: var(--tint);
@@ -454,8 +466,35 @@
   font-size: 16px;
   line-height: 1.4;
 }
-.vault-home[data-empty="true"] :is(.sync-notice, .reminder-banner) {
+.vault-home[data-empty="true"] :is(.sync-notice, .update-banner, .reminder-banner) {
   margin-top: 16px;
+}
+.update-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 8px 14px;
+  border-radius: 14px;
+  background: var(--tint);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.35;
+}
+.update-banner .row {
+  gap: 14px;
+  margin-left: auto;
+}
+.update-banner .text-action {
+  min-height: 44px;
+  font-size: 14px;
+}
+.update-banner .update-dismiss,
+.update-banner .locked-update-dismiss {
+  color: var(--muted);
+  font-weight: 500;
 }
 .vault-home .sync-notice {
   text-align: left;
