@@ -1,3 +1,4 @@
+import { detectInstallPlatform, getAppInstallController, type AppInstallState } from "../adapters/appInstall.ts";
 import { checkUpdate, installUpdate, registerAppWorker, runningVersion, type UpdateResult } from "../adapters/appUpdate.ts";
 
 export function renderAboutPanel(opts: {
@@ -66,6 +67,68 @@ export function renderAboutPanel(opts: {
     render("failed");
     opts.onRestartFailed?.();
   };
+  const installHeading = add("h3", t("Install as app", "Установить как приложение"));
+  const installNote = add("p", "", "muted about-install-note");
+  const installBtn = add("button", t("Install app", "Установить приложение"), "about-install");
+  let unsubscribeInstall: (() => void) | null = null;
+  const installCtrl = getAppInstallController();
+  const installPlatform = detectInstallPlatform(
+    typeof navigator !== "undefined"
+      ? (navigator as { readonly userAgentData?: { readonly platform?: string }; readonly userAgent?: string })
+      : undefined,
+  );
+  const renderInstall = (st: AppInstallState) => {
+    const hideManualOther = st === "manual" && installPlatform === "other";
+    const hideAll = st === "standalone" || hideManualOther;
+    installHeading.hidden = hideAll;
+    installNote.hidden = hideAll;
+    installBtn.hidden = st !== "available";
+    if (st === "available") {
+      installNote.textContent = installPlatform === "windows"
+        ? t(
+          "Launch PwdMngr in its own window from the Start menu or taskbar, without browser tabs.",
+          "Запускайте PwdMngr в отдельном окне из меню «Пуск» или панели задач, без вкладок браузера.",
+        )
+        : t(
+          "Launch PwdMngr in its own window without browser tabs.",
+          "Запускайте PwdMngr в отдельном окне без вкладок браузера.",
+        );
+    } else if (st === "installed") {
+      installNote.textContent = installPlatform === "windows"
+        ? t(
+          "App installed. You can open PwdMngr from the Start menu or taskbar.",
+          "Приложение установлено. PwdMngr можно запускать из меню «Пуск» или панели задач.",
+        )
+        : t(
+          "App installed. You can open PwdMngr from your home screen or app list.",
+          "Приложение установлено. PwdMngr можно запускать с главного экрана или из списка приложений.",
+        );
+    } else if (st === "manual" && installPlatform === "windows") {
+      installNote.textContent = t(
+        "In Edge: menu (⋯) → Apps → Install this site as an app. In Chrome: use the install icon in the address bar or menu (⋮) → Cast, save, and share → Install page as app.",
+        "В Edge: меню (⋯) → «Приложения» → «Установить этот сайт как приложение». В Chrome: значок установки в адресной строке или меню (⋮) → «Транслировать, сохранить и поделиться» → «Установить страницу как приложение».",
+      );
+    } else if (st === "manual" && installPlatform === "ios") {
+      installNote.textContent = t(
+        "In Safari: tap Share → Add to Home Screen.",
+        "В Safari: нажмите «Поделиться» → «На экран „Домой“».",
+      );
+    }
+  };
+  if (installCtrl) {
+    unsubscribeInstall = installCtrl.subscribe(renderInstall);
+    installBtn.onclick = async () => {
+      if (disposed || installBtn.hidden) return;
+      installBtn.disabled = true;
+      try {
+        await installCtrl.prompt();
+      } finally {
+        installBtn.disabled = false;
+      }
+    };
+  } else {
+    renderInstall("standalone");
+  }
   render(online ? "idle" : "offline");
   return {
     element: root,
@@ -76,6 +139,13 @@ export function renderAboutPanel(opts: {
       result = null;
       render(online ? "idle" : "offline");
     },
-    dispose() { disposed = true; revision++; result = null; root.replaceChildren(); },
+    dispose() {
+      disposed = true;
+      revision++;
+      result = null;
+      unsubscribeInstall?.();
+      unsubscribeInstall = null;
+      root.replaceChildren();
+    },
   };
 }

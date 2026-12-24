@@ -933,6 +933,21 @@ async def run_e2e(
             assert await cdp.eval_js("visible(document.querySelector('.profile-menu .about-app'))"), 'About screen is missing'
             await cdp.eval_js("press('About')")
             await wait_until(cdp, 'running version', "visible(document.querySelector('.workspace button')) && document.querySelector('.workspace').innerText.includes('PwdMngr')")
+            install_check = await cdp.eval_js("""(async () => {
+                let promptCalls = 0;
+                const ev = new Event('beforeinstallprompt', { cancelable: true });
+                ev.prompt = async () => { promptCalls += 1; };
+                ev.userChoice = Promise.resolve({ outcome: 'dismissed' });
+                window.dispatchEvent(ev);
+                const btn = document.querySelector('.about-install');
+                const shown = !!btn && !btn.hidden && visible(btn);
+                if (btn) btn.click();
+                await new Promise(r => setTimeout(r, 20));
+                const hiddenAfter = !!btn && btn.hidden && !visible(btn);
+                return { prevented: ev.defaultPrevented, shown, promptCalls, hiddenAfter };
+            })()""")
+            assert install_check == {"prevented": True, "shown": True, "promptCalls": 1, "hiddenAfter": True}, f"Bad install UI check: {install_check}"
+            report["aboutInstallPrompt"] = install_check
             await cdp.eval_js("document.querySelector('.workspace button').click()")
             await wait_until(cdp, 'back from about', "visible(document.querySelector('.profile-menu'))")
             await cdp.eval_js("press('Language and theme')")

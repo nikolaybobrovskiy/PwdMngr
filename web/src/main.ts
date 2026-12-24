@@ -22,6 +22,7 @@ import type {
   vault_domain_IndexedBank,
   vault_domain_LockTimerPolicy,
 } from "../../generated/ak0/ClientCore/ClientCore.ts";
+import { getAppInstallController } from "./adapters/appInstall.ts";
 import { decodeImageSourceToTransientRgba } from "./adapters/cardOcr.ts";
 import { openCardCamera } from "./ui/cardCamera.ts";
 import { entryTranslator } from "./ui/entryLabels.ts";
@@ -57,6 +58,7 @@ import { renderAboutPanel } from "./ui/aboutPanel.ts";
 import "./ui/aboutPanel.css";
 import "./ui/backupPanels.css";
 
+getAppInstallController();
 void registerAppWorker().catch(() => undefined);
 
 const rootEl = document.getElementById("app")!;
